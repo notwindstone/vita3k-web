@@ -219,11 +219,11 @@ every browser operation is one proxied call on a dedicated
 `em_proxying_queue`. The calling pthread waits in
 `emscripten_proxy_sync_with_ctx`; the coordinator starts the JS work, and the
 promise finishes the call later through `vita3k_web_proxy_finish`, so the
-coordinator's event loop never blocks. Operations: `gxm-init`, `gxm-program`,
-`gxm-submit`, `gxm-capacity`, `gxm-read`, `gxm-present`, `frame`, `audio-ring`,
-`dialog`, `ime`, `ime-take`, `exit`. Scene data is passed directly as a shared
-view when the browser's `writeBuffer` accepts `SharedArrayBuffer` (probed once
-at init), falling back to a copy only where WebGPU rejects shared views. Calls pending for over 2 s
+coordinator's event loop never blocks. Operations: `gxm-init-v2`, `gxm-program`,
+`gxm-submit-v2`, `gxm-capacity`, `gxm-read`, `gxm-present`, `frame`, `audio-ring`,
+`dialog`, `ime`, `ime-take`, `exit`. The coordinator uses shared buffer and texture
+payloads when both `writeBuffer` and `writeTexture` accept shared views.
+Otherwise it stages them separately. Calls pending for over 2 s
 are logged (`[thread-bridge] ... pending`), which names the operation a
 stalled guest thread waits on.
 

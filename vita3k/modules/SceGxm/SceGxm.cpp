@@ -20,6 +20,7 @@
 #include <modules/module_parent.h>
 #ifdef VITA3K_BROWSER_GXM
 #include "gxm_webgpu_bridge.h"
+#include "gxm_webgpu_program.h"
 // The single-Worker browser build has no host thread for the display queue,
 // so sceGxmDisplayQueueAddEntry drains it inline. The threaded build
 // (shared memory) runs the desktop display host thread instead.
@@ -28,6 +29,7 @@
 #endif
 #endif
 
+#include <bit>
 #include <span>
 #include <stack>
 #if defined(__x86_64__) && !defined(__APPLE__)
@@ -1228,7 +1230,10 @@ static void destroy_pending_immediate_commands(SceGxmContext *context) {
     renderer::Command *cmd = context->renderer->command_list.first;
     while (cmd) {
         renderer::Command *next = cmd->next;
-        renderer::destroy_command_payload(*cmd);
+#ifdef VITA3K_BROWSER_GXM
+        if (!(cmd->flags & renderer::Command::FLAG_NO_FREE))
+#endif
+            renderer::destroy_command_payload(*cmd);
         context->free_new_command(cmd);
         cmd = next;
     }
@@ -1728,7 +1733,6 @@ EXPORT(int, sceGxmBeginScene, SceGxmContext *context, uint32_t flags, const SceG
 
     // It's legal to set at client.
     context->state.active = true;
-    context->last_precomputed = false;
 
     // set all textures as dirty, in case their content is modified (even though I really don't think it would)
     // or some texture is the current framebuffer
@@ -2346,6 +2350,17 @@ static void gxmSetUniformBuffers(renderer::State &state, GxmState &gxm, SceGxmCo
     }
 }
 
+#ifdef VITA3K_BROWSER_GXM
+static void webgpu_vertex_streams(EmuEnvState &env, SceGxmContext *ctx, const SceGxmVertexProgram &vp, const StreamData *data) {
+    // The consumer sizes the streams from the same indices it converts.
+    const auto &program = *static_cast<const browser::WebGPUVertexProgram &>(*vp.renderer_data).data;
+    for (auto mask = program.used_streams; mask; mask &= mask - 1) {
+        const auto i = std::countr_zero(mask);
+        renderer::set_vertex_stream(*env.renderer, ctx->renderer.get(), i, program.vertex_extent[i], data[i]);
+    }
+}
+#endif
+
 static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, const SceUID thread_id, SceGxmContext *context, SceGxmPrimitiveType primType, SceGxmIndexFormat indexType, Ptr<const void> indexData, uint32_t indexCount, uint32_t instanceCount) {
     if (!context || !indexData)
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
@@ -2365,25 +2380,26 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
     const SceGxmFragmentProgram &gxm_fragment_program = *context->state.fragment_program.get(emuenv.mem);
     const SceGxmVertexProgram &gxm_vertex_program = *context->state.vertex_program.get(emuenv.mem);
 
-    // Set uniforms
-    const SceGxmProgram &vertex_program_gxp = *gxm_vertex_program.program.get(emuenv.mem);
-    const SceGxmProgram &fragment_program_gxp = *gxm_fragment_program.program.get(emuenv.mem);
-
-    const void *indices_ptr = indexData.get(emuenv.mem);
-
-    gxmSetUniformBuffers(*emuenv.renderer, emuenv.gxm, context, vertex_program_gxp, context->state.vertex_uniform_buffers, gxm_vertex_program.renderer_data->uniform_buffer_sizes,
-        emuenv.mem);
-    gxmSetUniformBuffers(*emuenv.renderer, emuenv.gxm, context, fragment_program_gxp, context->state.fragment_uniform_buffers, gxm_fragment_program.renderer_data->uniform_buffer_sizes,
-        emuenv.mem);
-
     if (context->last_precomputed) {
-        // Need to re-set the data
-
+        // Uniform commands use the currently bound programs' buffer layouts.
         renderer::set_program(*emuenv.renderer, context->renderer.get(), context->state.vertex_program, false);
         renderer::set_program(*emuenv.renderer, context->renderer.get(), context->state.fragment_program, true);
 
         context->last_precomputed = false;
     }
+
+    // Set uniforms
+    const SceGxmProgram &vertex_program_gxp = *gxm_vertex_program.program.get(emuenv.mem);
+    const SceGxmProgram &fragment_program_gxp = *gxm_fragment_program.program.get(emuenv.mem);
+
+#ifndef VITA3K_BROWSER_GXM
+    const void *indices_ptr = indexData.get(emuenv.mem);
+#endif
+
+    gxmSetUniformBuffers(*emuenv.renderer, emuenv.gxm, context, vertex_program_gxp, context->state.vertex_uniform_buffers, gxm_vertex_program.renderer_data->uniform_buffer_sizes,
+        emuenv.mem);
+    gxmSetUniformBuffers(*emuenv.renderer, emuenv.gxm, context, fragment_program_gxp, context->state.fragment_uniform_buffers, gxm_fragment_program.renderer_data->uniform_buffer_sizes,
+        emuenv.mem);
 
     // set textures that are dirty
     const gxp::TextureInfo vert_textures_sync = gxm_vertex_program.renderer_data->textures_used & context->is_vert_texture_dirty;
@@ -2401,6 +2417,9 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
             renderer::set_texture(*emuenv.renderer, context->renderer.get(), texture_index, textures[texture_index]);
     }
 
+#ifdef VITA3K_BROWSER_GXM
+    webgpu_vertex_streams(emuenv, context, gxm_vertex_program, context->state.stream_data.data());
+#else
     // Update vertex data. We should stores a copy of the data to pass it to GPU later, since another scene
     // may start to overwrite stuff when this scene is being processed in our queue (in case of OpenGL).
     size_t max_index = 0;
@@ -2441,6 +2460,7 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
                 data_length, data);
         }
     }
+#endif
 
     renderer::draw(*emuenv.renderer, context->renderer.get(), primType, indexType, indexData, indexCount, instanceCount);
 
@@ -2523,6 +2543,7 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
     gxmSetUniformBuffers(*emuenv.renderer, emuenv.gxm, context, fragment_program_gxp, fragment_buffers, fragment_program->renderer_data->uniform_buffer_sizes,
         emuenv.mem);
 
+#ifndef VITA3K_BROWSER_GXM
     // Update vertex data. We should stores a copy of the data to pass it to GPU later, since another scene
     // may start to overwrite stuff when this scene is being processed in our queue (in case of OpenGL).
     uint32_t max_index = 0;
@@ -2536,6 +2557,7 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
             max_index = *std::max_element(&data[0], &data[draw->vertex_count]);
         }
     }
+#endif
 
     // set all textures that are used and mark them as dirty
     const gxp::TextureInfo vert_textures_sync = vertex_program->renderer_data->textures_used;
@@ -2554,6 +2576,9 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
             renderer::set_texture(*emuenv.renderer, context->renderer.get(), texture_index, frag_textures[texture_index]);
     }
 
+#ifdef VITA3K_BROWSER_GXM
+    webgpu_vertex_streams(emuenv, context, *vertex_program, draw->stream_data.get(emuenv.mem));
+#else
     size_t max_data_length[SCE_GXM_MAX_VERTEX_STREAMS] = {};
     std::uint32_t stream_used = 0;
     for (const SceGxmVertexAttribute &attribute : vertex_program->attributes) {
@@ -2581,6 +2606,7 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
                 data_length, data);
         }
     }
+#endif
 
     renderer::draw(*emuenv.renderer, context->renderer.get(), draw->type, draw->index_format, draw->index_data, draw->vertex_count, draw->instance_count);
 
@@ -3062,7 +3088,7 @@ EXPORT(int, sceGxmNotificationWait, const SceGxmNotification *notification) {
         const ThreadStatePtr thread = emuenv.kernel.get_thread(thread_id);
         if (!thread)
             return RET_ERROR(SCE_GXM_ERROR_INVALID_VALUE);
-        while (*value != target_value) {
+        while (!emuenv.display.abort.load() && *value != target_value) {
             thread->update_status(ThreadStatus::wait);
             const auto result = emuenv.kernel.execution_host->wait_sync(*thread, 1000);
             thread->update_status(ThreadStatus::run);
@@ -3072,10 +3098,14 @@ EXPORT(int, sceGxmNotificationWait, const SceGxmNotification *notification) {
         return 0;
     }
 
+#ifdef VITA3K_BROWSER_GXM
+    browser::wait_gxm_notification(emuenv, value, target_value);
+#else
     std::unique_lock<std::mutex> lock(emuenv.renderer->notification_mutex);
     if (*value != target_value) {
         emuenv.renderer->notification_ready.wait(lock, [&]() { return *value == target_value || emuenv.display.abort.load(); });
     }
+#endif
 
     return 0;
 }
@@ -4570,6 +4600,24 @@ static void free_callbacked(EmuEnvState &emuenv, SceUID thread_id, SceGxmShaderP
     free_callbacked(emuenv, thread_id, shaderPatcher, data.address());
 }
 
+static bool release_program_reference(std::atomic<uint32_t> &references) {
+#ifdef VITA3K_BROWSER_GXM
+    // Only the thread that drops the last reference can run the destructor.
+    return --references == 0;
+#else
+    --references;
+    return references == 0;
+#endif
+}
+
+template <typename Program>
+static void free_patched_program(EmuEnvState &emuenv, SceUID thread_id, SceGxmShaderPatcher *patcher, Ptr<Program> program) {
+#ifdef VITA3K_BROWSER_GXM
+    program.get(emuenv.mem)->~Program();
+#endif
+    free_callbacked(emuenv, thread_id, patcher, program);
+}
+
 EXPORT(int, sceGxmShaderPatcherAddRefFragmentProgram, SceGxmShaderPatcher *shaderPatcher, SceGxmFragmentProgram *fragmentProgram) {
     TRACY_FUNC(sceGxmShaderPatcherAddRefFragmentProgram, shaderPatcher, fragmentProgram);
     if (!shaderPatcher || !fragmentProgram)
@@ -4724,6 +4772,13 @@ EXPORT(int, sceGxmShaderPatcherCreateVertexProgram, SceGxmShaderPatcher *shaderP
         return RET_ERROR(SCE_GXM_ERROR_DRIVER);
     }
 
+#ifdef VITA3K_BROWSER_GXM
+    if (!static_cast<browser::WebGPUVertexProgram &>(*vp->renderer_data).data->prepare(*vp, *programId->program.get(mem))) {
+        free_patched_program(emuenv, thread_id, shaderPatcher, *vertexProgram);
+        vertexProgram->reset();
+        return RET_ERROR(SCE_GXM_ERROR_DRIVER);
+    }
+#endif
     shaderPatcher->vertex_program_cache.emplace(key, *vertexProgram);
 
     return 0;
@@ -4755,7 +4810,7 @@ EXPORT(int, sceGxmShaderPatcherForceUnregisterProgram, SceGxmShaderPatcher *shad
                 while (vertex_program->compile_threads_on.load(std::memory_order_acquire) > 0)
                     std::this_thread::yield();
 
-                free_callbacked(emuenv, thread_id, shaderPatcher, it->second.address());
+                free_patched_program(emuenv, thread_id, shaderPatcher, it->second);
                 it = shaderPatcher->vertex_program_cache.erase(it);
             } else {
                 ++it;
@@ -4768,7 +4823,7 @@ EXPORT(int, sceGxmShaderPatcherForceUnregisterProgram, SceGxmShaderPatcher *shad
                 while (frag_program->compile_threads_on.load(std::memory_order_acquire) > 0)
                     std::this_thread::yield();
 
-                free_callbacked(emuenv, thread_id, shaderPatcher, it->second.address());
+                free_patched_program(emuenv, thread_id, shaderPatcher, it->second);
                 it = shaderPatcher->fragment_program_cache.erase(it);
             } else {
                 ++it;
@@ -4862,8 +4917,7 @@ EXPORT(int, sceGxmShaderPatcherReleaseFragmentProgram, SceGxmShaderPatcher *shad
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
     SceGxmFragmentProgram *const fp = fragmentProgram.get(emuenv.mem);
-    --fp->reference_count;
-    if (fp->reference_count == 0) {
+    if (release_program_reference(fp->reference_count)) {
         while (fp->compile_threads_on.load(std::memory_order_acquire) > 0)
             std::this_thread::yield();
 
@@ -4873,7 +4927,7 @@ EXPORT(int, sceGxmShaderPatcherReleaseFragmentProgram, SceGxmShaderPatcher *shad
                 break;
             }
         }
-        free_callbacked(emuenv, thread_id, shaderPatcher, fragmentProgram);
+        free_patched_program(emuenv, thread_id, shaderPatcher, fragmentProgram);
     }
 
     return 0;
@@ -4885,8 +4939,7 @@ EXPORT(int, sceGxmShaderPatcherReleaseVertexProgram, SceGxmShaderPatcher *shader
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
 
     SceGxmVertexProgram *const vp = vertexProgram.get(emuenv.mem);
-    --vp->reference_count;
-    if (vp->reference_count == 0) {
+    if (release_program_reference(vp->reference_count)) {
         while (vp->compile_threads_on.load(std::memory_order_acquire) > 0)
             std::this_thread::yield();
 
@@ -4896,7 +4949,7 @@ EXPORT(int, sceGxmShaderPatcherReleaseVertexProgram, SceGxmShaderPatcher *shader
                 break;
             }
         }
-        free_callbacked(emuenv, thread_id, shaderPatcher, vertexProgram);
+        free_patched_program(emuenv, thread_id, shaderPatcher, vertexProgram);
     }
 
     return 0;
@@ -4976,8 +5029,7 @@ EXPORT(int, sceGxmTerminate) {
         emuenv.gxm.display_host_thread.join();
 #endif
     const int result = browser::gxm_terminate(emuenv);
-    if (result == SCE_KERNEL_OK)
-        emuenv.gxm.initialized = false;
+    emuenv.gxm.initialized = false;
     return result;
 #else
     // Make sure everything is done in SDL side before killing Vita thread

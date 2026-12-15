@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Browser-only consumer of the production renderer command ABI. No GL/Vulkan.
 //
-// Each GXM command list (one scene) becomes one GXS1 stream for
+// Each GXM command list (one scene) becomes one GXS2 stream for
 // browser/web/gxm_scene.js: pass begin/end, draws with their fixed-function
 // state, and the vertex/index/uniform/texture bytes the draws reference, all
 // copied at submission so the guest may reuse its buffers immediately. The
@@ -9,11 +9,10 @@
 // discarding its data: render targets live on the GPU, sampled
 // when a texture covers their texels, and are presented from there.
 // Command-list completion (notifications, sync objects) is published as soon
-// as the scene is submitted. Opt-in surface sync (VITA3K_SURFACE_SYNC=1, like
+// as the scene is accepted into the batch. Opt-in surface sync (VITA3K_SURFACE_SYNC=1, like
 // desktop's disable-surface-sync=false) also reads each rendered target back
 // into guest memory first, suspending the guest until the copy arrives.
 #include "gxm_webgpu_bridge.h"
-#include "thread_bridge.h"
 #include "gxm_webgpu_program.h"
 #include <display/state.h>
 #include <emuenv/state.h>
@@ -27,6 +26,7 @@
 #include <util/align.h>
 #include <emscripten.h>
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
+#include "thread_bridge.h"
 namespace renderer {
 // Waits until every queued command list has been consumed (scene thread).
 // Never call it while holding GXM_GUARD: the scene thread takes it per list.
@@ -56,7 +56,8 @@ void drain_scene_queue();
 #include <vector>
 
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
-static int web_gxm_init() { return browser::coordinator_call("gxm-init"); }
+using browser::web_gxm_init;
+static int web_gxm_terminate() { return browser::coordinator_call("gxm-terminate"); }
 static int web_gxm_register_program(uint32_t id, const void *gxp, uint32_t size, int fragment) {
     return browser::coordinator_call("gxm-program", {id, reinterpret_cast<uintptr_t>(gxp), size, uint64_t(fragment)});
 }
@@ -64,11 +65,7 @@ static int web_gxm_wait_capacity() { return browser::coordinator_call("gxm-capac
 static int web_gxm_sync_surface(uint32_t address, uint8_t *dest, uint32_t width, uint32_t height, uint32_t pixel_bytes) {
     return browser::coordinator_call("gxm-read", {address, reinterpret_cast<uintptr_t>(dest), width, height, pixel_bytes});
 }
-static int web_gxm_submit(const uint32_t *words, uint32_t count, const uint8_t *data, uint32_t size,
-    uint32_t *wait_us, uint32_t *submit_us) {
-    return browser::coordinator_call("gxm-submit", {reinterpret_cast<uintptr_t>(words), count, reinterpret_cast<uintptr_t>(data), size,
-        reinterpret_cast<uintptr_t>(wait_us), reinterpret_cast<uintptr_t>(submit_us)});
-}
+using browser::web_gxm_submit;
 static int web_gxm_present(uint32_t address, uint32_t *wait_us) {
     return browser::coordinator_call("gxm-present", {address, reinterpret_cast<uintptr_t>(wait_us)});
 }
@@ -76,13 +73,13 @@ static int web_gxm_present(uint32_t address, uint32_t *wait_us) {
 // Device and GXP compiler: once, at sceGxmInitialize (the calling guest thread
 // may suspend). Benchmark-only VITA3K_NULL_GPU (see host_abi.js) keeps every
 // scene call a no-op so the CPU path runs under Node.
-EM_ASYNC_JS(int, web_gxm_init, (), {
+EM_ASYNC_JS(int, web_gxm_init, (uint32_t protocol), {
     if (Module['vita3kNullGpu']) return 0;
     try {
         const scene = await import(new URL('gxm_scene.js', globalThis.location.href).href);
         const base = globalThis.location.href;
         await scene.init({
-            submissionProtocol: 1,
+            submissionProtocol: protocol,
             compilerURL: new URL('shaders/gxp_compiler.mjs', base).href,
             nagaURL: new URL('shaders/naga.wasm', base).href,
             wasiShimURL: new URL('shaders/wasi/index.js', base).href,
@@ -93,6 +90,15 @@ EM_ASYNC_JS(int, web_gxm_init, (), {
         return 0;
     } catch (error) {
         err('[vita3k-web] GXM WebGPU initialization failed: ' + (error.stack || error));
+        return -1;
+    }
+});
+EM_ASYNC_JS(int, web_gxm_terminate, (), {
+    try {
+        if (Module['vita3kGxm']) await Module['vita3kGxm'].terminate();
+        return 0;
+    } catch (error) {
+        err('[vita3k-web] GXM termination failed: ' + (error.stack || error));
         return -1;
     }
 });
@@ -108,13 +114,14 @@ EM_ASYNC_JS(int, web_gxm_register_program, (uint32_t id, const void *gxp, uint32
         return -1;
     }
 });
-EM_JS(int, web_gxm_submit_direct, (const uint32_t *words, uint32_t count, const uint8_t *data, uint32_t size), {
+EM_JS(int, web_gxm_submit_direct, (const uint32_t *words, uint32_t count, const uint8_t *buf, uint32_t buf_size,
+    const uint8_t *tex, uint32_t tex_size), {
     const scene = Module['vita3kGxm'];
     if (!scene) return 0;
     try {
         const offset = Module['vita3kHostOffset'](words, count * 4);
         return scene.trySubmitScene(new Uint32Array(wasmMemory.buffer, offset, count),
-            Module['vita3kHostBytes'](data, size)) ? 0 : 1;
+            Module['vita3kHostBytes'](buf, buf_size), Module['vita3kHostBytes'](tex, tex_size)) ? 0 : 1;
     } catch (error) {
         err('[vita3k-web] GXM scene submission failed: ' + (error.stack || error));
         return -1;
@@ -179,9 +186,9 @@ EM_JS(int, web_gxm_present_direct, (uint32_t address), {
 
 // Only the coordinator writes separate timings. Keep unused Memory64
 // pointers out of the single Worker's JS calls.
-static int web_gxm_submit(const uint32_t *words, uint32_t count, const uint8_t *data, uint32_t size,
-    uint32_t *, uint32_t *) {
-    return web_gxm_submit_direct(words, count, data, size);
+static int web_gxm_submit(const uint32_t *words, uint32_t count, const uint8_t *buf, uint32_t buf_size,
+    const uint8_t *tex, uint32_t tex_size, uint32_t *, uint32_t *) {
+    return web_gxm_submit_direct(words, count, buf, buf_size, tex, tex_size);
 }
 static int web_gxm_present(uint32_t address, uint32_t *) {
     return web_gxm_present_direct(address);
@@ -198,6 +205,9 @@ EM_JS(int, web_gxm_survey_enabled, (), {
 
 namespace {
 std::atomic<bool> gxm_failed{false};
+// A thread woken by failed termination may reacquire the lock after WebState is gone.
+std::mutex notification_mutex;
+std::condition_variable notification_ready;
 std::atomic<void (*)()> gxm_failure_callback{nullptr};
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
 std::recursive_mutex gxm_mutex;
@@ -379,16 +389,41 @@ struct SurfaceGeometry {
         return x < width && y < height;
     }
 };
+// Texture binding for one unit: id (bit 31 = render-target alias, whose low
+// bits are the guest address / 4) plus sampler words, emitting an upload
+// when the guest bytes changed since the last check.
+struct BoundTexture {
+    uint32_t id = 0;
+    uint32_t min = 0, mag = 0, mip = 0, u = 0, v = 0, lod_max = 0;
+};
 struct TextureUnit {
     bool bound = false;
     SceGxmTexture texture{};
+    BoundTexture resolved{};
+    uint64_t pass = 0;
+    uint32_t epoch = 0;
+};
+
+struct UniformBlock {
+    uint32_t offset = 0;
+    size_t size = 0;
+    uint64_t serial = 0;
+    bool dirty = true;
 };
 
 struct WebContext final : renderer::Context {
+    browser::WebGPUVertexProgramData *vertex = nullptr;
+    browser::WebGPUFragmentProgramData *fragment = nullptr;
+    ~WebContext() override {
+        if (vertex) vertex->release();
+        if (fragment) fragment->release();
+    }
+
     bool has_surface = false;
     bool has_viewport = false;
     std::array<float, 6> viewport{};  // xOffset, yOffset, zOffset, xScale, yScale, zScale
     std::array<std::vector<uint8_t>, 2> uniforms;
+    std::array<UniformBlock, 2> info_blocks, uniform_blocks;
     std::array<TextureUnit, 16> fragment_textures{};
     std::array<TextureUnit, 16> vertex_textures{};
     SceGxmDepthStencilSurface depth{};
@@ -427,7 +462,205 @@ struct WebState final : renderer::State {
 };
 } // namespace
 
+namespace renderer {
+static void reset_gxm_registry();
+}
+
 namespace browser {
+bool WebGPUVertexProgramData::prepare(const SceGxmVertexProgram &vp, const SceGxmProgram &gxp) {
+    constexpr uint32_t max_vertex_buffer_array_stride = 2048;
+    if (vp.streams.size() > vertex_extent.size())
+        return false;
+    save_gxp(gxp);
+    std::copy(vp.streams.begin(), vp.streams.end(), streams.begin());
+    uses_vertex_id = gxp.program_flags & SCE_GXM_PROGRAM_FLAG_INDEX_USED;
+    uint32_t required_locations = 0, seen_locations = 0;
+    // The compiler flattens raw arrays into lanes, then splits them across
+    // locations above four. Each prepared attribute supplies one location.
+    for (uint32_t i = 0; i < gxp.parameter_count; ++i) {
+        const auto &param = gxp.program_parameters()[i];
+        if (param.category != SCE_GXM_PARAMETER_CATEGORY_ATTRIBUTE)
+            continue;
+        if (param.semantic == SCE_GXM_PARAMETER_SEMANTIC_INDEX || param.semantic == SCE_GXM_PARAMETER_SEMANTIC_INSTANCE) {
+            uses_vertex_id |= param.semantic == SCE_GXM_PARAMETER_SEMANTIC_INDEX;
+            attribute_infos.erase(param.resource_index);
+            continue;
+        }
+        // The shader compiler assigns locations in declaration order. The
+        // parameter's resource index is a guest register, not its location.
+        const auto info = attribute_infos.find(param.resource_index);
+        if (info == attribute_infos.end() || info->second.location >= attributes.size())
+            return false;
+        const uint32_t location_bit = 1u << info->second.location;
+        if (required_locations & location_bit)
+            return false;
+        required_locations |= location_bit;
+        if (param.array_size != 1) {
+            // Typed arrays consume a location per element. The register
+            // mapping can supply only the first one.
+            if (!info->second.regformat)
+                return false;
+            auto &lanes = info->second.component_count;
+            if (!lanes || !param.array_size || param.array_size > 4u / lanes)
+                return false;
+            lanes *= param.array_size;
+        }
+    }
+    for (auto a : vp.attributes) {
+        const auto info = attribute_infos.find(a.regIndex);
+        if (info == attribute_infos.end())
+            continue;
+        if (a.format > SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED || a.streamIndex >= vp.streams.size()
+            || attribute_count == attributes.size())
+            return false;
+        const auto &input = info->second;
+        if (input.location >= attributes.size() || (seen_locations & (1u << input.location)))
+            return false;
+        seen_locations |= 1u << input.location;
+        uint32_t expanded;
+        switch (input.gxm_type) {
+        case SCE_GXM_PARAMETER_TYPE_F32:
+        case SCE_GXM_PARAMETER_TYPE_F16:
+        case SCE_GXM_PARAMETER_TYPE_C10:
+            expanded = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+            break;
+        case SCE_GXM_PARAMETER_TYPE_U8:
+        case SCE_GXM_PARAMETER_TYPE_U16:
+        case SCE_GXM_PARAMETER_TYPE_U32:
+            expanded = uint32_format;
+            break;
+        case SCE_GXM_PARAMETER_TYPE_S8:
+        case SCE_GXM_PARAMETER_TYPE_S16:
+        case SCE_GXM_PARAMETER_TYPE_S32:
+            expanded = sint32_format;
+            break;
+        default:
+            return false;
+        }
+        // Raw descriptors can count packed words. The shader consumes
+        // unsigned lanes of its own width, including half-float bit patterns.
+        if (input.regformat) {
+            expanded = uint32_format;
+            a.componentCount = input.component_count;
+            switch (input.gxm_type) {
+            case SCE_GXM_PARAMETER_TYPE_C10:
+                a.componentCount = (a.componentCount * 10 + 7) / 8;
+                [[fallthrough]];
+            case SCE_GXM_PARAMETER_TYPE_U8:
+            case SCE_GXM_PARAMETER_TYPE_S8:
+                a.format = SCE_GXM_ATTRIBUTE_FORMAT_U8;
+                break;
+            case SCE_GXM_PARAMETER_TYPE_F16:
+            case SCE_GXM_PARAMETER_TYPE_U16:
+            case SCE_GXM_PARAMETER_TYPE_S16:
+                a.format = SCE_GXM_ATTRIBUTE_FORMAT_U16;
+                break;
+            default:
+                a.format = SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED;
+                break;
+            }
+        }
+        if (!a.componentCount || a.componentCount > 4)
+            return false;
+        const bool integer = expanded != SCE_GXM_ATTRIBUTE_FORMAT_F32;
+        const bool untyped = a.format == SCE_GXM_ATTRIBUTE_FORMAT_UNTYPED;
+        const bool scaled = a.format <= SCE_GXM_ATTRIBUTE_FORMAT_S16;
+        const bool signed_source = a.format == SCE_GXM_ATTRIBUTE_FORMAT_S8 || a.format == SCE_GXM_ATTRIBUTE_FORMAT_S16;
+        if (integer && !untyped && (!scaled || signed_source != (expanded == sint32_format)))
+            return false;
+        if (!integer && untyped)
+            return false;
+        const uint32_t stride = vp.streams[a.streamIndex].stride;
+        const uint32_t size = a.componentCount * gxm::attribute_format_size(a.format);
+        const uint32_t end = a.offset + size;
+        // GXM permits scaled integers, packed strides and fetches into the next vertex.
+        const bool convert = (scaled && !integer)
+            || (a.format <= SCE_GXM_ATTRIBUTE_FORMAT_F16 && a.componentCount != 2 && a.componentCount != 4)
+            || stride % 4 || a.offset % std::min(size, 4u)
+            || stride > max_vertex_buffer_array_stride || end > (stride ? stride : max_vertex_buffer_array_stride);
+        const uint32_t output = convert || untyped ? expanded : uint32_t(a.format);
+        attributes[attribute_count++] = {input.location, a.streamIndex, a.offset, a.format, a.componentCount,
+            output, convert, 0, stride ? a.componentCount * 4u : 0u};
+        used_streams |= 1u << a.streamIndex;
+        if (!convert) {
+            direct_streams |= 1u << a.streamIndex;
+            auto &direct = direct_ranges[a.streamIndex];
+            direct.begin = std::min(direct.begin, align_down(uint32_t(a.offset), 4u));
+            direct.end = std::max(direct.end, end);
+        }
+        auto &extent = vertex_extent[a.streamIndex];
+        extent = std::max(extent, end);
+        if (stride)
+            max_contiguous_index = std::min(max_contiguous_index, (stream_limit - end) / stride);
+    }
+    if ((seen_locations & required_locations) != required_locations)
+        return false;
+    // Direct streams are emitted in bit order, followed by one buffer per conversion.
+    slot_count = std::popcount(direct_streams);
+    for (uint32_t i = 0; i < attribute_count; ++i) {
+        auto &attr = attributes[i];
+        if (!attr.needs_conversion)
+            attr.offset -= direct_ranges[attr.stream].begin;
+        attr.slot = attr.needs_conversion ? slot_count++
+            : std::popcount(direct_streams & ((1u << attr.stream) - 1));
+    }
+    return true;
+}
+
+void WebGPUVertexProgramData::Attribute::convert(uint8_t *dest, const uint8_t *source, uint32_t stride, uint32_t size) const {
+    const uint32_t element = gxm::attribute_format_size(static_cast<SceGxmAttributeFormat>(format));
+    const uint32_t count = size / (components * 4);
+    for (uint32_t v = 0; v < count; ++v) {
+        const auto *vertex = source + v * stride;
+        for (uint32_t c = 0; c < components; ++c, dest += 4) {
+            const auto *e = vertex + c * element;
+            if (element == 4) {
+                std::memcpy(dest, e, 4);
+                continue;
+            }
+            uint16_t h = 0;
+            if (element == 2) std::memcpy(&h, e, 2);
+            if (output_format == uint32_format) {
+                const uint32_t value = element == 1 ? e[0] : h;
+                std::memcpy(dest, &value, 4);
+                continue;
+            }
+            if (output_format == sint32_format) {
+                const int32_t value = element == 1 ? int8_t(e[0]) : int16_t(h);
+                std::memcpy(dest, &value, 4);
+                continue;
+            }
+            float value;
+            switch (format) {
+            case SCE_GXM_ATTRIBUTE_FORMAT_U8: value = float(e[0]); break;
+            case SCE_GXM_ATTRIBUTE_FORMAT_S8: value = float(int8_t(e[0])); break;
+            case SCE_GXM_ATTRIBUTE_FORMAT_U16: value = float(h); break;
+            case SCE_GXM_ATTRIBUTE_FORMAT_S16: value = float(int16_t(h)); break;
+            case SCE_GXM_ATTRIBUTE_FORMAT_U8N: value = e[0] / 255.0f; break;
+            case SCE_GXM_ATTRIBUTE_FORMAT_S8N: value = std::max(int8_t(e[0]) / 127.0f, -1.0f); break;
+            case SCE_GXM_ATTRIBUTE_FORMAT_U16N: value = h / 65535.0f; break;
+            case SCE_GXM_ATTRIBUTE_FORMAT_S16N: value = std::max(int16_t(h) / 32767.0f, -1.0f); break;
+            case SCE_GXM_ATTRIBUTE_FORMAT_F16: {
+                // IEEE half to float (no Wasm half type here).
+                const uint32_t sign = uint32_t(h & 0x8000) << 16, exponent = (h >> 10) & 31, mantissa = h & 1023;
+                uint32_t bits;
+                if (exponent == 31) bits = sign | 0x7f800000 | (mantissa << 13);
+                else if (exponent) bits = sign | ((exponent + 112) << 23) | (mantissa << 13);
+                else if (mantissa) {
+                    uint32_t m = mantissa, shift = 0;
+                    while (!(m & 1024)) { m <<= 1; ++shift; }
+                    bits = sign | ((113 - shift) << 23) | ((m & 1023) << 13);
+                } else bits = sign;
+                std::memcpy(&value, &bits, 4);
+                break;
+            }
+            default: __builtin_unreachable();
+            }
+            std::memcpy(dest, &value, 4);
+        }
+    }
+}
+
 void set_gxm_failure_callback(void (*callback)()) {
     gxm_failure_callback.store(callback, std::memory_order_release);
 }
@@ -440,15 +673,10 @@ void abort_gxm_waits(EmuEnvState &env) {
         for (auto &info : env.display.vblank_wait_infos)
             woken.push_back(std::move(info.target_thread));
         env.display.vblank_wait_infos.clear();
-        // Initialization and termination publish and reset the renderer
-        // under this lock. The scene may be waiting with gxm_mutex held.
-        if (env.renderer) {
-            {
-                // Pair with the abort check before sceGxmNotificationWait sleeps.
-                const std::lock_guard notification_lock(env.renderer->notification_mutex);
-            }
-            env.renderer->notification_ready.notify_all();
-        }
+    }
+    {
+        const std::lock_guard lock(notification_mutex);
+        notification_ready.notify_all();
     }
     // wait_vblank takes the thread lock before the display lock.
     for (const auto &target_wait : woken) {
@@ -463,6 +691,10 @@ void abort_gxm_waits(EmuEnvState &env) {
         const std::lock_guard lock(env.gxm.display_queue.get_mutex());
         env.gxm.display_queue.abort();
     }
+}
+void wait_gxm_notification(EmuEnvState &env, const volatile uint32_t *value, uint32_t target) {
+    std::unique_lock lock(notification_mutex);
+    notification_ready.wait(lock, [&] { return env.display.abort.load() || *value == target; });
 }
 void fail_gxm(EmuEnvState &env) {
     gxm_failed.store(true, std::memory_order_release);
@@ -497,7 +729,8 @@ void gxm_survey_report() {
 int gxm_initialize(EmuEnvState &env) {
     GXM_GUARD;
     if (env.renderer) return SCE_GXM_ERROR_ALREADY_INITIALIZED;
-    if (web_gxm_init() != 0) return SCE_GXM_ERROR_DRIVER;
+    if (web_gxm_init(gxm_submission_protocol) != 0) return SCE_GXM_ERROR_DRIVER;
+    renderer::reset_gxm_registry();
     if (surface_sync())
         std::puts("[vita3k-web] GXM surface sync: on (rendered targets are read back into guest memory)");
     env.gxm.notification_region = Ptr<uint32_t>(alloc(env.mem, 1024 * 1024, "SceGxmNotificationRegion"));
@@ -534,8 +767,10 @@ int gxm_terminate(EmuEnvState &env) {
     drain_gxm_scenes(); // before the lock, which the scene thread takes
     GXM_GUARD;
     if (!env.renderer) return SCE_GXM_ERROR_UNINITIALIZED;
-    // Every queued entry was drained inline before its AddEntry returned, so
-    // only the guest thread is left; release it the way desktop terminate does.
+    const bool failed = web_gxm_terminate() != 0;
+    if (failed)
+        fail_gxm(env);
+    // The display queue has already stopped, even if its final flush failed.
     if (env.gxm.display_queue_thread) {
         const ThreadStatePtr display_thread = env.kernel.get_thread(env.gxm.display_queue_thread);
         if (display_thread) display_thread->exit_delete(false);
@@ -548,8 +783,9 @@ int gxm_terminate(EmuEnvState &env) {
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
     const std::lock_guard display_guard(env.display.mutex);
 #endif
+    renderer::reset_gxm_registry();
     env.renderer.reset();
-    return 0;
+    return failed ? SCE_GXM_ERROR_DRIVER : 0;
 }
 }
 
@@ -600,7 +836,11 @@ Command *generic_command_allocate() { return new Command{}; }
 void generic_command_free(Command *cmd) { delete cmd; }
 void reset_command_list(CommandList &list) { list.first = list.last = nullptr; }
 void destroy_command_payload(Command &cmd) {
-    if (cmd.opcode == CommandOpcode::SetContext) {
+    if (cmd.opcode == CommandOpcode::SetState) {
+        CommandHelper h(&cmd);
+        if (h.pop<GXMState>() == GXMState::Program)
+            h.pop<browser::WebGPUProgramData *>()->release();
+    } else if (cmd.opcode == CommandOpcode::SetContext) {
         CommandHelper h(&cmd); h.pop<RenderTarget *>();
         delete h.pop<SceGxmColorSurface *>(); delete h.pop<SceGxmDepthStencilSurface *>();
     } else if (cmd.opcode == CommandOpcode::TransferFill) {
@@ -691,9 +931,9 @@ static void trace_scene(CommandList &list, MemState &mem) {
                 printf("\n"); break;
             }
             case GXMState::Program: {
-                const auto ptr = h.pop<Ptr<const void>>();
+                const auto *program = h.pop<browser::WebGPUProgramData *>();
                 const bool fragment = h.pop<bool>();
-                printf("[gxm-decode] program fragment=%d address=%08x\n", fragment, ptr.address());
+                printf("[gxm-decode] program fragment=%d renderer=%p\n", fragment, static_cast<const void *>(program));
                 break;
             }
             case GXMState::UniformBuffer: {
@@ -754,9 +994,30 @@ static void require_guest(MemState &mem, Address address, size_t size) {
         unsupported("invalid guest draw range");
 }
 
-// --- GXS1 scene stream (browser/web/gxm_scene.js is the only consumer) -------
+// The producer owns the recording list until submission. Only successfully
+// recorded commands take a reference, even if allocation throws.
+void set_program(State &state, Context *ctx, Ptr<const void> program, const bool is_fragment) {
+    auto &mem = static_cast<WebState &>(state).env.mem;
+    browser::WebGPUProgramData *backend;
+    bool mask_update = false;
+    if (is_fragment) {
+        require_guest(mem, program.address(), sizeof(SceGxmFragmentProgram));
+        const auto *fp = program.cast<SceGxmFragmentProgram>().get(mem);
+        backend = static_cast<browser::WebGPUFragmentProgram &>(*fp->renderer_data).data;
+        mask_update = fp->is_maskupdate;
+    } else {
+        require_guest(mem, program.address(), sizeof(SceGxmVertexProgram));
+        const auto *vp = program.cast<SceGxmVertexProgram>().get(mem);
+        backend = static_cast<browser::WebGPUVertexProgram &>(*vp->renderer_data).data;
+    }
+    if (!add_state_set_command(ctx, GXMState::Program, backend, is_fragment, mask_update))
+        unsupported("cannot record program binding");
+    backend->retain();
+}
+
+// --- GXS2 scene stream (browser/web/gxm_scene.js is the only consumer) -------
 namespace scene {
-constexpr uint32_t kMagic = 0x31535847; // "GXS1"
+constexpr uint32_t kMagic = 0x32535847; // "GXS2"
 // RegionOpaque: a Region whose copy reads alpha as 1 (a 1BGR texture over an RGBA8 target).
 enum Command : uint32_t { BeginPass = 1, Draw = 2, Texture = 3, EndPass = 4, Region = 6, WriteTexels = 7, RegionOpaque = 8 };
 // Dynamic uniform/storage offsets must honour WebGPU's 256-byte minimum.
@@ -776,9 +1037,12 @@ struct Writer {
         // Extends to offset + size (zero-filling the alignment gap) and
         // returns the bytes at offset.
         uint8_t *extend(size_t offset, size_t size) {
+            if (offset > UINT32_MAX || size > UINT32_MAX - offset || offset < used)
+                unsupported("scene payload overflow");
             if (offset + size > capacity)
                 grow(offset + size);
-            std::memset(buffer.get() + used, 0, offset - used);
+            if (offset != used)
+                std::memset(buffer.get() + used, 0, offset - used);
             used = offset + size;
             return buffer.get() + offset;
         }
@@ -790,7 +1054,14 @@ struct Writer {
             buffer = std::move(replacement);
             capacity = grown;
         }
-    } data;
+        uint8_t *reserve(size_t size, size_t alignment, uint32_t &offset) {
+            const size_t start = align(used, alignment);
+            auto *dest = extend(start, size);
+            offset = static_cast<uint32_t>(start);
+            return dest;
+        }
+    } buf_data, tex_data;
+    uint64_t serial = 0, pass_serial = 0;
     bool pass_open = false;
     // Open pass: its color address and the index of its snapshot flag word.
     Address pass_address = 0;
@@ -807,22 +1078,38 @@ struct Writer {
     }
     uint32_t draws = 0;
     uint32_t pass_first_draw = 0; // `draws` when the open pass began
-    // Vertex streams: Vita3K sizes a stream from its base to the draw's
-    // largest index, and a frame's draws index one growing buffer, so copying
-    // per draw re-sends the same prefix many times. Draws of this submission
-    // that read the same base share one copy of the largest range, taken when
-    // the submission is sent (the guest is stopped until then) or before the
-    // bridge itself writes guest memory.
-    // A flat list, grouped by base when copied: a hash map would allocate a
-    // node per base and submission.
+    // Delay direct copies until submission or a bridge write to guest memory.
+    // Rebasing can give overlapping draws different starting addresses.
     struct StreamSite { uint32_t site; Address base; uint32_t size; }; // site: offset word
     std::vector<StreamSite> stream_sites;
+    struct Conversion {
+        Address source;
+        uint32_t stride, format, components, output_format, size;
+        auto operator<=>(const Conversion &) const = default;
+    };
+    std::map<Conversion, uint32_t> conversions;
+    uint32_t convert(MemState &mem, const browser::WebGPUVertexProgramData::Attribute &attr,
+        Address base, uint32_t stride, uint32_t size) {
+        const Conversion key{base + attr.offset, stride, attr.format, attr.components, attr.output_format, size};
+        auto it = conversions.lower_bound(key);
+        if (it != conversions.end() && it->first == key)
+            return it->second;
+        uint32_t offset;
+        auto *dest = buf_data.reserve(size, 4, offset);
+        attr.convert(dest, Ptr<const uint8_t>(key.source).get(mem), stride, size);
+        conversions.emplace_hint(it, key, offset);
+        timing().converted_vb_bytes.fetch_add(size, std::memory_order_relaxed);
+        return offset;
+    }
     void reset() {
         words.assign(1, kMagic);
-        data.clear();
+        ++serial;
+        buf_data.clear();
+        tex_data.clear();
         pass_open = false;
         draws = 0;
         stream_sites.clear();
+        conversions.clear();
     }
     // Emits the scene-data offset of guest bytes [base, base + size) as a
     // word filled in by copy_streams().
@@ -831,19 +1118,30 @@ struct Writer {
         words.push_back(0);
     }
     void copy_streams(MemState &mem) {
-        std::sort(stream_sites.begin(), stream_sites.end(),
-            [](const StreamSite &a, const StreamSite &b) { return a.base < b.base; });
+        // A shared copy must leave every WebGPU binding offset word-aligned.
+        std::sort(stream_sites.begin(), stream_sites.end(), [](const StreamSite &a, const StreamSite &b) {
+            if (a.base % 4 != b.base % 4) return a.base % 4 < b.base % 4;
+            return a.base < b.base;
+        });
         for (size_t first = 0; first < stream_sites.size();) {
-            size_t last = first;
-            uint32_t size = 0;
-            for (; last < stream_sites.size() && stream_sites[last].base == stream_sites[first].base; ++last)
-                size = std::max(size, stream_sites[last].size);
-            const uint32_t offset = bytes(Ptr<const uint8_t>(stream_sites[first].base).get(mem), size, 4);
+            const Address base = stream_sites[first].base;
+            uint64_t end = uint64_t(base) + stream_sites[first].size;
+            size_t last = first + 1;
+            for (; last < stream_sites.size(); ++last) {
+                const auto &next = stream_sites[last];
+                if (next.base % 4 != base % 4 || next.base >= end) break;
+                end = std::max(end, uint64_t(next.base) + next.size);
+            }
+            const uint32_t size = end - base;
+            const uint32_t offset = bytes(Ptr<const uint8_t>(base).get(mem), size, 4);
             timing().vb_bytes.fetch_add(size, std::memory_order_relaxed);
-            for (; first < last; ++first)
-                words[stream_sites[first].site] = offset;
+            for (; first < last; ++first) {
+                const auto &site = stream_sites[first];
+                words[site.site] = offset + (site.base - base);
+            }
         }
         stream_sites.clear();
+        conversions.clear();
     }
     // Not noexcept: the draw path holds no locals with destructors, so these
     // are direct calls, and noexcept would add a terminate landing pad (an
@@ -851,16 +1149,11 @@ struct Writer {
     void word(uint32_t value) { words.push_back(value); }
     void real(float value) { words.push_back(std::bit_cast<uint32_t>(value)); }
     uint32_t bytes(const void *source, size_t size, size_t alignment) {
-        const size_t offset = align(data.size(), alignment);
-        uint8_t *dest = data.extend(offset, size);
+        uint32_t offset;
+        uint8_t *dest = buf_data.reserve(size, alignment, offset);
         if (size)
             std::memcpy(dest, source, size);
-        return static_cast<uint32_t>(offset);
-    }
-    // Reserve `size` bytes and return a pointer the caller fills in place.
-    uint8_t *reserve(size_t size, size_t alignment, uint32_t &offset) {
-        offset = static_cast<uint32_t>(align(data.size(), alignment));
-        return data.extend(offset, size);
+        return offset;
     }
 };
 Writer &writer() {
@@ -872,22 +1165,27 @@ Writer &writer() {
 // Program ids: one per distinct GXP (renderer_data hash). Translation happens
 // on first use; a failed translation disables only draws using that program.
 struct ProgramRegistry {
-    std::map<Sha256Hash, uint32_t> ids;
-    std::map<uint32_t, bool> ready; // id -> translated successfully
+    std::map<Sha256Hash, int> ids;
+    uint64_t generation = 1;
+    int next_id = 1;
 };
 ProgramRegistry &programs() {
     static ProgramRegistry registry;
     return registry;
 }
-static int program_id(MemState &mem, const renderer::ShaderProgram &program, Ptr<const SceGxmProgram> gxp, bool fragment) {
+template <typename Program>
+static int program_id(Program &program) {
     auto &registry = programs();
-    auto [it, inserted] = registry.ids.emplace(program.hash, static_cast<uint32_t>(registry.ids.size() + 1));
-    const uint32_t id = it->second;
+    if (program.generation == registry.generation && program.gpu_program_id)
+        return program.gpu_program_id;
+    auto [it, inserted] = registry.ids.try_emplace(program.hash, registry.next_id);
     if (inserted) {
-        const auto *bytes = gxp.get(mem);
-        registry.ready[id] = web_gxm_register_program(id, bytes, bytes->size, fragment ? 1 : 0) == 0;
+        ++registry.next_id;
+        if (web_gxm_register_program(it->second, program.gxp_bytes.data(), program.gxp_bytes.size(), std::is_same_v<Program, browser::WebGPUFragmentProgramData>) != 0)
+            it->second = -1;
     }
-    return registry.ready[id] ? int(id) : -1;
+    program.generation = registry.generation;
+    return program.gpu_program_id = it->second;
 }
 
 // The layout of a color surface, or false with a reason when the consumer
@@ -956,6 +1254,13 @@ TextureCache &texture_cache() {
     static TextureCache cache;
     return cache;
 }
+static void reset_gxm_registry() {
+    ++programs().generation;
+    programs().ids.clear();
+    rendered_targets().clear();
+    texture_cache().entries.clear();
+}
+
 // After the bridge itself wrote guest memory: later writes get a new epoch,
 // which rendered targets and texture checks compare against.
 static uint32_t advance_write_epoch(MemState &mem) {
@@ -1166,7 +1471,7 @@ static bool decode_yuv420(MemState &mem, const SceGxmTexture &t, scene::Writer &
     decoded.levels = 1;
     const uint8_t *u_plane = source + luma, *v_plane = source + luma + luma / 4;
     uint32_t offset = 0;
-    uint8_t *dest = out.reserve(size_t(width) * height * 4, 4, offset);
+    uint8_t *dest = out.tex_data.reserve(size_t(width) * height * 4, 4, offset);
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t *row = source + size_t(y) * stride;
         for (uint32_t x = 0; x < width; ++x) {
@@ -1345,7 +1650,7 @@ static bool decode_texture(MemState &mem, const SceGxmTexture &t, scene::Writer 
             // not filterable without an optional feature). F32M is a float with
             // the sign bit ignored (renderer/src/texture/format.cpp).
             const uint32_t sign_mask = base == SCE_GXM_TEXTURE_BASE_FORMAT_F32M ? 0x7fffffffu : 0xffffffffu;
-            uint8_t *dest = out.reserve(size_t(w) * h * 8, 4, offset);
+            uint8_t *dest = out.tex_data.reserve(size_t(w) * h * 8, 4, offset);
             for (uint32_t y = 0; y < h; ++y) {
                 const uint8_t *row = pixels + size_t(y) * stride * 4;
                 for (uint32_t x = 0; x < w; ++x) {
@@ -1364,7 +1669,7 @@ static bool decode_texture(MemState &mem, const SceGxmTexture &t, scene::Writer 
             lw = std::max(lw / 2, 1u); lh = std::max(lh / 2, 1u); w = std::max(w / 2, 1u); h = std::max(h / 2, 1u);
             continue;
         }
-        uint8_t *dest = out.reserve(size_t(w) * h * 4, 4, offset);
+        uint8_t *dest = out.tex_data.reserve(size_t(w) * h * 4, 4, offset);
         for (uint32_t y = 0; y < h; ++y) {
             const uint8_t *row = pixels + size_t(y) * stride * bytes_per_pixel;
             for (uint32_t x = 0; x < w; ++x) {
@@ -1386,13 +1691,6 @@ static bool decode_texture(MemState &mem, const SceGxmTexture &t, scene::Writer 
     return true;
 }
 
-// Texture binding for one unit: id (bit 31 = render-target alias, whose low
-// bits are the guest address / 4) plus sampler words, emitting an upload
-// when the guest bytes changed since the last check.
-struct BoundTexture {
-    uint32_t id = 0;
-    uint32_t min = 0, mag = 0, mip = 0, u = 0, v = 0, lod_max = 0;
-};
 // The texels of a texture that lie in a rendered target, when they are the
 // target's texels: same memory layout and texel format, a whole rectangle
 // inside the surface, and not written by the guest since it was rendered
@@ -1478,7 +1776,7 @@ static TargetMatch match_target(const MemState &mem, const SceGxmTexture &t, Add
     at = {base, x, y, !alpha_one && x == 0 && y == 0 && width == g.width && height == g.height, alpha_one};
     return TargetMatch::Texels;
 }
-// Targets are never forgotten, so memory rendered long ago may lie under
+// Memory rendered long ago may lie under
 // newer ones. A match whose texels were not written since it was rendered
 // is newer than any guest write there; the last rendered such match wins.
 static bool texels_in_target(const MemState &mem, const SceGxmTexture &t, TargetTexels &at, bool &overlaps) {
@@ -1619,12 +1917,10 @@ static bool bind_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &o
 [[gnu::noinline]] static bool upload_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &out, CachedTexture &entry,
     bool unwritten, const char *&why) {
     auto &cache = texture_cache();
-    static scene::Writer scratch; // reused: no locals with destructors (skip_draw)
-    scratch.data.clear();
     DecodedTexture decoded;
     uint64_t hash = 0;
     const double decode_started = emscripten_get_now();
-    const bool decoded_ok = decode_texture(mem, t, scratch, decoded, entry, hash, why);
+    const bool decoded_ok = decode_texture(mem, t, out, decoded, entry, hash, why);
     add_elapsed(timing().decode_us, decode_started);
     if (!decoded_ok)
         return false;
@@ -1649,7 +1945,7 @@ static bool bind_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &o
     out.word(decoded.levels | (decoded.half_float ? 0x10000u : 0u));
     for (uint32_t level = 0; level < decoded.levels; ++level) {
         const auto [offset, size] = decoded.level_bytes[level];
-        out.word(out.bytes(scratch.data.data() + offset, size, 4));
+        out.word(offset);
         timing().tex_bytes.fetch_add(size, std::memory_order_relaxed);
         out.word(size);
     }
@@ -1684,18 +1980,19 @@ static void consume_state(WebContext &ctx, CommandHelper &h, MemState &mem) {
         }
         break;
     case GXMState::Program: {
-        const auto ptr = h.pop<Ptr<const void>>();
+        auto *program = h.pop<browser::WebGPUProgramData *>();
         const bool fragment = h.pop<bool>();
+        program->retain();
         if (fragment) {
-            require_guest(mem, ptr.address(), sizeof(SceGxmFragmentProgram));
-            ctx.record.fragment_program = ptr.cast<SceGxmFragmentProgram>();
-            ctx.record.is_maskupdate = ctx.record.fragment_program.get(mem)->is_maskupdate;
-            ctx.uniforms[1].clear();
+            if (ctx.fragment) ctx.fragment->release();
+            ctx.fragment = static_cast<browser::WebGPUFragmentProgramData *>(program);
+            ctx.record.is_maskupdate = h.pop<bool>();
         } else {
-            require_guest(mem, ptr.address(), sizeof(SceGxmVertexProgram));
-            ctx.record.vertex_program = ptr.cast<SceGxmVertexProgram>();
-            ctx.uniforms[0].clear();
+            if (ctx.vertex) ctx.vertex->release();
+            ctx.vertex = static_cast<browser::WebGPUVertexProgramData *>(program);
         }
+        ctx.uniforms[fragment].clear();
+        ctx.uniform_blocks[fragment].dirty = true;
         break;
     }
     case GXMState::UniformBuffer: {
@@ -1703,11 +2000,7 @@ static void consume_state(WebContext &ctx, CommandHelper &h, MemState &mem) {
         const bool vertex = h.pop<bool>();
         const int block = h.pop<int>();
         const auto size = h.pop<uint32_t>();
-        const renderer::ShaderProgram *program = nullptr;
-        if (vertex && ctx.record.vertex_program)
-            program = ctx.record.vertex_program.get(mem)->renderer_data.get();
-        if (!vertex && ctx.record.fragment_program)
-            program = ctx.record.fragment_program.get(mem)->renderer_data.get();
+        const ShaderProgram *program = vertex ? static_cast<ShaderProgram *>(ctx.vertex) : ctx.fragment;
         if (!program || block < 0 || size_t(block) >= program->uniform_buffer_sizes.size())
             break;
         const auto offset = program->uniform_buffer_data_offsets[block];
@@ -1719,7 +2012,9 @@ static void consume_state(WebContext &ctx, CommandHelper &h, MemState &mem) {
         require_guest(mem, ptr.address(), copied);
         auto &bytes = ctx.uniforms[vertex ? 0 : 1];
         bytes.resize(total);
-        std::memcpy(bytes.data() + size_t(offset) * 4, ptr.get(mem), copied);
+        auto *dest = bytes.data() + size_t(offset) * 4;
+        std::memcpy(dest, ptr.get(mem), copied);
+        ctx.uniform_blocks[vertex ? 0 : 1].dirty = true;
         break;
     }
     case GXMState::Texture: {
@@ -1727,7 +2022,9 @@ static void consume_state(WebContext &ctx, CommandHelper &h, MemState &mem) {
         const auto index = h.pop<uint32_t>();
         const auto texture = h.pop<SceGxmTexture>();
         auto &units = index < 16 ? ctx.fragment_textures : ctx.vertex_textures;
-        units[index & 15] = { true, texture };
+        auto &unit = units[index & 15];
+        if (!unit.bound || std::memcmp(&unit.texture, &texture, sizeof(texture)))
+            unit = { true, texture };
         break;
     }
     case GXMState::VertexStream: {
@@ -1861,9 +2158,9 @@ static void begin_pass(WebContext &ctx, scene::Writer &out) {
     out.pass_address = color.data.address();
     out.pass_first_draw = out.draws;
     out.pass_open = true;
-    static uint64_t passes = 0;
-    rendered_targets()[color.data.address()] = { ctx.geometry,
-        static_cast<SceGxmColorBaseFormat>(color.colorFormat & SCE_GXM_COLOR_BASE_FORMAT_MASK), texture_cache().epoch, ++passes };
+    ++out.pass_serial;
+    rendered_targets()[out.pass_address] = { ctx.geometry,
+        static_cast<SceGxmColorBaseFormat>(color.colorFormat & SCE_GXM_COLOR_BASE_FORMAT_MASK), texture_cache().epoch, out.pass_serial };
 }
 
 // --- Draws -----------------------------------------------------------------
@@ -1877,17 +2174,68 @@ static uint32_t topology_index(SceGxmPrimitiveType primitive) {
     }
 }
 
-[[gnu::noinline]] static void skip_attribute(uint32_t format, uint32_t components) {
-    char detail[32];
-    std::snprintf(detail, sizeof(detail), "%ux%u", format, components);
-    skip_draw("vertex attribute format ", detail);
+static uint32_t emit_uniform(scene::Writer &out, UniformBlock &block, const void *bytes, size_t size, bool compare) {
+    if (block.serial == out.serial && block.size == size
+        && ((!compare && !block.dirty) || !size || !std::memcmp(out.buf_data.data() + block.offset, bytes, size))) {
+        block.dirty = false;
+        return block.offset;
+    }
+    const auto offset = out.bytes(bytes, size, scene::kUniformAlign);
+    // Storage bindings always expose at least a vec4, even for an empty stage.
+    if (size < 16)
+        out.buf_data.extend(size_t(offset) + 16, 0);
+    block = {offset, size, out.serial, false};
+    timing().uniform_bytes.fetch_add(size, std::memory_order_relaxed);
+    return offset;
 }
+
+struct IndexRange {
+    uint32_t first = UINT32_MAX, last = 0;
+};
+
+template <typename Index>
+static Index read_index(const uint8_t *bytes, uint32_t n) {
+    Index index;
+    std::memcpy(&index, bytes + n * sizeof(Index), sizeof(Index));
+    return index;
+}
+
+template <typename Index>
+static IndexRange index_range(const uint8_t *bytes, uint32_t count) {
+    IndexRange range;
+    for (uint32_t n = 0; n < count; ++n) {
+        const Index index = read_index<Index>(bytes, n);
+        range.first = std::min(range.first, uint32_t(index));
+        range.last = std::max(range.last, uint32_t(index));
+    }
+    return range;
+}
+
+template <typename Index>
+static void emit_indices(uint8_t *dest, const uint8_t *source, uint32_t count, uint32_t first, bool fan, bool gather) {
+    const auto emit = [&](uint32_t n) {
+        const Index index = gather ? n : read_index<Index>(source, n) - first;
+        std::memcpy(dest, &index, sizeof(Index));
+        dest += sizeof(Index);
+    };
+    if (fan) {
+        for (uint32_t k = 1; k + 1 < count; ++k) {
+            emit(0);
+            emit(k);
+            emit(k + 1);
+        }
+    } else {
+        for (uint32_t k = 0; k < count; ++k)
+            emit(k);
+    }
+}
+
 static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene::Writer &out) {
     const auto primitive = h.pop<SceGxmPrimitiveType>();
     const auto format = h.pop<SceGxmIndexFormat>();
     const auto indices = h.pop<Ptr<const uint8_t>>();
     const auto count = h.pop<uint32_t>(), instances = h.pop<uint32_t>();
-    if (!out.pass_open || !ctx.has_surface || !ctx.record.vertex_program || !ctx.record.fragment_program)
+    if (!out.pass_open || !ctx.has_surface || !ctx.vertex || !ctx.fragment)
         return skip_draw("draw without surface or programs");
     if (instances != 1)
         return skip_draw("instanced draw");
@@ -1895,19 +2243,19 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
         return skip_draw("triangle-edges primitive");
     if (!count || (format != SCE_GXM_INDEX_FORMAT_U16 && format != SCE_GXM_INDEX_FORMAT_U32))
         return skip_draw("index format");
-    const auto *vp = ctx.record.vertex_program.get(mem);
-    const auto *fp = ctx.record.fragment_program.get(mem);
-    if (!vp->renderer_data || !fp->renderer_data)
-        return skip_draw("program without renderer data");
-    if (fp->program.get(mem)->is_frag_color_used())
+    auto &vertex = *ctx.vertex;
+    auto &fragment = *ctx.fragment;
+    if (vertex.slot_count > browser::WebGPUVertexProgramData::max_vertex_buffers)
+        return skip_draw("too many WebGPU vertex buffers");
+    if (fragment.reads_color)
         out.words[out.pass_snapshot_word] |= 2;
-    const int vs = program_id(mem, *vp->renderer_data, vp->program, false);
-    const int fs = program_id(mem, *fp->renderer_data, fp->program, true);
+    const int vs = program_id(vertex);
+    const int fs = program_id(fragment);
     if (vs < 0 || fs < 0)
         return skip_draw("untranslated program");
     GXM_TRACE("draw prim=%d count=%u vs=%d fs=%d\n", int(primitive), count, vs, fs);
     for (int i = 0; i < 2; ++i) {
-        const auto &program = i == 0 ? static_cast<const renderer::ShaderProgram &>(*vp->renderer_data) : *fp->renderer_data;
+        const auto &program = i == 0 ? static_cast<const ShaderProgram &>(vertex) : fragment;
         if (ctx.uniforms[i].size() != program.max_total_uniform_buffer_storage * 4)
             ctx.uniforms[i].resize(program.max_total_uniform_buffer_storage * 4);
     }
@@ -1918,161 +2266,137 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
     std::array<UnitBinding, 32> units;
     uint32_t unit_count = 0;
     for (int stage = 0; stage < 2; ++stage) {
-        const auto used = stage == 0 ? fp->renderer_data->textures_used : vp->renderer_data->textures_used;
+        const auto used = stage == 0 ? fragment.textures_used : vertex.textures_used;
         auto &bound_units = stage == 0 ? ctx.fragment_textures : ctx.vertex_textures;
         for (uint32_t unit = 0; unit < 16; ++unit) {
             if (!used[unit])
                 continue;
             if (!bound_units[unit].bound)
                 return skip_draw("sampled texture unit without a texture");
-            BoundTexture bound;
-            const char *why = "";
-            if (!bind_texture(mem, bound_units[unit].texture, out, bound, why)) {
-                report_skipped_texture(mem, bound_units[unit].texture, why);
-                return skip_draw("texture: ", why);
-            }
-            units[unit_count++] = {unit | (stage == 1 ? 16u : 0u), bound};
-        }
-    }
-
-    // Vertex streams and attributes.
-    const size_t stream_count = vp->streams.size();
-    std::array<Address, SCE_GXM_MAX_VERTEX_STREAMS> stream_base{};
-    std::array<uint32_t, SCE_GXM_MAX_VERTEX_STREAMS> stream_size{};
-    for (size_t i = 0; i < stream_count; ++i) {
-        const auto &stream = ctx.record.vertex_streams[i];
-        if (gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(vp->streams[i].indexSource)))
-            return skip_draw("instanced vertex stream");
-        if (!stream.data || !stream.size || stream.size > (16u << 20))
-            return skip_draw("vertex stream range");
-        require_guest(mem, stream.data.address(), stream.size);
-        stream_base[i] = stream.data.address();
-        stream_size[i] = static_cast<uint32_t>(stream.size);
-    }
-    struct Attribute { uint32_t location, stream, offset, format, components; };
-    std::array<Attribute, 16> attributes; // SCE_GXM_MAX_VERTEX_ATTRIBUTES
-    uint32_t attribute_count = 0;
-    for (const auto &a : vp->attributes) {
-        const auto info = vp->renderer_data->attribute_infos.find(a.regIndex);
-        if (info == vp->renderer_data->attribute_infos.end())
-            continue; // stripped symbol: the shader does not read it
-        if (a.format > SCE_GXM_ATTRIBUTE_FORMAT_F32 || a.streamIndex >= stream_count || !a.componentCount || a.componentCount > 4)
-            return skip_attribute(a.format, a.componentCount);
-        if (attribute_count == attributes.size())
-            unsupported("more vertex attributes than GXM allows");
-        attributes[attribute_count++] = {info->second.location, a.streamIndex, a.offset, uint32_t(a.format), a.componentCount};
-    }
-
-    // Indices; fans become lists with the same provoking vertex.
-    const size_t index_size = format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4;
-    require_guest(mem, indices.address(), size_t(count) * index_size);
-
-    // Attributes WebGPU cannot fetch as the shader reads them become float32
-    // copies in extra streams: GXM converts non-normalized integers to float
-    // (desktop uses USCALED/SSCALED formats, which WebGPU lacks), and WebGPU
-    // has no one- or three-component 8/16-bit formats. It also requires
-    // four-byte-aligned stream strides, so every attribute in a packed
-    // stream must move, and an attribute to fit within its stride: GXM reads
-    // one that runs past it from the next vertex's bytes (Fruit Ninja: three
-    // floats at stride 8), which the copy reproduces. An invalid layout
-    // rejects the whole command buffer.
-    struct Converted { uint32_t offset, size, format; float first[3]; };
-    std::array<Converted, SCE_GXM_MAX_VERTEX_STREAMS> converted;
-    uint32_t converted_count = 0, vertex_count = 0;
-    for (uint32_t k = 0; k < attribute_count; ++k) {
-        auto &attr = attributes[k];
-        const bool scaled = attr.format <= SCE_GXM_ATTRIBUTE_FORMAT_S16;
-        const bool odd = attr.format <= SCE_GXM_ATTRIBUTE_FORMAT_F16 && attr.components != 2 && attr.components != 4;
-        const uint32_t attr_stride = vp->streams[attr.stream].stride;
-        const bool packed = attr_stride % 4 != 0;
-        const bool overruns = attr_stride && attr.offset
-            + attr.components * gxm::attribute_format_size(static_cast<SceGxmAttributeFormat>(attr.format)) > attr_stride;
-        if (!scaled && !odd && !packed && !overruns)
-            continue;
-        if (stream_count + converted_count == SCE_GXM_MAX_VERTEX_STREAMS)
-            return skip_draw("too many converted vertex attributes");
-        if (!vertex_count) {
-            const uint8_t *index_bytes = indices.get(mem);
-            uint32_t highest = 0;
-            for (uint32_t n = 0; n < count; ++n) {
-                uint32_t index;
-                if (index_size == 2) { uint16_t v; std::memcpy(&v, index_bytes + n * 2, 2); index = v; }
-                else std::memcpy(&index, index_bytes + n * 4, 4);
-                highest = std::max(highest, index);
-            }
-            vertex_count = highest + 1;
-        }
-        const uint32_t components = attr.components;
-        const uint32_t stride = vp->streams[attr.stream].stride;
-        const uint32_t element = gxm::attribute_format_size(static_cast<SceGxmAttributeFormat>(attr.format));
-        const uint8_t *source = Ptr<const uint8_t>(stream_base[attr.stream]).get(mem);
-        const uint32_t source_size = stream_size[attr.stream];
-        Converted &copy = converted[converted_count];
-        copy.size = vertex_count * components * 4;
-        float *dest = reinterpret_cast<float *>(out.reserve(copy.size, 4, copy.offset));
-        timing().converted_vb_bytes.fetch_add(copy.size, std::memory_order_relaxed);
-        for (uint32_t v = 0; v < vertex_count; ++v) {
-            const uint64_t at = uint64_t(v) * stride + attr.offset;
-            for (uint32_t c = 0; c < components; ++c) {
-                float value = 0;
-                const uint64_t byte = at + uint64_t(c) * element;
-                if (byte + element <= source_size) {
-                    const uint8_t *e = source + byte;
-                    uint16_t h = 0;
-                    if (element == 2) std::memcpy(&h, e, 2);
-                    switch (attr.format) {
-                    case SCE_GXM_ATTRIBUTE_FORMAT_U8: value = float(e[0]); break;
-                    case SCE_GXM_ATTRIBUTE_FORMAT_S8: value = float(int8_t(e[0])); break;
-                    case SCE_GXM_ATTRIBUTE_FORMAT_U16: value = float(h); break;
-                    case SCE_GXM_ATTRIBUTE_FORMAT_S16: value = float(int16_t(h)); break;
-                    case SCE_GXM_ATTRIBUTE_FORMAT_U8N: value = e[0] / 255.0f; break;
-                    case SCE_GXM_ATTRIBUTE_FORMAT_S8N: value = std::max(int8_t(e[0]) / 127.0f, -1.0f); break;
-                    case SCE_GXM_ATTRIBUTE_FORMAT_U16N: value = h / 65535.0f; break;
-                    case SCE_GXM_ATTRIBUTE_FORMAT_S16N: value = std::max(int16_t(h) / 32767.0f, -1.0f); break;
-                    case SCE_GXM_ATTRIBUTE_FORMAT_F32: std::memcpy(&value, e, sizeof(value)); break;
-                    case SCE_GXM_ATTRIBUTE_FORMAT_F16: {
-                        // IEEE half to float (no Wasm half type here).
-                        const uint32_t sign = uint32_t(h & 0x8000) << 16, exponent = (h >> 10) & 31, mantissa = h & 1023;
-                        uint32_t bits;
-                        if (exponent == 31) bits = sign | 0x7f800000 | (mantissa << 13);
-                        else if (exponent) bits = sign | ((exponent + 112) << 23) | (mantissa << 13);
-                        else if (mantissa) {
-                            uint32_t m = mantissa, shift = 0;
-                            while (!(m & 1024)) { m <<= 1; ++shift; }
-                            bits = sign | ((113 - shift) << 23) | ((m & 1023) << 13);
-                        } else bits = sign;
-                        std::memcpy(&value, &bits, 4);
-                        break;
-                    }
-                    default: break;
-                    }
+            auto &binding = bound_units[unit];
+            if (binding.pass != out.pass_serial || binding.epoch != texture_cache().epoch || texture_verify()) {
+                const char *why = "";
+                if (!bind_texture(mem, binding.texture, out, binding.resolved, why)) {
+                    report_skipped_texture(mem, binding.texture, why);
+                    return skip_draw("texture: ", why);
                 }
-                dest[v * components + c] = value;
+                binding.pass = out.pass_serial;
+                binding.epoch = texture_cache().epoch;
             }
+            units[unit_count++] = {unit | (stage == 1 ? 16u : 0u), binding.resolved};
         }
-        attr.stream = uint32_t(stream_count + converted_count);
-        attr.offset = 0;
-        copy.format = attr.format;
-        for (uint32_t c = 0; c < 3; ++c) copy.first[c] = vertex_count && c < components ? dest[c] : 0.0f;
-        attr.format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
-        ++converted_count;
     }
+
+    const size_t index_size = format == SCE_GXM_INDEX_FORMAT_U16 ? 2 : 4;
+    if (count > UINT32_MAX / index_size)
+        unsupported("index data overflow");
+    require_guest(mem, indices.address(), size_t(count) * index_size);
+    const uint8_t *index_bytes = indices.get(mem);
+    const auto range = index_size == 2 ? index_range<uint16_t>(index_bytes, count)
+                                       : index_range<uint32_t>(index_bytes, count);
+    // Reindex only when the shader cannot observe the original vertex ID.
+    constexpr uint32_t max_span_per_index = 4;
+    const bool converts = vertex.slot_count > std::popcount(vertex.direct_streams);
+    const uint32_t first = !vertex.uses_vertex_id && converts ? range.first : 0;
+    const uint64_t span = uint64_t(range.last) - range.first + 1;
+    const bool gather = !vertex.uses_vertex_id && (range.last - first > vertex.max_contiguous_index
+        || (vertex.max_contiguous_index != UINT32_MAX && span > uint64_t(count) * max_span_per_index));
+    const uint32_t highest = gather ? count - 1 : range.last - first;
+    const auto index_at = [&](uint32_t n) {
+        return index_size == 2 ? read_index<uint16_t>(index_bytes, n) : read_index<uint32_t>(index_bytes, n);
+    };
+
+    struct Binding { uint32_t stride, offset, size; Address guest; };
+    std::array<Binding, browser::WebGPUVertexProgramData::max_vertex_buffers> bindings{};
+    std::array<Address, SCE_GXM_MAX_VERTEX_STREAMS> stream_base{};
+    uint32_t direct_slot = 0;
+    for (auto mask = vertex.used_streams; mask; mask &= mask - 1) {
+        const auto i = std::countr_zero(mask);
+        const auto &stream = ctx.record.vertex_streams[i];
+        if (gxm::is_stream_instancing(static_cast<SceGxmIndexSource>(vertex.streams[i].indexSource)))
+            return skip_draw("instanced vertex stream");
+        const uint32_t stride = vertex.streams[i].stride;
+        const uint32_t extent = vertex.vertex_extent[i];
+        const Address base = stream.data.address();
+        if (!base || uint64_t(base) + uint64_t(range.last) * stride + extent > (uint64_t(1) << 32))
+            return skip_draw("vertex stream range");
+        stream_base[i] = gather ? base : base + first * stride;
+        if (gather && stride) {
+            for (uint32_t n = 0; n < count; ++n)
+                require_guest(mem, base + index_at(n) * stride, extent);
+        } else {
+            const uint64_t size = uint64_t(highest) * stride + extent;
+            if (size > vertex.stream_limit)
+                return skip_draw("vertex stream range");
+            require_guest(mem, stream_base[i], size);
+        }
+
+        const auto &direct = vertex.direct_ranges[i];
+        if (!direct.end) continue;
+        auto &binding = bindings[direct_slot++];
+        const Address source = stream_base[i] + direct.begin;
+        if (!gather || !stride) {
+            binding = {stride, 0, highest * stride + direct.width(), source};
+            continue;
+        }
+        binding.stride = align(direct.width(), 4u);
+        const uint64_t size = uint64_t(highest) * binding.stride + direct.width();
+        if (size > UINT32_MAX) unsupported("gathered vertex data overflow");
+        binding.size = size;
+        auto *dest = out.buf_data.reserve(binding.size, 4, binding.offset);
+        for (uint32_t n = 0; n < count; ++n) {
+            const auto *src = Ptr<const uint8_t>(source + index_at(n) * stride).get(mem);
+            std::memcpy(dest + n * binding.stride, src, direct.width());
+        }
+        timing().vb_bytes.fetch_add(size, std::memory_order_relaxed);
+    }
+    const uint32_t attribute_count = vertex.attribute_count;
+    const auto &attributes = vertex.attributes;
+    for (uint32_t k = 0; k < attribute_count; ++k) {
+        const auto &attr = attributes[k];
+        if (!attr.needs_conversion)
+            continue;
+        const uint64_t size = attr.converted_size(highest);
+        if (size > UINT32_MAX)
+            unsupported("converted vertex data overflow");
+        auto &copy = bindings[attr.slot];
+        copy.size = uint32_t(size);
+        copy.stride = attr.converted_stride;
+        const Address base = stream_base[attr.stream];
+        const uint32_t stride = vertex.streams[attr.stream].stride;
+        if (gather && stride) {
+            auto *dest = out.buf_data.reserve(copy.size, 4, copy.offset);
+            for (uint32_t n = 0; n < count; ++n) {
+                const auto *src = Ptr<const uint8_t>(base + index_at(n) * stride + attr.offset).get(mem);
+                attr.convert(dest + n * copy.stride, src, stride, copy.stride);
+            }
+            timing().converted_vb_bytes.fetch_add(size, std::memory_order_relaxed);
+        } else {
+            copy.offset = out.convert(mem, attr, base, stride, copy.size);
+        }
+    }
+    const size_t output_index_size = gather && count > 65536 ? 4 : index_size;
     uint32_t index_offset = 0, index_count = count;
-    if (primitive == SCE_GXM_PRIMITIVE_TRIANGLE_FAN) {
+    const bool fan = primitive == SCE_GXM_PRIMITIVE_TRIANGLE_FAN;
+    if (fan) {
         if (count < 3)
             return;
+        if (count - 2 > UINT32_MAX / 3 / output_index_size)
+            unsupported("triangle fan overflow");
         index_count = (count - 2) * 3;
-        uint8_t *dest = out.reserve(size_t(index_count) * index_size, 4, index_offset);
-        const uint8_t *source = indices.get(mem);
-        for (uint32_t k = 1; k + 1 < count; ++k) {
-            std::memcpy(dest, source, index_size); dest += index_size;
-            std::memcpy(dest, source + k * index_size, index_size); dest += index_size;
-            std::memcpy(dest, source + (k + 1) * index_size, index_size); dest += index_size;
-        }
-    } else {
-        index_offset = out.bytes(indices.get(mem), size_t(count) * index_size, 4);
     }
-    timing().ib_bytes.fetch_add(size_t(index_count) * index_size, std::memory_order_relaxed);
+    if (!gather && !first && !fan) {
+        index_offset = out.bytes(index_bytes, size_t(count) * index_size, 4);
+    } else {
+        if (index_count > UINT32_MAX / output_index_size)
+            unsupported("index data overflow");
+        auto *dest = out.buf_data.reserve(size_t(index_count) * output_index_size, 4, index_offset);
+        if (output_index_size == 2)
+            emit_indices<uint16_t>(dest, index_bytes, count, first, fan, gather);
+        else
+            emit_indices<uint32_t>(dest, index_bytes, count, first, fan, gather);
+    }
+    timing().ib_bytes.fetch_add(size_t(index_count) * output_index_size, std::memory_order_relaxed);
 
     // Render info blocks (see renderer/src/vulkan/scene.cpp). Render pixels:
     // the surface times its downscale; the shaders see guest coordinates,
@@ -2087,7 +2411,7 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
         ctx.record.back_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED ? 1.0f : 0.0f,
         ctx.record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED ? 1.0f : 0.0f,
         ctx.record.writing_mask, 0.0f, float(ctx.internal_scale * ctx.samples), 0, 0, 0}; // [4] res_multiplier
-    const uint32_t vs_info_offset = out.bytes(vs_info, sizeof(vs_info), scene::kUniformAlign);
+    const uint32_t vs_info_offset = emit_uniform(out, ctx.info_blocks[0], vs_info, sizeof(vs_info), true);
     if (gxm_tracing()) {
         GXM_TRACE("  vs_info flip=%.2f,%.2f flag=%.0f screen=%.0fx%.0f z=%.3f+%.3f uniforms=%zu/%zu\n", vs_info[0], vs_info[1], vs_info[4],
             vs_info[5], vs_info[6], vs_info[7], vs_info[8], ctx.uniforms[0].size(), ctx.uniforms[1].size());
@@ -2099,25 +2423,33 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
         }
         for (uint32_t k = 0; k < attribute_count; ++k) {
             const auto &attr = attributes[k];
-            if (attr.stream >= stream_count) {
-                const Converted &copy = converted[attr.stream - stream_count];
-                GXM_TRACE("  attr loc=%u converted from fmt=%u to float32 x%u v0=%g,%g,%g\n", attr.location, copy.format, attr.components,
-                    copy.first[0], attr.components > 1 ? copy.first[1] : 0.0f, attr.components > 2 ? copy.first[2] : 0.0f);
+            if (attr.needs_conversion) {
+                const auto &copy = bindings[attr.slot];
+                float first[3] = {};
+                for (uint32_t c = 0; c < std::min(attr.components, 3u); ++c) {
+                    uint32_t bits;
+                    std::memcpy(&bits, out.buf_data.data() + copy.offset + c * 4, 4);
+                    first[c] = attr.output_format == browser::WebGPUVertexProgramData::uint32_format ? float(bits)
+                        : attr.output_format == browser::WebGPUVertexProgramData::sint32_format ? float(int32_t(bits))
+                        : std::bit_cast<float>(bits);
+                }
+                GXM_TRACE("  attr loc=%u converted from fmt=%u to fmt=%u x%u stride=%u bytes=%u v0=%g,%g,%g\n",
+                    attr.location, attr.format, attr.output_format, attr.components, copy.stride, copy.size, first[0], first[1], first[2]);
                 continue;
             }
-            const uint8_t *vertex = Ptr<const uint8_t>(stream_base[attr.stream] + attr.offset).get(mem);
+            const auto &binding = bindings[attr.slot];
+            const uint8_t *source = binding.guest ? Ptr<const uint8_t>(binding.guest + attr.offset).get(mem)
+                                                 : out.buf_data.data() + binding.offset + attr.offset;
             float v[4] = {};
             if (attr.format == SCE_GXM_ATTRIBUTE_FORMAT_F32)
-                std::memcpy(v, vertex, std::min<uint32_t>(attr.components, 4) * 4);
+                std::memcpy(v, source, std::min<uint32_t>(attr.components, 4) * 4);
             GXM_TRACE("  attr loc=%u fmt=%u x%u stride=%u v0=%g,%g,%g,%g\n", attr.location, attr.format, attr.components,
-                vp->streams[attr.stream].stride, v[0], v[1], v[2], v[3]);
+                binding.stride, v[0], v[1], v[2], v[3]);
         }
     }
-    const uint32_t fs_info_offset = out.bytes(fs_info, sizeof(fs_info), scene::kUniformAlign);
-    const uint32_t vs_uniforms = out.bytes(ctx.uniforms[0].data(), ctx.uniforms[0].size(), scene::kUniformAlign);
-    const uint32_t fs_uniforms = out.bytes(ctx.uniforms[1].data(), ctx.uniforms[1].size(), scene::kUniformAlign);
-    timing().uniform_bytes.fetch_add(sizeof(vs_info) + sizeof(fs_info) + ctx.uniforms[0].size() + ctx.uniforms[1].size(),
-        std::memory_order_relaxed);
+    const uint32_t fs_info_offset = emit_uniform(out, ctx.info_blocks[1], fs_info, sizeof(fs_info), true);
+    const uint32_t vs_uniforms = emit_uniform(out, ctx.uniform_blocks[0], ctx.uniforms[0].data(), ctx.uniforms[0].size(), false);
+    const uint32_t fs_uniforms = emit_uniform(out, ctx.uniform_blocks[1], ctx.uniforms[1].data(), ctx.uniforms[1].size(), false);
 
     // Viewport rect (vulkan sync_viewport_real, positive height) and scissor,
     // in render pixels.
@@ -2149,14 +2481,13 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
         int(ctx.record.region_clip_mode), ctx.region_clip[0], ctx.region_clip[1], ctx.region_clip[2], ctx.region_clip[3],
         sx, sy, sw, sh, vx, vy, vw, vh, int(ctx.record.viewport_flat), render_width, render_height);
 
-    const auto *webgpu_fp = static_cast<const browser::WebGPUFragmentProgram *>(fp->renderer_data.get());
-    const auto &blend = webgpu_fp->blend;
+    const auto &blend = fragment.blend;
     const bool two_sided = ctx.record.two_sided == SCE_GXM_TWO_SIDED_ENABLED;
     const auto &front_op = ctx.record.front_stencil_state_op;
     const auto &back_op = two_sided ? ctx.record.back_stencil_state_op : front_op;
     const auto &front_values = ctx.record.front_stencil_state_values;
     const bool fragment_disabled = ctx.record.front_side_fragment_program_mode == SCE_GXM_FRAGMENT_PROGRAM_DISABLED
-        || fp->program.get(mem)->has_no_effect();
+        || fragment.no_effect;
 
     out.word(scene::Draw);
     out.word(uint32_t(vs));
@@ -2178,26 +2509,26 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
     out.word(front_values.compare_mask);
     out.word(front_values.write_mask);
     out.word(front_values.ref);
-    out.word(uint32_t(stream_count + converted_count));
-    for (size_t i = 0; i < stream_count; ++i) {
-        // Packed streams have no remaining attributes; keep their unused
-        // slots valid without changing the stride used to read guest data.
-        out.word(align(vp->streams[i].stride, 4));
-        out.stream(stream_base[i], stream_size[i]);
-        out.word(stream_size[i]);
-    }
-    for (uint32_t i = 0; i < converted_count; ++i) {
-        out.word(converted[i].size / std::max(vertex_count, 1u));
-        out.word(converted[i].offset);
-        out.word(converted[i].size);
+    out.word(vertex.slot_count);
+    for (uint32_t i = 0; i < vertex.slot_count; ++i) {
+        const auto &binding = bindings[i];
+        out.word(binding.stride);
+        if (binding.guest)
+            out.stream(binding.guest, binding.size);
+        else
+            out.word(binding.offset);
+        out.word(binding.size);
     }
     out.word(attribute_count);
     for (uint32_t i = 0; i < attribute_count; ++i) {
         const auto &a = attributes[i];
-        for (const uint32_t value : {a.location, a.stream, a.offset, a.format, a.components})
-            out.word(value);
+        out.word(a.location);
+        out.word(a.slot);
+        out.word(a.needs_conversion ? 0 : a.offset);
+        out.word(a.output_format);
+        out.word(a.components);
     }
-    out.word(uint32_t(index_size));
+    out.word(uint32_t(output_index_size));
     out.word(index_count);
     out.word(index_offset);
     out.real(vx); out.real(vy); out.real(vw); out.real(vh);
@@ -2231,24 +2562,28 @@ static bool submit_scene(scene::Writer &out, MemState &mem) {
     // WebGPU writes whole words (writeBuffer throws otherwise and the scene
     // is lost); the last append, an index list or a stream copy, may end
     // mid-word.
-    out.data.extend(align(out.data.size(), 4), 0);
+    if (out.buf_data.size() % 4)
+        out.buf_data.extend(align(out.buf_data.size(), 4), 0);
+    GXM_TRACE("submit draws=%u buffer=%zu vb_bytes=%llu converted_vb_bytes=%llu\n", out.draws, out.buf_data.size(),
+        static_cast<unsigned long long>(timing().vb_bytes.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(timing().converted_vb_bytes.load(std::memory_order_relaxed)));
     int result = 0;
     if (out.words.size() > 1) {
         for (;;) {
             const double started = emscripten_get_now();
             uint32_t wait_us = 0, submit_us = UINT32_MAX;
-            result = web_gxm_submit(out.words.data(), uint32_t(out.words.size()), out.data.data(), uint32_t(out.data.size()),
-                &wait_us, &submit_us);
+            result = web_gxm_submit(out.words.data(), uint32_t(out.words.size()), out.buf_data.data(), uint32_t(out.buf_data.size()),
+                out.tex_data.data(), uint32_t(out.tex_data.size()), &wait_us, &submit_us);
             if (submit_us != UINT32_MAX) {
                 timing().submit_us.fetch_add(submit_us, std::memory_order_relaxed);
                 timing().queue_wait_us.fetch_add(wait_us, std::memory_order_relaxed);
             } else {
-                // Older coordinators and the single Worker time submission here.
+                // The single Worker times submission here.
                 add_elapsed(timing().submit_us, started);
             }
             if (result != 1) break;
             // Do not reset the writer or publish notifications until the
-            // complete stream has been accepted, including Protocol 1 retries.
+            // complete stream has been accepted, including capacity retries.
             if (!wait_for_gpu_capacity() || gxm_failed.load(std::memory_order_acquire)) { result = -1; break; }
         }
     }
@@ -2281,13 +2616,13 @@ static void write_texels(MemState &mem, scene::Writer &out, Address base, const 
     const uint8_t *guest = Ptr<const uint8_t>(base).get(mem);
     uint32_t data_offset = 0, mask_offset = 0xffffffffu;
     const size_t count = size_t(w) * h;
-    uint8_t *texels = out.reserve(count * g.pixel_bytes, 4, data_offset);
+    uint8_t *texels = out.tex_data.reserve(count * g.pixel_bytes, 4, data_offset);
     for (uint32_t y = 0; y < h; ++y)
         for (uint32_t x = 0; x < w; ++x)
             std::memcpy(texels + (size_t(y) * w + x) * g.pixel_bytes, guest + g.byte_offset(marked.x0 + x, marked.y0 + y), g.pixel_bytes);
     const bool masked = marked.count != count;
     if (masked) {
-        uint8_t *mask = out.reserve(count, 4, mask_offset);
+        uint8_t *mask = out.tex_data.reserve(count, 4, mask_offset);
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x)
                 mask[size_t(y) * w + x] = marks[size_t(marked.y0 + y) * g.width + marked.x0 + x] ? 0xff : 0;
@@ -2653,7 +2988,7 @@ struct Submission {
     std::vector<SurfaceReadback> readbacks;
     int result = 0;
 };
-[[gnu::noinline]] static void publish(State &state, MemState &mem, scene::Writer &out, Submission &sub) {
+[[gnu::noinline]] static void publish(MemState &mem, scene::Writer &out, Submission &sub) {
     if (gxm_failed.load(std::memory_order_acquire) || !submit_scene(out, mem))
         unsupported("scene submission failed (see browser log)");
     for (const auto &readback : sub.readbacks)
@@ -2661,7 +2996,7 @@ struct Submission {
     sub.readbacks.clear();
     bool notified = false;
     {
-        std::unique_lock<std::mutex> lock(state.notification_mutex);
+        std::unique_lock<std::mutex> lock(notification_mutex);
         // Presentation can fail independently, including during readback.
         if (gxm_failed.load(std::memory_order_acquire))
             unsupported("GXM failed before publication (see browser log)");
@@ -2682,9 +3017,11 @@ struct Submission {
     }
     sub.completions.clear();
     if (notified)
-        state.notification_ready.notify_all();
+        notification_ready.notify_all();
 }
 static void release_command(Context *ctx, Command *cmd) {
+    // A linked deferred list owns its commands across executions.
+    if (cmd->flags & Command::FLAG_NO_FREE) return;
     destroy_command_payload(*cmd);
     if (ctx) ctx->free_func(cmd);
     else generic_command_free(cmd);
@@ -2754,7 +3091,7 @@ static void consume_commands(State &state, Context *ctx, Command *&cursor, MemSt
             consume_draw(static_cast<WebContext &>(*ctx), helper, mem, out);
             break;
         case CommandOpcode::SyncSurfaceData: {
-            // Published after the scene is submitted, as the desktop path
+            // Published after batch acceptance, as the desktop path
             // does (renderer/src/vulkan/scene.cpp signal_notifications).
             const auto vertex = helper.pop<SceGxmNotification>(), fragment = helper.pop<SceGxmNotification>();
             for (const auto &n : {vertex, fragment}) if (n.address)
@@ -2783,7 +3120,7 @@ static void consume_commands(State &state, Context *ctx, Command *&cursor, MemSt
             require_guest(mem, sync.address(), sizeof(SceGxmSyncObject));
             // A signal earlier in this list must be visible to the wait.
             if ((!sub.completions.empty() || out.words.size() > 1) && !out.pass_open)
-                publish(state, mem, out, sub);
+                publish(mem, out, sub);
             const auto result = wishlist(sync.get(mem), timestamp);
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
             // BeginScene waits for the display queue, which stops before the
@@ -2880,7 +3217,7 @@ static void consume_list(State &state, Context *ctx, Command *first, uint32_t ep
                 release_command(ctx, failed);
             }
         }
-        publish(state, mem, out, sub);
+        publish(mem, out, sub);
         add_elapsed(timing().build_us, started);
     } catch (...) {
         if (!survey_mode())
@@ -2911,6 +3248,13 @@ struct SceneQueue {
     bool busy = false;
     bool started = false; // the thread is detached, so not joinable
     size_t inline_active = 0;
+
+    bool is_idle() const { return lists.empty() && !busy && !inline_active; }
+
+    void on_completion() {
+        if (!is_idle()) return;
+        idle.notify_all();
+    }
 };
 SceneQueue &scene_queue() {
     static SceneQueue queue;
@@ -2935,8 +3279,7 @@ void scene_thread_main(SceneQueue &queue) {
         }
         lock.lock();
         queue.busy = false;
-        if (queue.lists.empty())
-            queue.idle.notify_all();
+        queue.on_completion();
     }
 }
 } // namespace
@@ -2944,7 +3287,7 @@ void scene_thread_main(SceneQueue &queue) {
 void drain_scene_queue() {
     auto &queue = scene_queue();
     std::unique_lock<std::mutex> lock(queue.mutex);
-    queue.idle.wait(lock, [&] { return queue.lists.empty() && !queue.busy && queue.inline_active == 0; });
+    queue.idle.wait(lock, [&] { return queue.is_idle(); });
 }
 #endif
 
@@ -2988,8 +3331,8 @@ void submit_command_list(State &state, Context *ctx, CommandList &list) {
         }
         ~InlineGuard() {
             std::lock_guard<std::mutex> lock(queue.mutex);
-            if (--queue.inline_active == 0 && queue.lists.empty() && !queue.busy)
-                queue.idle.notify_all();
+            --queue.inline_active;
+            queue.on_completion();
         }
     };
     const InlineGuard inline_guard(scene_queue());
@@ -3019,6 +3362,8 @@ namespace browser {
 // memory.
 bool gxm_present_gpu_target(EmuEnvState &env, uint32_t base) {
     // The scene thread can be waiting for this display callback under gxm_mutex.
+    if (!env.gxm.initialized.load(std::memory_order_acquire))
+        return false;
     if (gxm_failed.load(std::memory_order_acquire))
         unsupported("GXM already failed (see browser log)");
     int result;

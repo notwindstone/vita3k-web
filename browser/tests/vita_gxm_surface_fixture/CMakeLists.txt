@@ -30,21 +30,25 @@ add_custom_command(
     COMMENT "Embedding GXM surface fixture shaders"
     VERBATIM)
 
-add_custom_command(
-    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/eboot.bin"
-    BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/main.o"
-               "${CMAKE_CURRENT_BINARY_DIR}/fixture.elf"
-               "${CMAKE_CURRENT_BINARY_DIR}/fixture.velf"
-    COMMAND "${VITASDK}/bin/arm-vita-eabi-gcc" -O1 -I "${CMAKE_CURRENT_BINARY_DIR}"
-            -c "${CMAKE_CURRENT_SOURCE_DIR}/main.c" -o main.o
-    COMMAND "${VITASDK}/bin/arm-vita-eabi-gcc" main.o -Wl,-q
-            -lSceGxm_stub -lSceCommonDialog_stub -o fixture.elf
-    COMMAND "${VITASDK}/bin/vita-elf-create" fixture.elf fixture.velf
-    COMMAND "${VITASDK}/bin/vita-make-fself" fixture.velf eboot.bin
-    DEPENDS main.c "${_shader_header}" "${VITASDK}/bin/arm-vita-eabi-gcc"
-            "${VITASDK}/bin/vita-elf-create" "${VITASDK}/bin/vita-make-fself"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-    COMMENT "Building genuine VitaSDK GXM surface fixture"
-    VERBATIM)
+function(build_surface_fixture name)
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${name}.bin"
+        BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/${name}.o"
+                   "${CMAKE_CURRENT_BINARY_DIR}/${name}.elf"
+                   "${CMAKE_CURRENT_BINARY_DIR}/${name}.velf"
+        COMMAND "${VITASDK}/bin/arm-vita-eabi-gcc" -O1 ${ARGN} -I "${CMAKE_CURRENT_BINARY_DIR}"
+                -c "${CMAKE_CURRENT_SOURCE_DIR}/main.c" -o ${name}.o
+        COMMAND "${VITASDK}/bin/arm-vita-eabi-gcc" ${name}.o -Wl,-q
+                -lSceGxm_stub -lSceCommonDialog_stub -lSceDisplay_stub -o ${name}.elf
+        COMMAND "${VITASDK}/bin/vita-elf-create" ${name}.elf ${name}.velf
+        COMMAND "${VITASDK}/bin/vita-make-fself" ${name}.velf ${name}.bin
+        DEPENDS main.c "${_shader_header}" "${VITASDK}/bin/arm-vita-eabi-gcc"
+                "${VITASDK}/bin/vita-elf-create" "${VITASDK}/bin/vita-make-fself"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        COMMENT "Building genuine VitaSDK GXM surface fixture"
+        VERBATIM)
+endfunction()
+build_surface_fixture(eboot)
+build_surface_fixture(eboot-mt -DTHREADED_SCENES)
 add_custom_target(vita3k_vita_gxm_surface_fixture ALL
-    DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/eboot.bin")
+    DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/eboot.bin" "${CMAKE_CURRENT_BINARY_DIR}/eboot-mt.bin")

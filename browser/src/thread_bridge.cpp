@@ -89,6 +89,17 @@ int coordinator_call(const char *operation, std::array<uint64_t, 8> arguments) {
     return completed ? call.result : -1;
 }
 
+// Reject a cached coordinator before it can treat GXS2 texture arguments as timing pointers.
+int web_gxm_init(uint32_t protocol) {
+    return coordinator_call("gxm-init-v2", {protocol});
+}
+
+int web_gxm_submit(const uint32_t *words, uint32_t count, const uint8_t *buf, uint32_t buf_size,
+    const uint8_t *tex, uint32_t tex_size, uint32_t *wait_us, uint32_t *submit_us) {
+    return coordinator_call("gxm-submit-v2", {reinterpret_cast<uintptr_t>(words), count, reinterpret_cast<uintptr_t>(buf), buf_size,
+        reinterpret_cast<uintptr_t>(tex), tex_size, reinterpret_cast<uintptr_t>(wait_us), reinterpret_cast<uintptr_t>(submit_us)});
+}
+
 std::string coordinator_report() {
     std::string line;
     for (auto &slot : operation_stats) {

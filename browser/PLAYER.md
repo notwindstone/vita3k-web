@@ -215,16 +215,18 @@ overhead. The default `?scale=1` renders at 960x544. Raising it to
 **GPU back-pressure.** Field measurements showed hundreds of submissions
 outstanding during phone freezes. The renderer limits outstanding GPU
 submissions with `?maxInFlight=N` (default 6; integer 0 disables the limit).
-This includes scene, canvas presentation, and readback submissions. A canvas
-blit and its optional pixel readback use one submission together.
+The limit counts submitted batches. Scenes normally share one submission
+with the canvas blit and optional pixel readback. A resource conflict,
+buffer rollover, surface read or idle timer can submit a batch earlier.
 
 When full, the C++ producer suspends through Asyncify, letting the Worker
 handle browser events and completion callbacks. It then retries the same
 scene or presentation. Commands and texture uploads are never discarded.
 Load-preserving render targets and textures can retain data across frames;
 dropping a scene corrupts those dependencies, and suppressing a single
-presentation cannot repair them. The guest also receives no successful
-scene notification until the scene has actually been submitted.
+presentation cannot repair them. The guest receives scene notifications
+after the Worker has encoded the scene, consumed both payloads and completed
+any requested surface sync. GPU execution can still be pending.
 
 There is only one outstanding completion probe. It covers submissions made
 before its registration; its resolution immediately starts another probe

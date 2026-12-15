@@ -7,7 +7,7 @@
 // the built module's disassembly and fails when one of these functions gets
 // such a call again, or when one of them can no longer be found by name.
 //
-//   node browser/tests/hot_path_invokes.mjs [build/web64/browser/vita3k_web_jit.wasm]
+//   node browser/tests/hot_path_invokes.mjs [single.wasm [threaded.wasm]]
 //
 // Needs wasm-objdump (wabt): $WASM_OBJDUMP or on PATH. Runs after every
 // vita3k_web_jit link (browser/runtime_wasmjit.cmake).
@@ -18,14 +18,35 @@ import { createInterface } from 'node:readline';
 const wasm = process.argv[2] || 'build/web64/browser/vita3k_web_jit.wasm';
 // Function names by index: the module's name section when it has one
 // (--profiling-funcs), otherwise the linker's symbol map (--emit-symbol-map).
-const symbols = new Map();
-const symbolMap = wasm.replace(/\.wasm$/, '.js.symbols');
-if (existsSync(symbolMap)) {
-  for (const line of readFileSync(symbolMap, 'utf8').split('\n')) {
-    const colon = line.indexOf(':');
-    if (colon > 0) symbols.set(Number(line.slice(0, colon)),
-      line.slice(colon + 1).replace(/\\([0-9a-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))));
+function readSymbols(path) {
+  const symbols = new Map();
+  const symbolMap = path.replace(/\.wasm$/, '.js.symbols');
+  if (existsSync(symbolMap)) {
+    for (const line of readFileSync(symbolMap, 'utf8').split('\n')) {
+      const colon = line.indexOf(':');
+      if (colon > 0) symbols.set(Number(line.slice(0, colon)),
+        line.slice(colon + 1).replace(/\\([0-9a-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))));
+    }
   }
+  return symbols;
+}
+const symbols = readSymbols(wasm);
+
+// The pthread build uses native Wasm exceptions and has no fiber scheduler.
+// Check every function import, resolving the minified names by function index.
+const threaded = process.argv[3];
+if (threaded) {
+  const names = readSymbols(threaded);
+  const module = new WebAssembly.Module(readFileSync(threaded));
+  const functions = WebAssembly.Module.imports(module).filter(entry => entry.kind === 'function');
+  if (!functions.length) throw new Error(`no function imports in ${threaded}`);
+  for (const [index, entry] of functions.entries()) {
+    const name = names.get(index);
+    if (!name) throw new Error(`missing import symbol ${index} in ${threaded}`);
+    if (/^invoke_/.test(name) || /^invoke_/.test(entry.name))
+      throw new Error(`threaded runtime imports ${name} in ${threaded}`);
+  }
+  console.log(`threaded invoke check passed (${functions.length} function imports, zero invoke_* wrappers)`);
 }
 // std::dynamic_extent is size_t(-1), which differs between wasm32 and wasm64.
 const normalize = (name) => name?.replace(/\b(?:18446744073709551615|4294967295)ul\b/g, 'dynamic_extent') ?? null;
@@ -43,6 +64,8 @@ const hot = new Map([
   // GXM command recording, several calls per guest draw (renderer.cpp,
   // SceGxm.cpp): commands are allocated through the context's std::function.
   ['renderer::set_program(renderer::State&, renderer::Context*, Ptr<void const>, bool)', 0],
+  ['renderer::destroy_command_payload(renderer::Command&)', 0],
+  ['renderer::release_command(renderer::Context*, renderer::Command*)', 0],
   ['renderer::set_texture(renderer::State&, renderer::Context*, unsigned int, SceGxmTexture)', 0],
   ['renderer::set_vertex_stream(renderer::State&, renderer::Context*, unsigned long, unsigned long, Ptr<void const>)', 0],
   ['gxmSetUniformBuffers(renderer::State&, GxmState&, SceGxmContext*, SceGxmProgram const&, std::__2::span<Ptr<void const>, dynamic_extent>, std::__2::array<unsigned int, 15ul> const&, MemState const&)', 0],

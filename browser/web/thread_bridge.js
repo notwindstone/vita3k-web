@@ -37,14 +37,18 @@ export function installThreadBridge(module, logger = console.error) {
   };
   // Only the coordinator writes staging. Ordered calls consume all CPU
   // views synchronously, including queue.writeBuffer and writeTexture.
-  let staging = new Uint8Array(0);
+  const staging = [new Uint8Array(0), new Uint8Array(0)];
+  function stage(index, data) {
+    if (data.length > staging[index].length)
+      staging[index] = new Uint8Array(2 ** Math.ceil(Math.log2(data.length)));
+    staging[index].set(data);
+    return staging[index].subarray(0, data.length);
+  }
   const submitScene = (gxm, a) => {
-    const shared = bytes(a[2], a[3]);
-    const words = new Uint32Array(shared.buffer, module.vita3kHostOffset(a[0], a[1] * 4), a[1]);
-    if (gxm.supportsSharedUploads()) return gxm.trySubmitScene(words, shared);
-    if (shared.length > staging.length) staging = new Uint8Array(2 ** Math.ceil(Math.log2(shared.length)));
-    staging.set(shared);
-    return gxm.trySubmitScene(words, staging.subarray(0, shared.length));
+    const buf = bytes(a[2], a[3]), tex = bytes(a[4], a[5]);
+    const words = new Uint32Array(buf.buffer, module.vita3kHostOffset(a[0], a[1] * 4), a[1]);
+    return gxm.supportsSharedUploads() ? gxm.trySubmitScene(words, buf, tex)
+      : gxm.trySubmitScene(words, stage(0, buf), stage(1, tex));
   };
   const acceptScene = async (gxm, a, waitPtr, submitPtr) => {
     let waitMs = 0, submitMs = 0;
@@ -52,9 +56,10 @@ export function installThreadBridge(module, logger = console.error) {
       while (true) {
         if (gxm.hasCapacityForScene()) {
           const started = performance.now();
-          if (submitScene(gxm, a)) {
-            submitMs = performance.now() - started;
-            return 0;
+          try {
+            if (submitScene(gxm, a)) return 0;
+          } finally {
+            submitMs += performance.now() - started;
           }
         }
         const started = performance.now();
@@ -66,43 +71,26 @@ export function installThreadBridge(module, logger = console.error) {
       writeUint32(submitPtr, submitMs * 1000);
     }
   };
-  // Protocol 1 posted scenes have only a busy flag. Even a scene rejected
-  // before it starts must release its producer's slot.
-  const submitPosted = async (a) => {
-    const flag = bytes(a[4], 4);
-    const busy = new Int32Array(flag.buffer, flag.byteOffset, 1);
-    try {
-      return await inOrderedGxm(() => {
-        if (!module.vita3kGxm) throw new Error('GXM is not initialized');
-        return acceptScene(module.vita3kGxm, a);
-      });
-    } catch (error) {
-      logger(`[thread-bridge] posted scene rejected: ${error.stack || error}`);
-      return -1;
-    } finally {
-      Atomics.store(busy, 0, 0);
-      Atomics.notify(busy, 0);
-    }
-  };
   module.vita3kThreadCall = async (operation, a) => {
     const id = ++nextCall;
     inFlight.set(id, { operation, started: performance.now(), args: a });
     try {
-      if (operation === 'gxm-submit-async') return await submitPosted(a);
+      // A CPU frame submitted after gxm-terminate must follow its final GPU frame.
+      if (operation === 'frame') return await inOrder(() => dispatch(operation, a));
       if (!operation.startsWith('gxm-')) return await dispatch(operation, a);
       // Registration errors skip individual shaders and remain recoverable.
-      const ordered = operation === 'gxm-init' || operation === 'gxm-program' ? inOrder : inOrderedGxm;
+      const ordered = operation === 'gxm-init-v2' || operation === 'gxm-program' ? inOrder : inOrderedGxm;
       return await ordered(() => dispatch(operation, a));
     } finally { inFlight.delete(id); }
   };
   const dispatch = async (operation, a) => {
     switch (operation) {
-      case 'gxm-init': {
+      case 'gxm-init-v2': {
         gxmFailure = null;
         if (module.vita3kNullGpu) return 0;
         const scene = await import('./gxm_scene.js');
         await scene.init({
-          submissionProtocol: 1,
+          submissionProtocol: a[0],
           compilerURL: new URL('shaders/gxp_compiler.mjs', import.meta.url).href,
           nagaURL: new URL('shaders/naga.wasm', import.meta.url).href,
           wasiShimURL: new URL('shaders/wasi/index.js', import.meta.url).href,
@@ -112,13 +100,16 @@ export function installThreadBridge(module, logger = console.error) {
         globalThis.vita3kGxmReady?.(scene);
         return 0;
       }
+      case 'gxm-terminate':
+        await module.vita3kGxm?.terminate();
+        return 0;
       case 'gxm-program':
         await module.vita3kGxm?.registerProgram(a[0], bytes(a[1], a[2]), a[3] !== 0);
         return 0;
-      case 'gxm-submit': {
+      case 'gxm-submit-v2': {
         const gxm = module.vita3kGxm;
         if (!gxm) return 0;
-        return acceptScene(gxm, a, a[4], a[5]);
+        return acceptScene(gxm, a, a[6], a[7]);
       }
       case 'gxm-capacity':
         await module.vita3kGxm?.waitForCapacity();

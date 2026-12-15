@@ -2,7 +2,7 @@
 
 Guest GXM calls run the production SceGxm HLE (`vita3k/modules/SceGxm`, the
 exports selected in `browser/runtime_hle.cmake`). Its renderer commands go to
-`browser/src/gxm_webgpu_bridge.cpp`, which renders them through the GXS1 scene
+`browser/src/gxm_webgpu_bridge.cpp`, which renders them through the GXS2 scene
 stream (GXM_WEBGPU.md). Render targets stay on the GPU; guest memory receives
 rendered pixels only with surface sync.
 

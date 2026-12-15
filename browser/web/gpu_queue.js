@@ -32,6 +32,8 @@ export class GpuQueue {
     this.metrics.peakInFlight = Math.max(this.metrics.peakInFlight, this.submitted - this.completed);
     this.onEvent('submit', `#${this.submitted}`);
     this.probe();
+    // A synchronous probe failure has already torn down the open batch.
+    if (this.failure) throw this.failure;
   }
 
   probe() {

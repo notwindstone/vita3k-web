@@ -14,14 +14,19 @@ export const runtimeRoot = resolve(process.env.GXM_RUNTIME_DIST || 'build/web64/
 if (!existsSync(join(runtimeRoot, 'shaders/gxp_compiler.mjs')))
   throw new Error(`${runtimeRoot} is not a built dist: build target vita3k_web_dist or set GXM_RUNTIME_DIST`);
 {
-  const buildOutput = resolve(runtimeRoot, '../browser');
+  // Sibling builds can share a dist. Match each staged module to the
+  // build that produces its memory model, even when the filenames coincide.
+  const owner = resolve(runtimeRoot, '..');
+  const shared = ['web', 'web64', 'web64-mt'].includes(basename(owner));
   for (const dir of [runtimeRoot, join(runtimeRoot, 'wasm64')]) {
     if (!existsSync(dir)) continue;
     // Each module is a generated .js/.wasm pair; either can be the stale one
     // (a --post-js change can leave the .wasm identical).
     const modules = readdirSync(dir).filter((file) => file.endsWith('.wasm'));
     for (const name of modules.flatMap((file) => [file, file.replace(/\.wasm$/, '.js')])) {
-      const built = join(buildOutput, basename(name));
+      const variant = dir === runtimeRoot ? 'web' : name.startsWith('vita3k_web_jit_mt.') ? 'web64-mt' : 'web64';
+      const build = shared ? resolve(owner, '..', variant) : owner;
+      const built = join(build, 'browser', name);
       // copy_if_different keeps an identical copy's older mtime: compare bytes.
       if (existsSync(built) && statSync(built).mtimeMs > statSync(join(dir, name)).mtimeMs
           && !readFileSync(built).equals(readFileSync(join(dir, name))))

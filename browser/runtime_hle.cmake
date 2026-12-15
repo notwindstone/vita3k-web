@@ -395,7 +395,7 @@ set(_hle_exports
     # GXM descriptor setters and shader-patcher teardown:
     sceGxmDepthStencilSurfaceSetForceLoadMode sceGxmDepthStencilSurfaceSetForceStoreMode
     sceGxmShaderPatcherReleaseVertexProgram sceGxmShaderPatcherReleaseFragmentProgram
-    sceGxmShaderPatcherUnregisterProgram sceGxmShaderPatcherDestroy
+    sceGxmShaderPatcherUnregisterProgram sceGxmShaderPatcherForceUnregisterProgram sceGxmShaderPatcherDestroy
     # Thread attributes (no waits):
     sceKernelChangeThreadPriority sceKernelChangeThreadCpuAffinityMask sceKernelChangeThreadVfpException
     # Save data and trophies (host-filesystem backed):

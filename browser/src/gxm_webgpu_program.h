@@ -14,7 +14,9 @@
 #include <gxm/types.h>
 #include <renderer/types.h>
 
+#include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace browser {
 
@@ -62,7 +64,7 @@ constexpr bool webgpu_blend_state_supported(const WebGPUBlendState &blend) {
     for (uint32_t factor : { blend.color_src, blend.color_dst, blend.alpha_src, blend.alpha_dst })
         if (factor > uint32_t(SCE_GXM_BLEND_FACTOR_DST_ALPHA_SATURATE))
             return false;
-    // WebGPU accepts src-alpha-saturate only as the color source factor
+    // WebGPU accepts src-alpha-saturated only as the color source factor
     // (GPUBlendComponent validation); desktop maps it to eDstAlpha as a TODO.
     return blend.color_dst != SCE_GXM_BLEND_FACTOR_SRC_ALPHA_SATURATE
         && blend.alpha_src != SCE_GXM_BLEND_FACTOR_SRC_ALPHA_SATURATE
@@ -73,8 +75,71 @@ constexpr bool webgpu_blend_state_supported(const WebGPUBlendState &blend) {
         && blend.alpha_dst != SCE_GXM_BLEND_FACTOR_DST_ALPHA_SATURATE;
 }
 
-struct WebGPUFragmentProgram final : renderer::FragmentProgram {
+struct WebGPUProgramData : renderer::ShaderProgram {
+    std::atomic<uint32_t> refs{1};
+
+    void retain() noexcept { refs.fetch_add(1, std::memory_order_relaxed); }
+    void release() noexcept {
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            delete this;
+    }
+
+    // Translation can happen after the patcher returns guest storage.
+    std::vector<uint8_t> gxp_bytes;
+    void save_gxp(const SceGxmProgram &gxp) {
+        const auto *bytes = reinterpret_cast<const uint8_t *>(&gxp);
+        gxp_bytes.assign(bytes, bytes + gxp.size);
+    }
+
+    int gpu_program_id = 0;
+    uint64_t generation = 0;
+};
+
+struct WebGPUVertexProgramData final : WebGPUProgramData {
+    shader::usse::AttributeInformationMap attribute_infos;
+    static constexpr uint32_t stream_limit = 16u << 20;
+    uint32_t max_contiguous_index = UINT32_MAX;
+    // GXS2 extends the typed guest formats with both interpretations of UNTYPED.
+    static constexpr uint32_t uint32_format = 10, sint32_format = 11;
+    struct Attribute {
+        uint32_t location, stream, offset, format, components, output_format;
+        bool needs_conversion;
+        uint32_t slot, converted_stride;
+
+        uint64_t converted_size(uint32_t highest) const {
+            return uint64_t(highest) * converted_stride + components * 4;
+        }
+        void convert(uint8_t *dest, const uint8_t *source, uint32_t stride, uint32_t size) const;
+    };
+    std::array<Attribute, 16> attributes;
+    static constexpr uint32_t max_vertex_buffers = 8;
+    uint32_t attribute_count = 0, slot_count = 0;
+    uint32_t used_streams = 0, direct_streams = 0;
+    struct DirectRange {
+        uint32_t begin = UINT32_MAX, end = 0;
+        uint32_t width() const { return end - begin; }
+    };
+    std::array<DirectRange, SCE_GXM_MAX_VERTEX_STREAMS> direct_ranges{};
+    std::array<uint32_t, SCE_GXM_MAX_VERTEX_STREAMS> vertex_extent{};
+    std::array<SceGxmVertexStream, SCE_GXM_MAX_VERTEX_STREAMS> streams{};
+    bool uses_vertex_id = false;
+    bool prepare(const SceGxmVertexProgram &vp, const SceGxmProgram &gxp);
+};
+
+struct WebGPUFragmentProgramData final : WebGPUProgramData {
+    bool reads_color = false, no_effect = false;
     WebGPUBlendState blend = webgpu_default_blend_state();
 };
+
+template <typename Base, typename Data>
+struct WebGPUProgram final : Base {
+    Data *const data = new Data{};
+    WebGPUProgram() = default;
+    WebGPUProgram(const WebGPUProgram &) = delete;
+    ~WebGPUProgram() override { data->release(); }
+};
+
+using WebGPUVertexProgram = WebGPUProgram<renderer::VertexProgram, WebGPUVertexProgramData>;
+using WebGPUFragmentProgram = WebGPUProgram<renderer::FragmentProgram, WebGPUFragmentProgramData>;
 
 } // namespace browser

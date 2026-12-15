@@ -175,9 +175,11 @@ void set_stencil_ref(State &state, Context *ctx, bool is_front, unsigned char sr
     renderer::add_state_set_command(ctx, renderer::GXMState::StencilRef, is_front, sref);
 }
 
+#ifndef VITA3K_BROWSER_GXM
 void set_program(State &state, Context *ctx, Ptr<const void> program, const bool is_fragment) {
     renderer::add_state_set_command(ctx, renderer::GXMState::Program, program, is_fragment);
 }
+#endif
 
 void set_cull_mode(State &state, Context *ctx, SceGxmCullMode cull) {
     renderer::add_state_set_command(ctx, renderer::GXMState::CullMode, cull);

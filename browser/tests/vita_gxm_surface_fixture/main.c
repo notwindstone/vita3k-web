@@ -14,6 +14,8 @@
 #include <psp2/common_dialog.h>
 #include <psp2/message_dialog.h>
 #include <psp2/gxm.h>
+#include <psp2/display.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "fixture_shaders.h"
@@ -26,7 +28,7 @@
 #define SENTINEL 0x12345678u
 
 #define ALIGNED __attribute__((aligned(4096)))
-static unsigned int linear64[64 * 64] ALIGNED;   // linear 64x64 (the reference, and sampling results)
+static unsigned int linear64[480 * 272] ALIGNED; // 64x64 target, reused as a CPU framebuffer after termination
 static unsigned int linear64b[64 * 32] ALIGNED;  // linear 64x32
 static unsigned int linear48[48 * 32] ALIGNED;   // linear 48x32
 static unsigned int linear32[32 * 64] ALIGNED;   // linear 32x64 or 32x32
@@ -44,12 +46,20 @@ static unsigned patch_used;
 static void *patch_alloc(void *user, unsigned size) {
     (void)user;
     size = (size + 15) & ~15u;
-    if (size > sizeof(patch_heap) - patch_used) return 0;
-    void *p = patch_heap + patch_used;
-    patch_used += size;
+    if (size + 16 > sizeof(patch_heap) - patch_used) return 0;
+    unsigned char *p = patch_heap + patch_used + 16;
+    memcpy(p - 16, &size, sizeof(size));
+    patch_used += size + 16;
     return p;
 }
-static void patch_free(void *user, void *p) { (void)user; (void)p; }
+static void patch_free(void *user, void *p) {
+    (void)user;
+    unsigned size;
+    memcpy(&size, (unsigned char *)p - 16, sizeof(size));
+    memset(p, 0, size);
+    if ((unsigned char *)p + size == patch_heap + patch_used)
+        patch_used -= size + 16;
+}
 static unsigned char host[4096] __attribute__((aligned(16)));
 static unsigned char vdm[65536] __attribute__((aligned(16)));
 static const float identity[16] __attribute__((aligned(16))) = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -60,6 +70,8 @@ static const unsigned short quad[6] __attribute__((aligned(16))) = {0, 1, 2, 0, 
 typedef struct { float x, y, z, w, r, g, b, a; } ColorVertex;
 typedef struct { float x, y, z, w, u, v; } TexVertex;
 static ColorVertex color_slots[32][4] __attribute__((aligned(16)));
+// Only stream 8 is active. Its two direct attributes must share WebGPU slot 0.
+enum { TEX_STREAM = 8 };
 static TexVertex tex_slots[8][4] __attribute__((aligned(16)));
 static unsigned color_used, tex_used;
 
@@ -122,7 +134,7 @@ static void texture_quad(float w, float h, const SceGxmTexture *texture) {
     sceGxmSetVertexProgram(context, tex_vp);
     sceGxmSetFragmentProgram(context, tex_fp);
     sceGxmSetVertexDefaultUniformBuffer(context, identity);
-    sceGxmSetVertexStream(context, 0, v);
+    sceGxmSetVertexStream(context, TEX_STREAM, v);
     if (sceGxmSetFragmentTexture(context, 0, texture)) fail(3);
     if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, quad, 6)) fail(4);
 }
@@ -210,6 +222,8 @@ static unsigned int p3264_keyed(unsigned x, unsigned y) {
 }
 static unsigned int p64_halved(unsigned x, unsigned y) { return pattern(64, 64, 2 * x, 2 * y); }
 static unsigned int p64_raw64(unsigned x, unsigned y) { return x < 32 && y < 32 ? YELLOW : pattern(64, 64, x, y); }
+static unsigned int blue_green(unsigned x, unsigned y) { (void)y; return x < 32 ? BLUE : GREEN; }
+static unsigned int all_blue(unsigned x, unsigned y) { (void)x; (void)y; return BLUE; }
 static unsigned int all_cyan(unsigned x, unsigned y) { (void)x; (void)y; return CYAN; }
 static unsigned int p64_cyan_top(unsigned x, unsigned y) { return y < 16 ? CYAN : pattern(64, 64, x, y); }
 static unsigned int green_split(unsigned x, unsigned y) { return x == 0 && y == 0 ? (GREEN & 0xffff0000u) | 0xabcd : GREEN; }
@@ -239,10 +253,39 @@ static unsigned int down(unsigned x, unsigned y) {
 }
 static unsigned int down_filled(unsigned x, unsigned y) { return y < 4 ? CYAN : down(x, y); }
 
+#ifdef THREADED_SCENES
+typedef struct {
+    SceGxmShaderPatcher *patcher;
+    SceGxmVertexProgram *vp;
+    SceGxmRenderTarget *target;
+    SceGxmColorSurface *surface;
+    SceGxmSyncObject *sync;
+} CallbackDraw;
+static int callback_result;
+static void release_in_display(const void *data) {
+    const CallbackDraw *draw = data;
+    // The scene cannot pass WaitSyncObject until this callback returns.
+    if (sceGxmBeginScene(context, 0, draw->target, 0, 0, draw->sync, draw->surface, 0)) return;
+    sceGxmSetVertexProgram(context, draw->vp);
+    static const unsigned short indices[] = {127, 32767, 65535};
+    if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, indices, 3)
+        || sceGxmEndScene(context, 0, 0)) return;
+    // An unrelated last reference, then the very program still queued.
+    if (sceGxmShaderPatcherReleaseFragmentProgram(draw->patcher, tex_fp)
+        || sceGxmShaderPatcherReleaseVertexProgram(draw->patcher, draw->vp)) return;
+    callback_result = 1;
+}
+#endif
+
 int main(void) {
     SceGxmInitializeParams params;
     memset(&params, 0, sizeof(params));
     params.parameterBufferSize = 256 * 1024;
+#ifdef THREADED_SCENES
+    params.displayQueueMaxPendingCount = 1;
+    params.displayQueueCallbackDataSize = sizeof(CallbackDraw);
+    params.displayQueueCallback = release_in_display;
+#endif
     if (sceGxmInitialize(&params)) return 10;
     SceGxmContextParams cp;
     memset(&cp, 0, sizeof(cp));
@@ -278,8 +321,10 @@ int main(void) {
     attrs[0].regIndex = sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(tvp, "aPosition"));
     attrs[1].regIndex = sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(tvp, "aTexcoord"));
     attrs[1].componentCount = 2;
-    stream.stride = sizeof(TexVertex);
-    if (sceGxmShaderPatcherCreateVertexProgram(patcher, tv, attrs, 2, &stream, 1, &tex_vp)) return 17;
+    attrs[0].streamIndex = attrs[1].streamIndex = TEX_STREAM;
+    SceGxmVertexStream tex_streams[TEX_STREAM + 1] = {
+        [TEX_STREAM] = {sizeof(TexVertex), SCE_GXM_INDEX_SOURCE_INDEX_16BIT}};
+    if (sceGxmShaderPatcherCreateVertexProgram(patcher, tv, attrs, 2, tex_streams, TEX_STREAM + 1, &tex_vp)) return 17;
     if (sceGxmShaderPatcherCreateFragmentProgram(patcher, tf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
             SCE_GXM_MULTISAMPLE_NONE, 0, tvp, &tex_fp)) return 18;
 
@@ -514,6 +559,49 @@ int main(void) {
     read_surface(halves, SCE_GXM_TRANSFER_LINEAR, 0, 0, 32, 4, 32);
     if (check(32, 4, halves_then_green, 93)) return failed;
 
+    // The first ordinary draw must restore its identity matrix after a precomputed draw.
+    SceGxmPrecomputedDraw precomputed;
+    const void *streams_for_draw[1] __attribute__((aligned(16)));
+    if (sceGxmPrecomputedDrawInit(&precomputed, color_vp, streams_for_draw)) return 136;
+    begin(rt64, &s_linear64);
+    color_rect(64, 64, 0, 0, 64, 64, RED, 0);
+    const void *red_stream[] = {color_slots[0]};
+    if (sceGxmPrecomputedDrawSetAllVertexStreams(&precomputed, red_stream)) return 137;
+    sceGxmPrecomputedDrawSetParams(&precomputed, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, quad, 6);
+    if (sceGxmDrawPrecomputed(context, &precomputed)) return 138;
+    color_rect(64, 64, 0, 0, 64, 64, CYAN, 0);
+    end();
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+    if (check(64, 64, all_cyan, 139)) return failed;
+
+    // End on the color programs, then resume the ordinary textured draw
+    // without rebinding either stage, or rebinding just one.
+    SceGxmPrecomputedVertexState vs;
+    SceGxmPrecomputedFragmentState fs;
+    if (sceGxmPrecomputedVertexStateInit(&vs, color_vp, patch_alloc(0, sceGxmGetPrecomputedVertexStateSize(color_vp)))
+        || sceGxmPrecomputedFragmentStateInit(&fs, color_fp, patch_alloc(0, sceGxmGetPrecomputedFragmentStateSize(color_fp)))) return 140;
+    sceGxmPrecomputedVertexStateSetDefaultUniformBuffer(&vs, (void *)identity);
+    sceGxmSetPrecomputedVertexState(context, &vs);
+    sceGxmSetPrecomputedFragmentState(context, &fs);
+    static unsigned int cyan[8 * 8] ALIGNED;
+    fill(cyan, 8 * 8, CYAN);
+    if (sceGxmTextureInitLinear(&t, cyan, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 8, 8, 1)) return 141;
+    for (unsigned rebind = 0; rebind < 3; ++rebind) {
+        begin(rt64, &s_linear64);
+        texture_quad(64, 64, &t);
+        if (sceGxmDrawPrecomputed(context, &precomputed)) return 142;
+        end();
+        read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+        if (readback[0] != RED) return 143;
+        begin(rt64, &s_linear64);
+        if (rebind == 1) sceGxmSetVertexProgram(context, tex_vp);
+        if (rebind == 2) sceGxmSetFragmentProgram(context, tex_fp);
+        if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, quad, 6)) return 144;
+        end();
+        read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+        if (check(64, 64, all_cyan, 145 + rebind)) return failed;
+    }
+
     // Packed 10/14/18/22-byte streams, as used by P4G room meshes. Draw an
     // indexed cyan quad over red, checking every pixel. The 10-byte case
     // keeps color in a second, aligned stream; 22 bytes includes F32 data
@@ -566,6 +654,185 @@ int main(void) {
         sceGxmShaderPatcherReleaseVertexProgram(patcher, packed_vp);
     }
 
+    // A high-index triangle with a packed stream and a direct color stream.
+    // The untouched prefix is zero, so either missing base adjustment loses cyan.
+    enum { FIRST = 65533, PACKED_STRIDE = 14 };
+    static unsigned char packed_positions[65536][PACKED_STRIDE] __attribute__((aligned(16)));
+    static unsigned int direct_colors[65536] __attribute__((aligned(16)));
+    static const short triangle[3][4] = {{-1, -1, 0, 1}, {3, -1, 0, 1}, {-1, 3, 0, 1}};
+    static const unsigned short high_indices[] __attribute__((aligned(16))) = {FIRST, FIRST + 1, FIRST + 2};
+    for (unsigned i = 0; i < 3; ++i) {
+        memcpy(packed_positions[FIRST + i], triangle[i], sizeof(triangle[i]));
+        direct_colors[FIRST + i] = CYAN;
+    }
+    attrs[0].streamIndex = TEX_STREAM;
+    attrs[0].format = SCE_GXM_ATTRIBUTE_FORMAT_S16;
+    attrs[1].offset = 0;
+    attrs[1].format = SCE_GXM_ATTRIBUTE_FORMAT_U8N;
+    SceGxmVertexStream high_streams[TEX_STREAM + 1] = {
+        [0] = {sizeof(direct_colors[0]), SCE_GXM_INDEX_SOURCE_INDEX_16BIT},
+        [TEX_STREAM] = {PACKED_STRIDE, SCE_GXM_INDEX_SOURCE_INDEX_16BIT}};
+    SceGxmVertexProgram *high_vp;
+    if (sceGxmShaderPatcherCreateVertexProgram(patcher, cv, attrs, 2, high_streams, TEX_STREAM + 1, &high_vp)) return 155;
+    begin(rt64, &s_linear64);
+    color_rect(64, 64, 0, 0, 64, 64, RED, 0);
+    sceGxmSetVertexProgram(context, high_vp);
+    sceGxmSetVertexStream(context, TEX_STREAM, packed_positions);
+    sceGxmSetVertexStream(context, 0, direct_colors);
+    for (unsigned i = 0; i < 128; ++i)
+        if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, high_indices, 3)) return 156;
+    if (sceGxmEndScene(context, 0, 0)) return 157;
+    // Release before Finish so the threaded consumer can still be using the program.
+    if (sceGxmShaderPatcherReleaseVertexProgram(patcher, high_vp)) return 158;
+    sceGxmFinish(context);
+    color_used = 0;
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+    if (check(64, 64, all_cyan, 159)) return failed;
+
+    // One 32-byte stream combines a direct color with a scaled position.
+    typedef struct { short position[4]; unsigned char padding[20]; unsigned color; } Mixed;
+    static Mixed mixed[65536] __attribute__((aligned(16)));
+    static unsigned short triples[128][3] __attribute__((aligned(16)));
+    attrs[0].streamIndex = 0;
+    attrs[1].offset = offsetof(Mixed, color);
+    SceGxmVertexStream mixed_stream = {sizeof(Mixed), SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+    SceGxmVertexProgram *mixed_vp;
+    if (sceGxmShaderPatcherCreateVertexProgram(patcher, cv, attrs, 2, &mixed_stream, 1, &mixed_vp)) return 161;
+    // Four overlapping three-vertex ranges form one six-vertex union.
+    for (unsigned i = 0; i < 6; ++i) {
+        mixed[i].color = i < 3 ? RED : CYAN;
+        memcpy(mixed[i].position, triangle[i % 3], sizeof(triangle[0]));
+    }
+    begin(rt64, &s_linear64);
+    sceGxmSetVertexProgram(context, mixed_vp);
+    sceGxmSetVertexStream(context, 0, mixed);
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned j = 0; j < 3; ++j) triples[i][j] = i + j;
+        if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, triples[i], 3)) return 162;
+    }
+    end();
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+    if (check(64, 64, all_cyan, 163)) return failed;
+
+    for (unsigned i = 0; i < 128; ++i) {
+        triples[i][0] = i; triples[i][1] = 32767; triples[i][2] = 65535;
+        mixed[i].color = i == 127 ? BLUE : RED;
+        memcpy(mixed[i].position, triangle[0], sizeof(triangle[0]));
+    }
+    mixed[32767].color = mixed[65535].color = BLUE;
+    memcpy(mixed[32767].position, triangle[1], sizeof(triangle[1]));
+    memcpy(mixed[65535].position, triangle[2], sizeof(triangle[2]));
+    begin(rt64, &s_linear64);
+    for (unsigned i = 0; i < 128; ++i)
+        if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, triples[i], 3)) return 164;
+    end();
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+    if (check(64, 64, all_blue, 165)) return failed;
+#ifdef THREADED_SCENES
+    mixed[127].color = mixed[32767].color = mixed[65535].color = CYAN;
+    CallbackDraw draw = {patcher, mixed_vp, rt64, &s_linear64, 0};
+    if (sceGxmSyncObjectCreate(&draw.sync)
+        || sceGxmDisplayQueueAddEntry(draw.sync, draw.sync, &draw) || !callback_result) return 166;
+    sceGxmFinish(context);
+    if (sceGxmSyncObjectDestroy(draw.sync)) return 167;
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+    if (check(64, 64, all_cyan, 169)) return failed;
+#else
+    if (sceGxmShaderPatcherReleaseVertexProgram(patcher, mixed_vp)) return 168;
+#endif
+
+    // Both fetches exceed WebGPU's layout limit. The color is constant
+    // across vertices, while the position advances by a full guest stride.
+    enum { WIDE_STRIDE = 2052, COLOR_OFFSET = 2048 };
+    static unsigned char wide[3 * WIDE_STRIDE + 16] __attribute__((aligned(16)));
+    static const float constant[COLOR_OFFSET / sizeof(float) + 4] __attribute__((aligned(16))) = {
+        [COLOR_OFFSET / sizeof(float)] = 0, 1, 1, 1};
+    SceGxmVertexStream wide_streams[] = {{WIDE_STRIDE, SCE_GXM_INDEX_SOURCE_INDEX_16BIT}, {0, SCE_GXM_INDEX_SOURCE_INDEX_16BIT}};
+    attrs[0] = (SceGxmVertexAttribute){0, 0, SCE_GXM_ATTRIBUTE_FORMAT_F32, 4,
+        sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(cvp, "aPosition"))};
+    attrs[1] = (SceGxmVertexAttribute){1, COLOR_OFFSET, SCE_GXM_ATTRIBUTE_FORMAT_F32, 4,
+        sceGxmProgramParameterGetResourceIndex(sceGxmProgramFindParameterByName(cvp, "aColor"))};
+    SceGxmVertexProgram *wide_vp;
+    if (sceGxmShaderPatcherCreateVertexProgram(patcher, cv, attrs, 2, wide_streams, 2, &wide_vp)) return 148;
+    begin(rt64, &s_linear64);
+    color_rect(64, 64, 0, 0, 64, 64, RED, 0);
+    for (unsigned i = 0; i < 4; ++i) memcpy(wide + i * WIDE_STRIDE, &color_slots[0][i], 16);
+    sceGxmSetVertexProgram(context, wide_vp);
+    sceGxmSetVertexStream(context, 0, wide);
+    sceGxmSetVertexStream(context, 1, constant);
+    if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, quad, 6)) return 149;
+    end();
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+    if (check(64, 64, all_cyan, 150)) return failed;
+
+    // A sparse point index must not expand the constant color or position.
+    static const float point[4] __attribute__((aligned(16))) = {-63.0f / 64, 63.0f / 64, 0, 1};
+    static const unsigned sparse[] __attribute__((aligned(16))) = {65535, 0x10000000};
+    SceGxmVertexStream constant_streams[] = {{0, SCE_GXM_INDEX_SOURCE_INDEX_32BIT}, {0, SCE_GXM_INDEX_SOURCE_INDEX_32BIT}};
+    SceGxmVertexProgram *point_vp;
+    if (sceGxmShaderPatcherCreateVertexProgram(patcher, cv, attrs, 2, constant_streams, 2, &point_vp)) return 151;
+    for (unsigned i = 0; i < 2; ++i) {
+        begin(rt64, &s_linear64);
+        color_rect(64, 64, 0, 0, 64, 64, RED, 0);
+        sceGxmSetVertexProgram(context, point_vp);
+        sceGxmSetVertexStream(context, 0, point);
+        sceGxmSetVertexStream(context, 1, constant);
+        if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_POINTS, SCE_GXM_INDEX_FORMAT_U32, sparse + i, 1)) return 152;
+        end();
+        read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+        if (readback[0] != CYAN || readback[1] != RED) return 153 + i;
+    }
+
+    // A duplicate with all inputs present, then a missing color. Both
+    // failures must return the callback slot before the next patch.
+    attrs[1].streamIndex = 0;
+    attrs[1].offset = offsetof(ColorVertex, r);
+    SceGxmVertexAttribute layout[] = {attrs[0], attrs[1], attrs[0]};
+    SceGxmVertexStream direct = {sizeof(ColorVertex), SCE_GXM_INDEX_SOURCE_INDEX_32BIT};
+    const unsigned before = patch_used;
+    SceGxmVertexProgram *a;
+    for (int count = 3; count > 0; count -= 2) {
+        a = color_vp;
+        if (sceGxmShaderPatcherCreateVertexProgram(patcher, cv, layout, count, &direct, 1, &a)
+                != (int)SCE_GXM_ERROR_DRIVER || a || patch_used != before) return 170 + count;
+    }
+
+    // The full-screen triangle spans more than 16 MiB, but only three
+    // direct vertices are used. The extra guest register has no shader input.
+    static const unsigned far_indices[] __attribute__((aligned(16))) = {0, 1, 524288};
+    static ColorVertex far_vertices[524289] __attribute__((aligned(16)));
+    for (unsigned i = 0; i < 3; ++i)
+        far_vertices[far_indices[i]] = (ColorVertex){triangle[i][0], triangle[i][1], 0, 1, 0, 0, 1, 1};
+    layout[2].regIndex = 15;
+    SceGxmBlendInfo blend = {.colorMask = SCE_GXM_COLOR_MASK_ALL};
+    SceGxmFragmentProgram *f;
+    if (sceGxmShaderPatcherCreateVertexProgram(patcher, cv, layout, 3, &direct, 1, &a)
+        || sceGxmShaderPatcherCreateFragmentProgram(patcher, cf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+            SCE_GXM_MULTISAMPLE_NONE, &blend, cvp, &f)) return 174;
+    begin(rt64, &s_linear64);
+    sceGxmSetVertexProgram(context, a);
+    sceGxmSetFragmentProgram(context, f);
+    sceGxmSetVertexDefaultUniformBuffer(context, identity);
+    sceGxmSetVertexStream(context, 0, far_vertices);
+    if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, far_indices, 3)) return 175;
+    color_rect(64, 64, 32, 0, 64, 64, GREEN, 0);
+    if (sceGxmShaderPatcherReleaseFragmentProgram(patcher, f)
+        || sceGxmShaderPatcherReleaseVertexProgram(patcher, a) || patch_used != before) return 176;
+
+    // Reoccupy both slots with incompatible state before the list is submitted.
+    SceGxmVertexProgram *replacement_vp;
+    SceGxmFragmentProgram *replacement_fp;
+    layout[0].offset = 16;
+    layout[1].offset = 0;
+    blend.colorMask = SCE_GXM_COLOR_MASK_NONE;
+    if (sceGxmShaderPatcherCreateVertexProgram(patcher, cv, layout, 2, &direct, 1, &replacement_vp)
+        || sceGxmShaderPatcherCreateFragmentProgram(patcher, cf, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+            SCE_GXM_MULTISAMPLE_NONE, &blend, cvp, &replacement_fp)
+        || replacement_vp != a || replacement_fp != f) return 177;
+    end();
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+    if (check(64, 64, blue_green, 178)) return failed;
+
     // 7. sceCommonDialogUpdate (firmware 3.74 libcdlg). Without a dialog the
     // parameter is not read; with one, the render target is checked and the
     // call must come from outside a scene. The host draws the dialog, so the
@@ -603,6 +870,14 @@ int main(void) {
 
     if (failed) return failed;
     sceGxmDestroyContext(context);
-    sceGxmTerminate();
+    if (sceGxmTerminate()) return 151;
+    if (sceGxmShaderPatcherForceUnregisterProgram(patcher, cv)
+        || sceGxmShaderPatcherForceUnregisterProgram(patcher, cf)
+        || sceGxmShaderPatcherForceUnregisterProgram(patcher, tv)
+        || sceGxmShaderPatcherForceUnregisterProgram(patcher, tf)
+        || sceGxmShaderPatcherDestroy(patcher)) return 160;
+    fill(linear64, 480 * 272, YELLOW);
+    SceDisplayFrameBuf fb = {sizeof(fb), linear64, 480, SCE_DISPLAY_PIXELFORMAT_A8B8G8R8, 480, 272};
+    if (sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME)) return 152;
     return sync ? 100 : 101;
 }

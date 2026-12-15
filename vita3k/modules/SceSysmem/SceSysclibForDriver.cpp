@@ -18,6 +18,7 @@
 #include <module/module.h>
 
 #include <kernel/state.h>
+#include <mem/functions.h>
 #include <util/log.h>
 #include <util/tracy.h>
 
@@ -157,6 +158,7 @@ EXPORT(Ptr<void>, kmemcpy, Ptr<void> dst, Ptr<const void> src, SceSize size) {
     if (res == nullptr) {
         return {}; // Error occurred
     }
+    mem_mark_written(emuenv.mem, dst.address(), size);
     return dst; // Success
 }
 
@@ -167,6 +169,7 @@ EXPORT(int, kmemmove) {
 EXPORT(Ptr<void>, kmemset, Ptr<void> dst, int val, SceSize size) {
     TRACY_FUNC(kmemset, dst, val, size);
     memset(dst.get(emuenv.mem), val, size);
+    mem_mark_written(emuenv.mem, dst.address(), size);
     return dst;
 }
 

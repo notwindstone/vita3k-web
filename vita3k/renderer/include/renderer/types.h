@@ -179,6 +179,10 @@ struct Context {
 typedef std::bitset<SCE_GXM_MAX_TEXTURE_UNITS> TextureInfo;
 
 struct ShaderProgram {
+#ifdef __EMSCRIPTEN__
+    // The patcher owns backend subclasses through base-class unique_ptrs.
+    virtual ~ShaderProgram() = default;
+#endif
     Sha256Hash hash;
     UniformBufferSizes uniform_buffer_sizes; // Size of the buffer in 4-bytes unit
     UniformBufferSizes uniform_buffer_data_offsets; // Offset of the buffer in 4-bytes unit

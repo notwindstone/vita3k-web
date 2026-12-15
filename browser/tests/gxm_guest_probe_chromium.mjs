@@ -32,27 +32,32 @@ try {
     ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) });
   const page = await browser.newPage();
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
-  const outcome = await page.evaluate(() => new Promise((resolveRun, reject) => {
-    const worker = new Worker('./worker.js?backend=jit&memory=w64&surfaceSync=1', { type: 'module' });
-    const logs = []; let ready;
+  const outcome = await page.evaluate((repeat) => new Promise((resolveRun, reject) => {
+    const worker = new Worker('./worker.js?backend=jit&memory=w64&surfaceSync=1&gxmTrace=0', { type: 'module' });
+    const logs = [], runs = []; let ready, probe;
+    const run = () => worker.postMessage({ type: 'run-vita', bytes: probe });
     const done = (error, value) => { clearTimeout(timer); worker.terminate(); error ? reject(error) : resolveRun(value); };
     // A deadline still returns the logs: they name where the guest stopped.
-    const timer = setTimeout(() => done(null, { ready, exit: 'deadline', logs }), 40000);
+    const timer = setTimeout(() => done(new Error(`guest ${runs.length + 1} deadline\n${logs.join('\n')}`)), 40000);
     worker.onmessage = ({ data }) => {
       if (data.type === 'error') done(new Error(data.message));
       else if (data.type === 'ready') {
         ready = data.diagnostics;
-        fetch('/probe.bin').then(r => r.arrayBuffer()).then(bytes => worker.postMessage({ type: 'run-vita', bytes }))
+        fetch('/probe.bin').then(r => r.arrayBuffer()).then(bytes => { probe = bytes; run(); })
           .catch(error => done(error));
       } else if (data.type === 'log') logs.push(data.message);
-      else if (data.type === 'vita-exit') done(null, { ready, exit: data.exitCode, logs });
+      else if (data.type === 'vita-exit') {
+        runs.push({ exit: data.exitCode, logs: logs.splice(0).join('\n') });
+        if (repeat && runs.length === 1 && data.exitCode === 42) run();
+        else done(null, { ready, exit: data.exitCode, runs });
+      }
     };
     worker.onerror = e => done(new Error(e.message));
-  }));
+  }), !process.argv.includes('--expect-missing'));
   assert.equal(outcome.ready.backend, 'jit');
   assert.equal(outcome.ready.memoryModel, 'wasm64-direct');
   assert.equal(outcome.ready.memoryFallback, false);
-  const logs = outcome.logs.join('\n');
+  const logs = outcome.runs.map(r => r.logs).join('\n');
   assert.match(logs, /CPU backend: WasmJitCPU \(no fallback\)/);
   assert.match(logs, /sceGxmInitialize NID=b0f1e4ec/i);
   const missing = /Import function for NID 0xB0F1E4EC not found/i.test(logs);
@@ -60,7 +65,7 @@ try {
     expectedExit: process.argv.includes('--expect-missing') ? -8 : 42,
     actualExit: outcome.exit, missingSceGxmInitializeBridge: missing,
     backend: outcome.ready.backend, memoryModel: outcome.ready.memoryModel }));
-  console.log(logs);
+  if (outcome.exit !== 42) console.log(logs);
   if (process.argv.includes('--expect-missing')) {
     assert.equal(missing, true); assert.equal(outcome.exit, -8);
   } else {
@@ -68,8 +73,14 @@ try {
     assert.match(logs, /GXM surface sync: on/);
     assert.doesNotMatch(logs, /surface sync of \w+ failed/);
     assert.equal(outcome.exit, 42, 'guest GXP pixel assertions and lifecycle operations must succeed');
-    assert.match(logs, /missing_nids=0/);
+    assert.equal(outcome.runs.length, 2);
+    for (const run of outcome.runs) {
+      assert.equal(run.exit, 42);
+      assert.match(run.logs, /missing_nids=0/);
+      assert.equal(run.logs.match(/program \d+ (vertex|fragment) WGSL:/g)?.length, 6);
+      assert.equal(run.logs.match(/Vita import: sceGxmTerminate /g)?.length, 1);
+    }
   }
   console.log(JSON.stringify({ backend: 'WasmJitCPU', memory: 'wasm64-direct',
-    guestSceGxmCallReached: true, missingSceGxmBridge: missing, exit: outcome.exit, rendererComplete: false }));
+    runs: outcome.runs.length, guestSceGxmCallReached: true, missingSceGxmBridge: missing, exit: outcome.exit, rendererComplete: false }));
 } finally { await browser?.close(); server.close(); }

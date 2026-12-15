@@ -199,6 +199,23 @@ int main(void) {
     if (sceGxmTerminate() != 0) return 15;
     // Reinitialization exercises notification-region and renderer teardown.
     if (sceGxmInitialize(&params) != 0) return 16;
-    if (sceGxmTerminate() != 0) return 17;
+    // Leave a live shader registry on exit. The next guest in this Worker
+    // must translate the same shaders again after JS clears its device state.
+    for (unsigned i = 0; i < 32 * 32; ++i) frame[i] = 0;
+    if (sceGxmCreateContext(&cp, &context) || sceGxmCreateRenderTarget(&rp, &target)) return 87;
+    if (sceGxmBeginScene(context, 0, target, NULL, NULL, NULL, &surface, NULL)) return 88;
+    sceGxmSetVertexProgram(context, vp); sceGxmSetFragmentProgram(context, fp);
+    if (sceGxmSetVertexStream(context, 0, vertices)
+        || sceGxmSetVertexDefaultUniformBuffer(context, matrix)
+        || sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, indices, 3)
+        || sceGxmEndScene(context, NULL, NULL)) return 89;
+    sceGxmFinish(context);
+    for (unsigned i = 0; i < 32 * 32; ++i) if (frame[i] != 0xff00ff00) return 90;
+    if (sceGxmDestroyRenderTarget(target) || sceGxmDestroyContext(context)) return 91;
+    if (sceGxmShaderPatcherForceUnregisterProgram(patcher, vid)
+        || sceGxmShaderPatcherForceUnregisterProgram(patcher, fid)
+        || sceGxmShaderPatcherForceUnregisterProgram(patcher, tvid)
+        || sceGxmShaderPatcherForceUnregisterProgram(patcher, tfid)
+        || sceGxmShaderPatcherDestroy(patcher)) return 92;
     return 42;
 }

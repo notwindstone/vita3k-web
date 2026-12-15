@@ -21,6 +21,7 @@
 #include <mem/ptr.h>
 #include <threads/queue.h>
 
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -57,7 +58,7 @@ struct MemoryMapInfo {
 struct GxmState {
     SceGxmInitializeParams params;
     // Between a successful sceGxmInitialize and sceGxmTerminate.
-    bool initialized = false;
+    std::atomic<bool> initialized{ false };
 
     Queue<DisplayCallback> display_queue;
     SceUID display_queue_thread;

@@ -12,7 +12,7 @@
 - **Page and Worker**: `browser/web/worker.js` loads the module, stages Vita
   content (`stage-files`), launches an app (`run-app`) and forwards frames,
   audio and input. Every file in `browser/web` is staged into `dist/`.
-- **Renderer**: each GXM command list becomes a GXS1 scene stream
+- **Renderer**: each GXM command list becomes a GXS2 scene stream
   (`browser/src/gxm_webgpu_bridge.cpp`) executed by `browser/web/gxm_scene.js`
   in the Worker, with GXP translated in-browser by `gxp_shader_adapter.js`.
   Render targets stay on the GPU at an internal resolution scale (`?scale=N`,

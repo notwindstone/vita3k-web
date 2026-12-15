@@ -8,6 +8,12 @@
 #include <mem/functions.h>
 #include <mem/ptr.h>
 #include "guest_thread_semaphore_fixture.h"
+#include "gxm_webgpu_bridge.h"
+#include "gxm_webgpu_program.h"
+#include <renderer/functions.h>
+#include <renderer/gxm_types.h>
+#include <dlmalloc.h>
+#include <emscripten.h>
 
 #include <array>
 #include <barrier>
@@ -15,6 +21,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+
+extern "C" struct mallinfo mallinfo(void);
 
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); std::abort(); } } while (0)
 
@@ -79,6 +87,56 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
     second.join();
     free(mem, data);
     std::puts("Guest stores before, during and after competing epoch drains passed");
+}
+
+static void busy_scene_release(EmuEnvState &env, Address storage) {
+    REQUIRE(setenv("VITA3K_ASYNC_SCENES", "1", 1) == 0);
+    EM_ASM({ Module['vita3kNullGpu'] = true; });
+    REQUIRE(browser::gxm_initialize(env) == 0);
+    std::unique_ptr<renderer::Context> ctx;
+    REQUIRE(renderer::create_context(*env.renderer, ctx));
+    ctx->alloc_func = renderer::generic_command_allocate;
+    ctx->free_func = renderer::generic_command_free;
+
+    const Ptr<SceGxmSyncObject> gate(storage);
+    auto *sync = new (gate.get(env.mem)) SceGxmSyncObject{};
+    sync->timestamp_ahead = 4;
+    const Ptr<SceGxmVertexProgram> slot(storage + sizeof(*sync));
+    auto *vp = new (slot.get(env.mem)) SceGxmVertexProgram{};
+    auto a = std::make_unique<browser::WebGPUVertexProgram>();
+    constexpr size_t payload = 1 << 20;
+    a->data->gxp_bytes.resize(payload);
+    vp->renderer_data = std::move(a);
+    REQUIRE(renderer::add_command(ctx.get(), renderer::CommandOpcode::SignalSyncObject, nullptr, gate, 1u));
+    REQUIRE(renderer::add_command(ctx.get(), renderer::CommandOpcode::WaitSyncObject, nullptr, gate, 2u));
+    renderer::set_program(*env.renderer, ctx.get(), slot, false);
+    auto first = std::move(vp->renderer_data);
+    auto b = std::make_unique<browser::WebGPUVertexProgram>();
+    const auto *bound = b->data;
+    vp->renderer_data = std::move(b);
+    renderer::set_program(*env.renderer, ctx.get(), slot, false);
+    REQUIRE(renderer::add_command(ctx.get(), renderer::CommandOpcode::SignalSyncObject, nullptr, gate, 3u));
+    renderer::submit_command_list(*env.renderer, ctx.get(), ctx->command_list);
+    REQUIRE(renderer::add_command(ctx.get(), renderer::CommandOpcode::WaitSyncObject, nullptr, gate, 4u));
+    renderer::submit_command_list(*env.renderer, ctx.get(), ctx->command_list);
+
+    // The first list owns A until the rebind. The second cannot finish
+    // until after we measure, so queue-idle reclamation would fail here.
+    constexpr int timeout_us = 5'000'000;
+    REQUIRE(renderer::wishlist(sync, 1, timeout_us) == renderer::SyncWaitResult::Ready);
+    first.reset();
+    const auto pending = mallinfo().uordblks;
+    renderer::subject_done(sync, 2);
+    REQUIRE(renderer::wishlist(sync, 3, timeout_us) == renderer::SyncWaitResult::Ready);
+    REQUIRE(mallinfo().uordblks + payload <= pending);
+    REQUIRE(bound->refs == 2);
+    renderer::subject_done(sync, 4);
+    renderer::destroy_context(*env.renderer, ctx);
+    REQUIRE(bound->refs == 1);
+    vp->~SceGxmVertexProgram();
+    sync->~SceGxmSyncObject();
+    REQUIRE(browser::gxm_terminate(env) == 0);
+    std::puts("GXM program payload reclaimed with the next list blocked");
 }
 
 int main() {
@@ -160,6 +218,7 @@ int main() {
         // released on the guest Worker before the core number was recycled.
     }
     REQUIRE(callbacks == 16);
+    busy_scene_release(*env, data);
     env->kernel.deinit(env->mem);
     deinit_mem(env->mem);
     std::puts("module return, nested callback, restart and Worker reuse passed");

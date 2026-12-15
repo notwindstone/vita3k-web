@@ -196,15 +196,19 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
         // into every draw that binds this program; only shapes no WebGPU
         // pipeline can express are rejected, at creation time, exactly like the
         // previous all-or-nothing rejection.
-        auto program = std::make_unique<browser::WebGPUFragmentProgram>();
-        program->blend = browser::webgpu_blend_state_from_guest(blend);
-        if (!browser::webgpu_blend_state_supported(program->blend)) {
+        auto fragment = std::make_unique<browser::WebGPUFragmentProgram>();
+        auto &data = *fragment->data;
+        data.blend = browser::webgpu_blend_state_from_guest(blend);
+        if (!browser::webgpu_blend_state_supported(data.blend)) {
             LOG_ERROR("WebGPU GXM unsupported fragment blend state: colorMask={:#x} colorFunc={} alphaFunc={} colorSrc={} colorDst={} alphaSrc={} alphaDst={}",
-                program->blend.color_mask, program->blend.color_func, program->blend.alpha_func,
-                program->blend.color_src, program->blend.color_dst, program->blend.alpha_src, program->blend.alpha_dst);
+                data.blend.color_mask, data.blend.color_func, data.blend.alpha_func,
+                data.blend.color_src, data.blend.color_dst, data.blend.alpha_src, data.blend.alpha_dst);
             return false;
         }
-        fp = std::move(program);
+        data.save_gxp(program);
+        data.reads_color = program.is_frag_color_used();
+        data.no_effect = program.has_no_effect();
+        fp = std::move(fragment);
         break;
     }
 #else
@@ -230,6 +234,10 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
     layout_ssbo_offset_from_uniform_buffer_sizes(fp->uniform_buffer_sizes, fp->uniform_buffer_data_offsets, fp->max_total_uniform_buffer_storage);
     fp->textures_used = gxp::get_textures_used(program);
     fp->texture_count = std::bit_width(fp->textures_used.to_ulong());
+#ifdef VITA3K_BROWSER_GXM
+    auto &data = *static_cast<browser::WebGPUFragmentProgram &>(*fp).data;
+    static_cast<ShaderProgram &>(data) = *fp;
+#endif
 
     return true;
 }
@@ -238,7 +246,7 @@ bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgra
     switch (state.current_backend) {
 #ifdef VITA3K_BROWSER_GXM
     case Backend::WebGPU:
-        vp = std::make_unique<VertexProgram>();
+        vp = std::make_unique<browser::WebGPUVertexProgram>();
         break;
 #else
     case Backend::OpenGL:
@@ -274,6 +282,11 @@ bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgra
         }
     }
 
+#ifdef VITA3K_BROWSER_GXM
+    auto &data = *static_cast<browser::WebGPUVertexProgram &>(*vp).data;
+    static_cast<ShaderProgram &>(data) = *vp;
+    data.attribute_infos = std::move(vp->attribute_infos);
+#endif
     return true;
 }
 

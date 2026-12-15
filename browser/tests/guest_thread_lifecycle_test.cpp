@@ -15,6 +15,7 @@
 #include "guest_thread_semaphore_fixture.h"
 
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
+#include "guest_gxm_tests.h"
 #include "guest_mspace_tests.h"
 #include "guest_msg_dialog_tests.h"
 #include "guest_fios_overlay_tests.h"
@@ -39,6 +40,7 @@ DECL_EXPORT(int, sceKernelSignalLwCond, Ptr<SceKernelLwCondWork> workarea);
 DECL_EXPORT(int, sceKernelWaitLwCond, Ptr<SceKernelLwCondWork> workarea, SceUInt32 *timeout);
 
 int main() {
+    test_gxm_vertex_slots();
     test_inline_mutex_runtime();
     auto env = std::make_unique<EmuEnvState>();
     REQUIRE(init(env->mem, true));
@@ -887,6 +889,7 @@ int main() {
         env->kernel.process_exit_callback = {};
         std::puts("Guest assertion: handler returns, the guest break fails the thread, no clean exit");
     }
+    test_gxm_lifetime(*env, runtime);
     // Do not retain the last scenario's observer references after their scope.
     env->kernel.call_import = {};
 }

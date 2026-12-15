@@ -246,7 +246,7 @@ with the keys; a guest on-screen keyboard (`SceIme`) is a text field over the
 screen (Enter presses its enter key, Escape closes it). Restart the Node server after editing its inline page or the staged content;
 runtime files are read per request.
 
-Rendering: the runtime encodes each GXM command list as a GXS1 scene stream
+Rendering: the runtime encodes each GXM command list as a GXS2 scene stream
 (`browser/src/gxm_webgpu_bridge.cpp`) that `browser/web/gxm_scene.js` executes
 in the Worker. Render targets stay on the GPU and are presented from there; see
 `browser/tests/GXM_WEBGPU.md`.
