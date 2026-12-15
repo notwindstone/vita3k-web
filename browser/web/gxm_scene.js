@@ -682,8 +682,9 @@ function writeTexels(encoder, target, x, y, width, height, data, dataOffset, mas
   new Uint32Array(uniform.getMappedRange()).set([x, y, target.scale, masked ? 1 : 0]);
   uniform.unmap();
   const pipeline = texelWritePipeline(target.gpuFormat);
+  const full = !masked && x === 0 && y === 0 && width === target.width && height === target.height;
   const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.view,
-    loadOp: target.fresh ? 'clear' : 'load', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
+    loadOp: target.fresh || full ? 'clear' : 'load', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
   pass.setPipeline(pipeline);
   pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [
     { binding: 0, resource: { buffer: uniform } },

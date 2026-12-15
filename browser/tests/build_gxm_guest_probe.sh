@@ -15,7 +15,14 @@ with out.open('w') as f:
         f.write(','.join(str(b) for b in data))
         f.write('};\n')
 PY
-timeout -s KILL 30s "$sdk/bin/arm-vita-eabi-gcc" -I.limbo_work/gxm browser/tests/vita_homebrew_fixture/gxm_probe.c \
-  -Wl,-q -lSceGxm_stub -o .limbo_work/gxm/guest_probe.elf
-timeout -s KILL 10s "$sdk/bin/vita-elf-create" .limbo_work/gxm/guest_probe.elf .limbo_work/gxm/guest_probe.velf
-timeout -s KILL 10s "$sdk/bin/vita-make-fself" .limbo_work/gxm/guest_probe.velf .limbo_work/gxm/guest_probe.bin
+build_probe() {
+    local output=.limbo_work/gxm/$1
+    shift
+    timeout -s KILL 30s "$sdk/bin/arm-vita-eabi-gcc" "$@" -I.limbo_work/gxm browser/tests/vita_homebrew_fixture/gxm_probe.c \
+      -Wl,-q -lSceGxm_stub -lSceDisplay_stub -o "$output.elf"
+    timeout -s KILL 10s "$sdk/bin/vita-elf-create" "$output.elf" "$output.velf"
+    timeout -s KILL 10s "$sdk/bin/vita-make-fself" "$output.velf" "$output.bin"
+}
+build_probe guest_probe
+build_probe guest_exit -DEXIT_AFTER_SCENE
+build_probe guest_idle -DWAIT_AFTER_SCENE

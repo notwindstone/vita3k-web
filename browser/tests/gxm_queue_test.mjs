@@ -116,7 +116,7 @@ function sceneClock() {
   };
 }
 
-async function sceneFixture({ limit = 2, maxTextures = 17 } = {}) {
+async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false } = {}) {
   const queue = fakeQueue();
   let lose;
   const buffers = [], textures = [];
@@ -197,6 +197,20 @@ async function sceneFixture({ limit = 2, maxTextures = 17 } = {}) {
     return new vm.SourceTextModule(await readFile(new URL('../web/gpu_queue.js', import.meta.url), 'utf8'), { context });
   });
   await module.evaluate();
+  if (bridge) {
+    const url = new URL('../web/thread_bridge.js', import.meta.url);
+    context.setInterval = () => {};
+    const coordinator = new vm.SourceTextModule(await readFile(url, 'utf8'), {
+      context, initializeImportMeta(meta) { meta.url = url.href; },
+      importModuleDynamically(specifier) {
+        assert.equal(specifier, './gxm_scene.js');
+        return module;
+      },
+    });
+    await coordinator.link(() => {});
+    await coordinator.evaluate();
+    return { install: coordinator.namespace.installThreadBridge, lose };
+  }
   const scene = module.namespace;
   await assert.rejects(scene.init({}), /rebuild vita3k_web_dist/, 'stale Wasm must fail before drawing');
   await assert.rejects(scene.init({ submissionProtocol: 1 }), /rebuild vita3k_web_dist/);
@@ -232,6 +246,22 @@ const empty = new Uint8Array();
 function colorPass(address, scale = 1, renderScale = 1, snapshot = 0) {
   return [1, address, 0, 1, 1, 0, 0, 0, 0, 0x3f800000, 0, 0, 0, snapshot, scale, renderScale, 4];
 }
+
+test('only an unmasked whole-target texel replacement can discard prior color', async () => {
+  const { scene, queue, commands, context } = await sceneFixture();
+  const address = 0x1000, pass = colorPass(address);
+  pass[3] = 2;
+  const data = vm.runInContext('new Uint8Array(16)', context);
+  assert(scene.trySubmitScene(commands(...pass,
+    7, address, 0, 0, 2, 1, 0, 0xffffffff,
+    7, address, 0, 0, 2, 1, 0, 8,
+    7, address, 1, 0, 1, 1, 0, 0xffffffff), empty, data));
+  assert(scene.presentTarget(address, () => {}, 0));
+  await queue.drain();
+  const ops = queue.submissions[0][0].filter(([kind]) => kind === 'pass')
+    .map(([, p]) => p.descriptor.colorAttachments[0].loadOp);
+  assert.deepEqual(ops.slice(1, 4), ['clear', 'load', 'load']);
+});
 
 test('scale changes preserve the loaded color target and keep encoder inputs alive until submit', async () => {
   const { scene, queue, commands, bytes } = await sceneFixture();
@@ -380,9 +410,9 @@ test('invalid WGSL rejects registration and leaves the program id available for 
   await scene.registerProgram(1, bytes, false);
 });
 
-function bridgeFixture(t, gxm) {
+function bridgeFixture(t, gxm, install = installThreadBridge) {
   t.mock.method(globalThis, 'setInterval', () => {});
-  const memory = new SharedArrayBuffer(64);
+  const memory = new SharedArrayBuffer(2048);
   const fields = new Uint32Array(memory);
   fields[0] = 0x12345678;
   const module = {
@@ -390,7 +420,7 @@ function bridgeFixture(t, gxm) {
     vita3kHostBytes: (offset, length) => new Uint8Array(memory, offset, length),
     vita3kHostOffset: offset => offset,
   };
-  installThreadBridge(module, () => {});
+  install(module, () => {});
   return { call: module.vita3kThreadCall, fields, module };
 }
 
@@ -399,9 +429,220 @@ test('coordinator rejects version skew at initialization before any payload acce
   module.vita3kHostBytes = () => assert.fail('unexpected pointer access');
   await assert.rejects(call('gxm-init-v2', [1]), /Renderer\/runtime mismatch/);
   module.vita3kNullGpu = true;
+  await assert.rejects(call('gxm-ring-v2', [64, 128, 16]), /unknown coordinator operation: gxm-ring-v2$/);
+  await assert.rejects(call('gxm-ring', [64, 128, 8]), /invalid GXM ring size/);
+  assert.equal(await call('gxm-init-v2', [2]), 0);
   await assert.rejects(call('gxm-init', []), /unknown coordinator operation: gxm-init$/);
   assert.equal(await call('gxm-init-v2', [2]), 0);
   await assert.rejects(call('gxm-submit', [4, 1, 8, 4, 24, 4]), /unknown coordinator operation: gxm-submit$/);
+});
+
+async function ringFixture(t, gxm, start = 0) {
+  const { call, module, fields } = bridgeFixture(t, gxm);
+  const header = new Int32Array(fields.buffer, 64, 8);
+  const descriptors = new BigUint64Array(fields.buffer, 128, 16 * 6);
+  header[0] = start;
+  const register = () => call('gxm-ring', [64, 128, 16, 17]);
+  await register();
+  function push(value) {
+    const index = header[0] & 15, offset = 1024 + index * 12;
+    fields.set([value, value + 1, value + 2], offset / 4);
+    descriptors.set([offset, 1, offset + 4, 4, offset + 8, 4].map(BigInt), index * 6);
+    Atomics.add(header, 0, 1);
+    Atomics.store(header, 2, 1);
+  }
+  function barrier(operation, args, reserved = false) {
+    if (!reserved) Atomics.add(header, 7, 1);
+    args[7] = 17;
+    return call(operation, args);
+  }
+  return { call, barrier, header, register, push, drain: module.vita3kGxmDrainRing, module };
+}
+
+test('ring preserves a burst across wrap, capacity retry and a concurrent append', async t => {
+  const records = [];
+  let resume;
+  const { push, header, drain } = await ringFixture(t, {
+    supportsSharedUploads: () => false,
+    trySubmitScene(words, buf, tex) {
+      assert(buf.buffer instanceof ArrayBuffer && tex.buffer instanceof ArrayBuffer);
+      records.push([words[0], buf[0], tex[0]]);
+      return records.length !== 1;
+    },
+    waitForCapacity: () => new Promise(resolve => { resume = resolve; }),
+  }, 0xfffffff8);
+  for (let i = 0; i < 15; ++i) push(i);
+  header[3] = 1;
+  const waiter = Atomics.waitAsync(header, 3, 1);
+  const pending = drain();
+  await turn();
+  assert.equal(header[1], -8);
+  assert.equal(header[3], 1);
+  push(15);
+  resume();
+  await pending;
+  assert.equal(await waiter.value, 'ok');
+  assert.deepEqual(records, [[0, 1, 2], ...Array.from({ length: 16 }, (_, i) => [i, i + 1, i + 2])]);
+  assert.deepEqual([...header.slice(0, 5)], [8, 8, 0, 0, 0]);
+});
+
+for (const rejectSecond of [false, true]) {
+  test(`active ring drain yields to queued present before scene 2 (reject=${rejectSecond})`, async t => {
+    const log = [];
+    let release, ready = false;
+    const { push, barrier, header, drain } = await ringFixture(t, {
+      hasCapacityForScene: () => ready,
+      waitForCapacity: () => new Promise(resolve => { release = resolve; }),
+      trySubmitScene(words) {
+        log.push(words[0]);
+        if (rejectSecond && words[0] === 2) throw new Error('scene 2 rejected');
+        return true;
+      },
+      presentTarget() { log.push('present'); return true; },
+    });
+    push(1);
+    const pending = drain();
+    await turn();
+    // The display thread has taken its snapshot, but the proxy is still in transit.
+    Atomics.add(header, 7, 1);
+    const sequence = Atomics.load(header, 0);
+    push(2);
+    ready = true;
+    release();
+    await pending;
+    assert.deepEqual(log, [1]);
+    assert.equal(header[2], 0);
+    assert.equal(await barrier('gxm-present', [1, 0, sequence], true), 1);
+    await turn();
+    assert.equal(header[7], 0);
+    assert.deepEqual(log, [1, 'present', 2]);
+    assert.deepEqual([...header.slice(0, 5)], rejectSecond ? [2, 1, 1, 0, 1] : [2, 2, 0, 0, 0]);
+  });
+}
+
+test('only the final pending barrier resumes a parked drain', async t => {
+  const log = [];
+  const { push, barrier, header, drain } = await ringFixture(t, {
+    trySubmitScene(words) { log.push(words[0]); return true; },
+    presentTarget(id) { log.push('present' + id); return true; },
+  });
+  Atomics.add(header, 7, 2);
+  push(1);
+  await drain();
+  assert.equal(header[2], 0);
+  await barrier('gxm-present', [1, 0, 0], true);
+  await turn();
+  assert.deepEqual(log, ['present1']);
+  await barrier('gxm-present', [2, 0, 0], true);
+  await turn();
+  assert.deepEqual(log, ['present1', 'present2', 1]);
+  assert.equal(header[7], 0);
+});
+
+test('FIFO barriers present scene 1 before a concurrent read of scene 2', async t => {
+  const log = [];
+  let release;
+  const { push, barrier, header } = await ringFixture(t, {
+    trySubmitScene(words) { log.push(words[0]); return true; },
+    presentTarget() {
+      if (!release) return null;
+      log.push('present');
+      return true;
+    },
+    waitForCapacity: () => new Promise(resolve => { release = resolve; }),
+    readTarget() { log.push('read'); },
+  });
+  push(1);
+  const present = barrier('gxm-present', [1, 0, header[0]]);
+  push(2);
+  const read = barrier('gxm-read', [1, 12, 1, 1, 4, header[0]]);
+  await turn();
+  assert.deepEqual(log, [1]);
+  assert.equal(header[7], 2);
+  release();
+  assert.deepEqual(await Promise.all([present, read]), [1, 0]);
+  assert.deepEqual(log, [1, 'present', 2, 'read']);
+  assert.equal(header[7], 0);
+});
+
+test('delayed barriers leave the restarted session live and its reservations intact', async t => {
+  const { call, barrier, header, module } = await ringFixture(t, { presentTarget: () => true });
+  const failures = [];
+  module._vita3k_web_gxm_async_fail = gen => failures.push(gen);
+  module.vita3kNullGpu = true;
+  await call('gxm-init-v2', [2]);
+  await call('gxm-ring', [64, 128, 16, 19]);
+  Atomics.add(header, 7, 1);
+  for (const op of ['gxm-present', 'gxm-read', 'gxm-capacity', 'frame', 'gxm-terminate'])
+    assert.equal(await barrier(op, [1, 0, 0], true), -2);
+  assert.equal(header[7], 1);
+  assert.equal(header[4], 0);
+  assert.deepEqual(failures, []);
+  assert.equal(await call('gxm-present', [1, 0, 0, 0, 0, 0, 0, 19]), 1);
+  assert.equal(header[7], 0);
+});
+
+test('device loss after init fails ring registration and wakes the producer', async t => {
+  const { install, lose } = await sceneFixture({ bridge: true });
+  const { call, fields, module } = bridgeFixture(t, {}, install);
+  const failures = [];
+  module._vita3k_web_gxm_async_fail = gen => failures.push(gen);
+  await call('gxm-init-v2', [2]);
+  lose({ reason: 'unknown', message: 'lost before registration' });
+  await turn();
+  const header = new Int32Array(fields.buffer, 64, 8);
+  header[3] = 1;
+  const waiter = Atomics.waitAsync(header, 3, 1);
+  await assert.rejects(call('gxm-ring', [64, 128, 16, 19]), /lost before registration/);
+  assert.deepEqual([...header.slice(3, 5)], [0, 1]);
+  assert.equal(await waiter.value, 'ok');
+  assert.deepEqual(failures, [19]);
+});
+
+test('each causal barrier consumes exactly its prefix, including CPU frames', async t => {
+  const log = [];
+  const { push, call, barrier, header } = await ringFixture(t, {
+    trySubmitScene(words) { log.push(words[0]); return true; },
+    presentTarget() { log.push('present'); return true; },
+    readTarget() { log.push('read'); },
+    terminate() { log.push('terminate'); },
+    waitForCapacity() { log.push('capacity'); },
+    registerProgram() { throw new Error('recoverable'); },
+  });
+  globalThis.vita3kWebOnFrame = () => log.push('frame');
+  t.after(() => { delete globalThis.vita3kWebOnFrame; });
+  for (let n = 1; n <= 5; ++n) push(n);
+  await assert.rejects(call('gxm-program', [1, 4, 4, 0]), /recoverable/);
+  assert.equal(header[1], 0);
+  await barrier('gxm-present', [1, 0, 1]);
+  await barrier('gxm-read', [1, 12, 1, 1, 4, 2]);
+  await barrier('gxm-capacity', [3]);
+  await barrier('frame', [1, 1, 1, 4, 4]);
+  await barrier('gxm-terminate', [5]);
+  assert.deepEqual(log, [1, 'present', 2, 'read', 3, 'capacity', 4, 'frame', 5, 'terminate']);
+});
+
+test('async scene failure wakes the producer, poisons barriers and resets on restart', async t => {
+  const { push, call, barrier, header, register, drain, module } = await ringFixture(t, {
+    trySubmitScene() { return false; },
+    async waitForCapacity() { throw new Error('device lost'); },
+  });
+  const failures = [];
+  module._vita3k_web_gxm_async_fail = gen => failures.push(gen);
+  push(1);
+  header[3] = 1;
+  const waiter = Atomics.waitAsync(header, 3, 1);
+  await assert.rejects(drain(), /device lost/);
+  assert.equal(await waiter.value, 'ok');
+  assert.deepEqual([...header.slice(1, 5)], [0, 1, 0, 1]);
+  await assert.rejects(barrier('gxm-present', [1, 0, 1]), /device lost/);
+  assert.deepEqual(failures, [17]);
+  assert.equal(header[7], 0);
+  module.vita3kNullGpu = true;
+  await call('gxm-init-v2', [2]);
+  await register();
+  await drain();
+  assert.deepEqual([...header.slice(0, 5)], [1, 1, 0, 0, 0]);
 });
 
 test('rejected scene prevents already queued GPU work and guest writes until init', async t => {

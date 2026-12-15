@@ -101,6 +101,7 @@ struct MemState {
     static constexpr uint32_t pages_per_chunk = 64;
     std::unique_ptr<uint8_t[]> dirty_pages;
     std::array<std::atomic<uint32_t>, (page_count / pages_per_chunk + 31) / 32> dirty_chunk_mask{};
+    std::array<std::atomic<uint32_t>, page_count / pages_per_chunk> chunk_write_epochs{};
     std::mutex write_epoch_mutex;
     std::unique_ptr<uint32_t[]> write_epochs;
     uint32_t write_epoch = 1;

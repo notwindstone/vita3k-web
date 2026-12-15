@@ -245,8 +245,8 @@ try {
         VITA3K_STRICT_IMPORTS: workerParams.get('strictImports') === '1' ? '1' : undefined,
         // Internal render resolution multiplier (gxm_webgpu_bridge.cpp).
         VITA3K_RESOLUTION_SCALE: workerParams.get('scale') ?? undefined,
-        // Check cached textures and vertex streams against guest memory and
-        // report changes the write tracking missed (gxm_webgpu_bridge.cpp).
+        // Geometry reuse and independent texture write-tracking diagnostics.
+        VITA3K_GEOM_STATS: workerParams.get('geomStats') === '1' ? '1' : undefined,
         VITA3K_TEXTURE_VERIFY: workerParams.get('textureVerify') === '1' ? '1' : undefined,
         // Read rendered surfaces back into guest memory after each scene
         // (gxm_webgpu_bridge.cpp); off by default, it stalls on the GPU.
@@ -598,7 +598,10 @@ self.onmessage = async ({ data }) => {
       const buildAtLoad = module.VITA3K_AOT_BUILD_AT_LOAD === '1';
       let fromStorage = false;
       if (!aotUrl && buildAtLoad && data.title && workerParams.get('aotCache') !== '0' && contentCacheSupported()) {
-        const variant = threaded ? 'mt' : `${module['vita3kMemoryModel']}${inlineMutex ? '' : '-noinline'}`;
+        const runtime = threaded ? 'mt' : `${module['vita3kMemoryModel']}${inlineMutex ? '' : '-noinline'}`;
+        // Profiling needs real import calls and thus different guest code.
+        const plain = module.VITA3K_HLE_PROFILE || module.VITA3K_HLE_INTRINSICS === '0';
+        const variant = plain ? runtime + '-hle' : runtime;
         if (module.vita3kNullGpu) startAotWrites?.();
         module['vita3kOnAotBuilt'] = cacheBuiltAot.bind(null, data.title, variant);
         fromStorage = await loadCachedAot(data.title, variant);

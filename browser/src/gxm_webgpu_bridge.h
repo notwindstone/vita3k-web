@@ -2,11 +2,28 @@
 #pragma once
 #include <cstdint>
 struct EmuEnvState;
+struct MemState;
 namespace browser {
+// A texture is rehashed only when a page of its guest bytes was written
+// (MemState write epochs) since the submission that last checked it.
+struct CachedTexture {
+    uint32_t id = 0;
+    uint64_t hash = 0;
+    uint64_t verified_serial = 0;
+    uint32_t checked_epoch = 0; // 0 = never checked
+    uint32_t source = 0;
+    uint32_t footprint = 0;
+    uint32_t palette = 0;
+    uint32_t palette_size = 0;
+    bool unchanged(const MemState &mem, uint32_t epoch) const;
+};
 inline constexpr uint32_t gxm_submission_protocol = 2;
 void set_gxm_failure_callback(void (*callback)());
 void abort_gxm_waits(EmuEnvState &env);
-void drain_gxm_scenes();
+void drain_gxm_scenes(EmuEnvState &env);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+void close_gxm_session();
+#endif
 void wait_gxm_notification(EmuEnvState &env, const volatile uint32_t *value, uint32_t target);
 void fail_gxm(EmuEnvState &env);
 int gxm_initialize(EmuEnvState &env);

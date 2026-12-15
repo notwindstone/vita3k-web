@@ -14,8 +14,9 @@
 #include <string>
 #include <vector>
 
-int build_aot_image(EmuEnvState &env, const char *out_path) {
+int build_aot_image(EmuEnvState &env, const browser::HleTrampolines &page, const char *out_path) {
     WasmJitCPU::AotBuildSpec spec;
+    browser::add_hle_trampolines(spec, page);
     const auto executable = [&](Address address) {
         return env.mem.page_permissions
             && (static_cast<uint8_t>(env.mem.page_permissions[address >> 12]) & static_cast<uint8_t>(MemPerm::Execute));

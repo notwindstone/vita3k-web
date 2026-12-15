@@ -245,7 +245,6 @@ inline void test_gxm_patcher(EmuEnvState &env, SceUID tid, Address data) {
         vid.get(env.mem)->program = vertex;
         fid.get(env.mem)->program = fragment;
         slot[1] = 0;
-        const size_t start = mallinfo().uordblks;
         Ptr<SceGxmVertexProgram> vp;
         Ptr<SceGxmFragmentProgram> fp;
         const auto create_vertex = [&] {
@@ -265,17 +264,23 @@ inline void test_gxm_patcher(EmuEnvState &env, SceUID tid, Address data) {
             SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, nullptr, vertex, &fp) == 0);
         REQUIRE(fp.get(env.mem)->renderer_data);
         if (i >= warm_cycles) {
-            // Compare each pair with its own allocation cost: termination
-            // also frees renderer storage, and padding varies between pairs.
-            const size_t allocated = mallinfo().uordblks - start;
+            // Guest callbacks can change allocator padding. Isolate the last
+            // two releases so their measured cost excludes those callbacks.
+            auto *v = static_cast<browser::WebGPUVertexProgram &>(*vp.get(env.mem)->renderer_data).data;
+            auto *f = static_cast<browser::WebGPUFragmentProgram &>(*fp.get(env.mem)->renderer_data).data;
+            v->retain();
+            f->retain();
             if (i == after_terminate)
                 REQUIRE(export_sceGxmTerminate(env, tid, "fixture") == 0 && !env.renderer);
-            const size_t before = mallinfo().uordblks;
             REQUIRE(export_sceGxmShaderPatcherReleaseVertexProgram(env, tid, "fixture", patcher, vp) == 0);
             REQUIRE(export_sceGxmShaderPatcherForceUnregisterProgram(env, tid, "fixture", patcher, fid) == 0);
             REQUIRE(slot[1] == 4);
-            const size_t freed = before - mallinfo().uordblks;
-            REQUIRE(allocated && freed == allocated);
+            REQUIRE(v->refs == 1 && f->refs == 1);
+            const size_t payload = sizeof(*v) + v->gxp_bytes.capacity() + sizeof(*f) + f->gxp_bytes.capacity();
+            const auto retained = mallinfo().uordblks;
+            v->release();
+            f->release();
+            REQUIRE(mallinfo().uordblks + payload <= retained);
             continue;
         }
         if (i % 2) {

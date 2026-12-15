@@ -15,19 +15,58 @@ export function installThreadBridge(module, logger = console.error) {
   }, 5000);
   // A scene may still be waiting for capacity when another thread presents.
   let gxmChain = Promise.resolve();
+  const barrierSequence = new Map([['gxm-present', 2], ['gxm-read', 5], ['gxm-terminate', 0], ['gxm-capacity', 0], ['frame', 4]]);
+  const staleBarrierResult = -2;
   let gxmFailure = null;
-  const inOrder = (work) => {
+  let ring = null;
+  // SceneRingHeader in thread_bridge.h. Only the producer advances head,
+  // only this ordered coordinator advances tail so the producer can reclaim slots.
+  const HEAD = 0, TAIL = 1, WAKEUP = 2, WAITING = 3, FAILED = 4, WAIT_US = 5, SUBMIT_US = 6, PENDING_BARRIERS = 7;
+  function wakeProducer(header) {
+    if (Atomics.load(header, WAITING) && Atomics.exchange(header, WAITING, 0))
+      Atomics.notify(header, WAITING, 1);
+  }
+  function resetRing() {
+    if (!ring) return;
+    const { header } = ring;
+    Atomics.store(header, TAIL, Atomics.load(header, HEAD));
+    Atomics.store(header, FAILED, 0);
+    Atomics.store(header, PENDING_BARRIERS, 0);
+    Atomics.store(header, WAKEUP, 0);
+  }
+  function failRing() {
+    Atomics.store(ring.header, FAILED, 1);
+    wakeProducer(ring.header);
+    module._vita3k_web_gxm_async_fail?.(ring.sessionGen);
+  }
+  function failGxm(error) {
+    if (gxmFailure) return;
+    gxmFailure = error || new Error('GXM operation failed');
+    if (ring) failRing();
+  }
+  const inOrder = work => {
     const result = gxmChain.then(work);
     gxmChain = result.catch(() => {});
     return result;
   };
-  const inOrderedGxm = work => inOrder(async () => {
-    if (gxmFailure) throw gxmFailure;
+  const inOrderedGxm = (work, barrier = null) => inOrder(async () => {
+    // A restart queued ahead of an old callback has already reset its count.
+    if (barrier && barrier.generation !== ring?.sessionGen) return staleBarrierResult;
     try {
+      if (gxmFailure) throw gxmFailure;
+      if (barrier) await drainSceneRing(barrier.seq);
       return await work();
     } catch (error) {
-      gxmFailure ??= error || new Error('GXM operation failed');
+      failGxm(error);
       throw gxmFailure;
+    } finally {
+      if (barrier) {
+        const { header } = ring;
+        if (Atomics.sub(header, PENDING_BARRIERS, 1) === 1 && !gxmFailure
+            && ((Atomics.load(header, HEAD) - Atomics.load(header, TAIL)) | 0) > 0
+            && Atomics.compareExchange(header, WAKEUP, 0, 1) === 0)
+          module.vita3kGxmDrainRing();
+      }
     }
   });
   const writeUint32 = (ptr, value) => {
@@ -50,7 +89,7 @@ export function installThreadBridge(module, logger = console.error) {
     return gxm.supportsSharedUploads() ? gxm.trySubmitScene(words, buf, tex)
       : gxm.trySubmitScene(words, stage(0, buf), stage(1, tex));
   };
-  const acceptScene = async (gxm, a, waitPtr, submitPtr) => {
+  const acceptScene = async (gxm, a, waitPtr, submitPtr, header) => {
     let waitMs = 0, submitMs = 0;
     try {
       while (true) {
@@ -67,25 +106,81 @@ export function installThreadBridge(module, logger = console.error) {
         finally { waitMs += performance.now() - started; }
       }
     } finally {
-      writeUint32(waitPtr, waitMs * 1000);
-      writeUint32(submitPtr, submitMs * 1000);
+      if (header) {
+        Atomics.add(header, WAIT_US, Math.round(waitMs * 1000));
+        Atomics.add(header, SUBMIT_US, Math.round(submitMs * 1000));
+      } else {
+        writeUint32(waitPtr, waitMs * 1000);
+        writeUint32(submitPtr, submitMs * 1000);
+      }
     }
+  };
+  async function drainSceneRing(targetSeq = null) {
+    if (gxmFailure) throw gxmFailure;
+    const { header, descriptors, slots, args } = ring;
+    let tail = Atomics.load(header, TAIL) >>> 0;
+    for (;;) {
+      // Read head first. A barrier reserved after this check must include this prefix.
+      const limit = targetSeq ?? Atomics.load(header, HEAD);
+      if (targetSeq === null && Atomics.load(header, PENDING_BARRIERS)) {
+        Atomics.store(header, WAKEUP, 0);
+        return;
+      }
+      if (((limit - tail) | 0) > 0) {
+        const offset = (tail & (slots - 1)) * 6;
+        for (let i = 0; i < 6; ++i) args[i] = Number(descriptors[offset + i]);
+        await acceptScene(module.vita3kGxm, args, 0, 0, header);
+        tail = (tail + 1) >>> 0;
+        Atomics.store(header, TAIL, tail);
+        wakeProducer(header);
+        continue;
+      }
+      if (targetSeq !== null) return;
+      // A producer that saw the old wake bit left its work for this drain.
+      Atomics.store(header, WAKEUP, 0);
+      if ((Atomics.load(header, HEAD) >>> 0) === tail || Atomics.compareExchange(header, WAKEUP, 0, 1)) return;
+    }
+  }
+  module.vita3kGxmDrainRing = () => {
+    const session = ring;
+    const result = inOrderedGxm(() => session && session === ring && drainSceneRing());
+    result.catch(error => logger('[thread-bridge] scene drain failed: ' + (error.stack || error)));
+    return result;
   };
   module.vita3kThreadCall = async (operation, a) => {
     const id = ++nextCall;
     inFlight.set(id, { operation, started: performance.now(), args: a });
     try {
       // A CPU frame submitted after gxm-terminate must follow its final GPU frame.
-      if (operation === 'frame') return await inOrder(() => dispatch(operation, a));
-      if (!operation.startsWith('gxm-')) return await dispatch(operation, a);
+      if (operation !== 'frame' && !operation.startsWith('gxm-')) return await dispatch(operation, a);
+      const work = () => dispatch(operation, a);
+      // Slot 7 identifies calls that reserved a barrier before crossing the proxy queue.
+      const index = barrierSequence.get(operation);
+      if (index !== undefined && a[7])
+        return await inOrderedGxm(work, { generation: a[7], seq: a[index] });
       // Registration errors skip individual shaders and remain recoverable.
-      const ordered = operation === 'gxm-init-v2' || operation === 'gxm-program' ? inOrder : inOrderedGxm;
-      return await ordered(() => dispatch(operation, a));
+      const ordered = operation === 'frame' || operation === 'gxm-init-v2' || operation === 'gxm-ring' || operation === 'gxm-program' ? inOrder : inOrderedGxm;
+      return await ordered(work);
     } finally { inFlight.delete(id); }
   };
   const dispatch = async (operation, a) => {
     switch (operation) {
+      case 'gxm-ring': {
+        const [headerPtr, descriptorsPtr, slots, sessionGen] = a;
+        if (slots !== 16) throw new Error('invalid GXM ring size');
+        const h = bytes(headerPtr, 32), d = bytes(descriptorsPtr, slots * 48);
+        ring = { sessionGen, header: new Int32Array(h.buffer, h.byteOffset, 8),
+          descriptors: new BigUint64Array(d.buffer, d.byteOffset, slots * 6), slots, args: Array(6) };
+        if (gxmFailure) {
+          failRing();
+          throw gxmFailure;
+        }
+        resetRing();
+        return 0;
+      }
       case 'gxm-init-v2': {
+        resetRing();
+        ring = null;
         gxmFailure = null;
         if (module.vita3kNullGpu) return 0;
         const scene = await import('./gxm_scene.js');
@@ -94,6 +189,10 @@ export function installThreadBridge(module, logger = console.error) {
           compilerURL: new URL('shaders/gxp_compiler.mjs', import.meta.url).href,
           nagaURL: new URL('shaders/naga.wasm', import.meta.url).href,
           wasiShimURL: new URL('shaders/wasi/index.js', import.meta.url).href,
+          onDeviceLost(detail) {
+            failGxm(new Error(detail.message));
+            globalThis.vita3kWebOnGxmDevice?.(detail);
+          },
           logger,
         });
         module.vita3kGxm = scene;

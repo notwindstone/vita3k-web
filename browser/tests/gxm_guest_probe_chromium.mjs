@@ -17,9 +17,16 @@ const server = createServer(async (req, res) => {
     const path = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
     let content, type;
     if (path === '/') { content = '<!doctype html><title>GXM guest probe</title>'; type = 'text/html'; }
-    else if (path === '/probe.bin') { content = fixture; type = 'application/octet-stream'; }
+    else if (path === '/idle.bin') {
+      content = await readFile(process.env.GXM_IDLE_BIN || '.limbo_work/gxm/guest_idle.bin');
+      type = 'application/octet-stream';
+    } else if (path === '/exit.bin') {
+      content = await readFile(process.env.GXM_EXIT_BIN || '.limbo_work/gxm/guest_exit.bin');
+      type = 'application/octet-stream';
+    } else if (path === '/probe.bin') { content = fixture; type = 'application/octet-stream'; }
     else ({ content, type } = await readRuntimeFile(path));
-    res.writeHead(200, { 'Content-Type': type }); res.end(content);
+    res.writeHead(200, { 'Content-Type': type,
+      'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' }); res.end(content);
   } catch { res.writeHead(404); res.end(); }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -83,4 +90,75 @@ try {
   }
   console.log(JSON.stringify({ backend: 'WasmJitCPU', memory: 'wasm64-direct',
     runs: outcome.runs.length, guestSceGxmCallReached: true, missingSceGxmBridge: missing, exit: outcome.exit, rendererComplete: false }));
+
+  // No Finish or Terminate after EndScene. The exit cases wait in launcher
+  // cleanup. The idle guest waits for vblank and never calls GXM again.
+  if (!missing) for (const mode of ['accept', 'reject', 'idle']) {
+    const reject = mode !== 'accept';
+    await page.reload();
+    const result = await page.evaluate(async mode => {
+      const { default: createModule } = await import('./wasm64/vita3k_web_jit_mt.js');
+      const { installThreadBridge } = await import('./thread_bridge.js');
+      let waitingForVblank = false;
+      const module = await createModule(mode === 'idle' ? {
+        VITA3K_TRACE_HLE: '1',
+        printErr(line) {
+          if (line.includes('HLE enter') && line.includes('name=sceDisplayWaitVblankStartMulti'))
+            waitingForVblank = true;
+        },
+      } : {});
+      installThreadBridge(module);
+      const response = await fetch(mode === 'idle' ? '/idle.bin' : '/exit.bin');
+      if (!response.ok) throw Error('build the threaded fixtures with build_gxm_guest_probe.sh');
+      const title = 'GXMEXIT01';
+      module.FS.mkdirTree('/vita/ux0/app/' + title);
+      module.FS.writeFile('/vita/ux0/app/' + title + '/eboot.bin', new Uint8Array(await response.arrayBuffer()));
+      module.ccall('vita3k_web_set_app_paths', null, ['string', 'string', 'string'], ['/vita', title, title]);
+      module.vita3kConfigureWorkers();
+      let header, session, release, accepted = false, capacity = false;
+      const call = module.vita3kThreadCall;
+      module.vita3kThreadCall = (op, args) => {
+        if (op === 'gxm-init-v2') return 0;
+        if (op === 'gxm-ring') {
+          session = args[3];
+          const view = module.vita3kHostBytes(args[0], 32);
+          header = new Int32Array(view.buffer, view.byteOffset, 8);
+        }
+        return call(op, args);
+      };
+      module.vita3kGxm = {
+        hasCapacityForScene: () => capacity,
+        waitForCapacity: () => new Promise(resolve => { release = resolve; }),
+        supportsSharedUploads: () => true,
+        trySubmitScene() {
+          if (mode !== 'accept') throw Error('rejected final scene');
+          accepted = true;
+          return true;
+        },
+      };
+      return new Promise((resolve, fail) => {
+        const deadline = setTimeout(() => fail(Error(`threaded ${mode} deadline, vblank=${waitingForVblank}, capacity=${capacity}`)), 40000);
+        const poll = setInterval(() => {
+          if (!release || (mode === 'idle' ? !waitingForVblank : !Atomics.load(header, 3))) return;
+          clearInterval(poll);
+          module._vita3k_web_gxm_async_fail(session - 1);
+          // Let the unnotified producer park. A stale callback must not wake
+          // the launcher and send it into cleanup waiting on this slot.
+          setTimeout(() => {
+            if (mode === 'idle' && Atomics.load(header, 3)) return fail(Error('unexpected ring waiter'));
+            capacity = true;
+            release();
+          }, mode === 'idle' ? 100 : 0);
+        }, 1);
+        globalThis.vita3kWebOnExit = code => {
+          clearTimeout(deadline);
+          clearInterval(poll);
+          resolve({ code, capacity, accepted, tail: header && Atomics.load(header, 1) });
+        };
+        if (module._vita3k_web_start_app()) fail(Error('start failed'));
+      });
+    }, mode);
+    assert.deepEqual(result, { code: reject ? -9 : 0, capacity: true, accepted: !reject, tail: reject ? 0 : 1 });
+    console.log('threaded final scene', mode, result);
+  }
 } finally { await browser?.close(); server.close(); }

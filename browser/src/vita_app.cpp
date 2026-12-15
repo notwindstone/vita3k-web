@@ -313,8 +313,9 @@ static void preload_imported_sysmodules(EmuEnvState &env) {
 // Offline AOT build (VITA3K_AOT_BUILD=<out.wasm>): after the same module
 // loads the app performs, collect executable ranges and function roots and
 // write one ahead-of-time module (vita3k/cpu/src/wasmjit/AOT.md).
-static int build_aot_image_to_memory(EmuEnvState &env, std::vector<std::uint8_t> &image) {
+static int build_aot_image_to_memory(EmuEnvState &env, const browser::HleTrampolines &page, std::vector<std::uint8_t> &image) {
     WasmJitCPU::AotBuildSpec spec;
+    browser::add_hle_trampolines(spec, page);
     const auto executable = [&](Address address) {
         return env.mem.page_permissions
             && (static_cast<uint8_t>(env.mem.page_permissions[address >> 12]) & static_cast<uint8_t>(MemPerm::Execute));
@@ -437,9 +438,9 @@ static int build_aot_write_image(const std::vector<std::uint8_t> &image, const c
     return 0;
 }
 
-static int build_aot_image(EmuEnvState &env, const char *out_path) {
+static int build_aot_image(EmuEnvState &env, const browser::HleTrampolines &page, const char *out_path) {
     std::vector<std::uint8_t> image;
-    const int built = build_aot_image_to_memory(env, image);
+    const int built = build_aot_image_to_memory(env, page, image);
     if (built != 0)
         return built;
     return build_aot_write_image(image, out_path);
@@ -474,11 +475,11 @@ EM_JS(bool, vita3k_aot_install_bytes, (const uint8_t *data, uint32_t size), {
 // translate from the static roots now (exidx/exports/relocations/entries
 // plus VITA3K_AOT_SEEDS when set) and load the result. Anything the static
 // roots miss stays on the lazy JIT fallback, correctly.
-static int build_aot_at_load(EmuEnvState &env) {
+static int build_aot_at_load(EmuEnvState &env, const browser::HleTrampolines &page) {
     std::printf("[vita3k-web] AOT missing or unusable; building at load (VITA3K_AOT_BUILD_AT_LOAD)...\n");
     std::vector<std::uint8_t> image;
     // Reuse the offline path with a null out_path meaning "to memory".
-    const int built = build_aot_image_to_memory(env, image);
+    const int built = build_aot_image_to_memory(env, page, image);
     if (built != 0)
         return built;
     if (image.size() > 0xffffffffu || !vita3k_aot_install_bytes(image.data(), static_cast<uint32_t>(image.size()))) {
@@ -755,7 +756,8 @@ static int run_app_impl() {
             env.kernel.process_exit();
             if (env.display.vblank_thread && env.display.vblank_thread->joinable())
                 env.display.vblank_thread->join();
-            browser::drain_gxm_scenes();
+            browser::drain_gxm_scenes(env);
+            browser::close_gxm_session();
             browser::set_gxm_failure_callback(nullptr);
             stopped = true;
         }
@@ -909,8 +911,8 @@ static int run_app_impl() {
             return cpu;
         };
 #endif
-        // Pure GXM field getters become guest code as their stubs are written.
-        browser::install_hle_stub_intrinsics(env->kernel);
+        [[maybe_unused]] const auto page = trace_hle || hle_profile ? browser::HleTrampolines{}
+            : browser::install_hle_stub_intrinsics(env->kernel, &env->mem);
         init_device_paths(env->io);
         // Desktop io::init() creates the standard device tree (ux0:/data,
         // ux0:/user, ...); the browser stages files but never creates empty
@@ -973,7 +975,7 @@ static int run_app_impl() {
         std::printf("[vita3k-web] Vita module: %.28s entry=%08x\n", module.module_name, module.start_entry.address());
 #ifdef VITA3K_USE_WASM_JIT
         if (const char *aot_out = std::getenv("VITA3K_AOT_BUILD"))
-            return build_aot_image(*env, aot_out);
+            return build_aot_image(*env, page, aot_out);
         {
             std::string aot_report;
             const int aot = WasmJitCPU::load_aot(env->mem, aot_report);
@@ -983,7 +985,7 @@ static int run_app_impl() {
             // built from the loaded code below always verify, so a REJECTED
             // image heals itself into a fresh build instead of falling back.
             if (aot != 1 && std::getenv("VITA3K_AOT_BUILD_AT_LOAD"))
-                build_aot_at_load(*env);
+                build_aot_at_load(*env, page);
         }
 #endif
         // Title patches, desktop Vita3K's patch directory format, staged at

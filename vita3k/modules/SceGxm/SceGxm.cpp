@@ -21,6 +21,7 @@
 #ifdef VITA3K_BROWSER_GXM
 #include "gxm_webgpu_bridge.h"
 #include "gxm_webgpu_program.h"
+#include "hle_stub_intrinsics.h"
 // The single-Worker browser build has no host thread for the display queue,
 // so sceGxmDisplayQueueAddEntry drains it inline. The threaded build
 // (shared memory) runs the desktop display host thread instead.
@@ -1039,6 +1040,9 @@ struct SceGxmContext {
 
     bool was_vert_default_uniform_reserved = false;
     bool was_frag_default_uniform_reserved = false;
+#ifdef VITA3K_BROWSER_GXM
+    bool is_front_depth_write_dirty = false;
+#endif
 
     explicit SceGxmContext(std::mutex &callback_lock_)
         : callback_lock(callback_lock_) {
@@ -1225,6 +1229,39 @@ bool gxm_immediate_context_within_scene(EmuEnvState &emuenv) {
 // the size of the context on a PS Vita is 2048 bytes
 // the +4 is for alignment reasons
 static_assert(sizeof(SceGxmContext) + 4 <= 2048);
+
+#ifdef VITA3K_BROWSER_GXM
+browser::GxmContextIntrinsicLayout browser::gxm_context_intrinsic_layout() {
+    std::mutex lock;
+    SceGxmContext ctx(lock);
+    const auto offset = [&](const auto &field) {
+        return uint32_t(reinterpret_cast<uintptr_t>(&field) - reinterpret_cast<uintptr_t>(&ctx));
+    };
+    static_assert(sizeof(ctx.state.front_depth_write_enable) == 4 && sizeof(bool) == 1);
+    static_assert(SCE_GXM_MAX_TEXTURE_UNITS == 16 && sizeof(ctx.state.textures[0]) == 16);
+    GxmContextIntrinsicLayout layout{offset(ctx.state.front_depth_write_enable), offset(ctx.is_front_depth_write_dirty),
+        offset(ctx.state.textures[0]), offset(ctx.is_frag_texture_dirty), false};
+    auto &dirty = ctx.is_frag_texture_dirty;
+    if constexpr (sizeof(dirty) == 4 || sizeof(dirty) == 8) {
+        for (size_t i = 0; i < dirty.size(); ++i) {
+            dirty.reset().set(i);
+            uint64_t word = 0;
+            std::memcpy(&word, &dirty, sizeof(dirty));
+            if (word != (uint64_t{1} << i))
+                return layout;
+        }
+        layout.fragment_mask_supported = true;
+    }
+    return layout;
+}
+
+static void flush_front_depth_write(renderer::State &state, SceGxmContext *context) {
+    if (context->is_front_depth_write_dirty && context->alloc_space) {
+        renderer::set_depth_write_enable_mode(state, context->renderer.get(), true, context->state.front_depth_write_enable);
+        context->is_front_depth_write_dirty = false;
+    }
+}
+#endif
 
 static void destroy_pending_immediate_commands(SceGxmContext *context) {
     renderer::Command *cmd = context->renderer->command_list.first;
@@ -1597,6 +1634,9 @@ static void gxmContextStateRestore(renderer::State &state, SceGxmContext *contex
     renderer::set_depth_func(state, context->renderer.get(), true, context->state.front_depth_func);
     renderer::set_depth_func(state, context->renderer.get(), false, context->state.back_depth_func);
     renderer::set_depth_write_enable_mode(state, context->renderer.get(), true, context->state.front_depth_write_enable);
+#ifdef VITA3K_BROWSER_GXM
+    context->is_front_depth_write_dirty = false;
+#endif
     renderer::set_depth_write_enable_mode(state, context->renderer.get(), false, context->state.back_depth_write_enable);
     renderer::set_point_line_width(state, context->renderer.get(), true, context->state.front_point_line_width);
     renderer::set_point_line_width(state, context->renderer.get(), false, context->state.back_point_line_width);
@@ -2377,6 +2417,9 @@ static int gxmDrawElementGeneral(EmuEnvState &emuenv, const char *export_name, c
         return RET_ERROR(SCE_GXM_ERROR_NULL_PROGRAM);
     }
 
+#ifdef VITA3K_BROWSER_GXM
+    flush_front_depth_write(*emuenv.renderer, context);
+#endif
     const SceGxmFragmentProgram &gxm_fragment_program = *context->state.fragment_program.get(emuenv.mem);
     const SceGxmVertexProgram &gxm_vertex_program = *context->state.vertex_program.get(emuenv.mem);
 
@@ -2512,6 +2555,9 @@ EXPORT(int, sceGxmDrawPrecomputed, SceGxmContext *context, SceGxmPrecomputedDraw
         return RET_ERROR(SCE_GXM_ERROR_INVALID_POINTER);
     }
 
+#ifdef VITA3K_BROWSER_GXM
+    flush_front_depth_write(*emuenv.renderer, context);
+#endif
     SceGxmPrecomputedVertexState *vertex_state = context->state.precomputed_vertex_state.cast<SceGxmPrecomputedVertexState>().get(emuenv.mem);
     SceGxmPrecomputedFragmentState *fragment_state = context->state.precomputed_fragment_state.cast<SceGxmPrecomputedFragmentState>().get(emuenv.mem);
 
@@ -2638,6 +2684,9 @@ EXPORT(int, sceGxmEndCommandList, SceGxmContext *deferredContext, SceGxmCommandL
         return RET_ERROR(SCE_GXM_ERROR_NOT_WITHIN_COMMAND_LIST);
     }
 
+#ifdef VITA3K_BROWSER_GXM
+    flush_front_depth_write(*emuenv.renderer, deferredContext);
+#endif
     // only set the first two fields for commandList (its size is assumed to be 32 bytes by the game)
     commandList->list = deferredContext->linearly_allocate<renderer::CommandList>(emuenv.kernel, emuenv.mem,
         thread_id);
@@ -4099,12 +4148,16 @@ EXPORT(void, sceGxmSetFrontDepthFunc, SceGxmContext *context, SceGxmDepthFunc de
 
 EXPORT(void, sceGxmSetFrontDepthWriteEnable, SceGxmContext *context, SceGxmDepthWriteMode enable) {
     TRACY_FUNC(sceGxmSetFrontDepthWriteEnable, context, enable);
+    if (!context)
+        return;
     if (context->state.front_depth_write_enable != enable) {
         context->state.front_depth_write_enable = enable;
-
-        if (context->alloc_space) {
+#ifdef VITA3K_BROWSER_GXM
+        context->is_front_depth_write_dirty = true;
+#else
+        if (context->alloc_space)
             renderer::set_depth_write_enable_mode(*emuenv.renderer, context->renderer.get(), true, enable);
-        }
+#endif
     }
 }
 

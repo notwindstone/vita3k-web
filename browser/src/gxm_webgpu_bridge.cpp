@@ -27,10 +27,12 @@
 #include <emscripten.h>
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
 #include "thread_bridge.h"
+#include <emscripten/threading.h>
 namespace renderer {
 // Waits until every queued command list has been consumed (scene thread).
 // Never call it while holding GXM_GUARD: the scene thread takes it per list.
-void drain_scene_queue();
+void drain_scene_queue(EmuEnvState &env);
+void release_scene_slots();
 }
 #endif
 #define XXH_INLINE_ALL
@@ -57,17 +59,16 @@ void drain_scene_queue();
 
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
 using browser::web_gxm_init;
-static int web_gxm_terminate() { return browser::coordinator_call("gxm-terminate"); }
+static int web_gxm_terminate() { return browser::scene_barrier_call("gxm-terminate"); }
 static int web_gxm_register_program(uint32_t id, const void *gxp, uint32_t size, int fragment) {
     return browser::coordinator_call("gxm-program", {id, reinterpret_cast<uintptr_t>(gxp), size, uint64_t(fragment)});
 }
-static int web_gxm_wait_capacity() { return browser::coordinator_call("gxm-capacity"); }
+static int web_gxm_wait_capacity() { return browser::scene_barrier_call("gxm-capacity"); }
 static int web_gxm_sync_surface(uint32_t address, uint8_t *dest, uint32_t width, uint32_t height, uint32_t pixel_bytes) {
-    return browser::coordinator_call("gxm-read", {address, reinterpret_cast<uintptr_t>(dest), width, height, pixel_bytes});
+    return browser::scene_barrier_call("gxm-read", {address, reinterpret_cast<uintptr_t>(dest), width, height, pixel_bytes});
 }
-using browser::web_gxm_submit;
 static int web_gxm_present(uint32_t address, uint32_t *wait_us) {
-    return browser::coordinator_call("gxm-present", {address, reinterpret_cast<uintptr_t>(wait_us)});
+    return browser::scene_barrier_call("gxm-present", {address, reinterpret_cast<uintptr_t>(wait_us)});
 }
 #else
 // Device and GXP compiler: once, at sceGxmInitialize (the calling guest thread
@@ -184,12 +185,6 @@ EM_JS(int, web_gxm_present_direct, (uint32_t address), {
     }
 });
 
-// Only the coordinator writes separate timings. Keep unused Memory64
-// pointers out of the single Worker's JS calls.
-static int web_gxm_submit(const uint32_t *words, uint32_t count, const uint8_t *buf, uint32_t buf_size,
-    const uint8_t *tex, uint32_t tex_size, uint32_t *, uint32_t *) {
-    return web_gxm_submit_direct(words, count, buf, buf_size, tex, tex_size);
-}
 static int web_gxm_present(uint32_t address, uint32_t *) {
     return web_gxm_present_direct(address);
 }
@@ -211,6 +206,11 @@ std::condition_variable notification_ready;
 std::atomic<void (*)()> gxm_failure_callback{nullptr};
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
 std::recursive_mutex gxm_mutex;
+// The coordinator cannot take gxm_mutex while a submitter waits for it.
+std::mutex session_mutex;
+std::atomic<uint32_t> active_session_gen{};
+EmuEnvState *active_env = nullptr;
+bool ring_registered = false;
 #define GXM_GUARD const std::lock_guard<std::recursive_mutex> gxm_guard(gxm_mutex)
 // Scene thread (threaded build): submit_command_list queues the list and a
 // renderer thread consumes it, as desktop Vita3K does. VITA3K_ASYNC_SCENES=0
@@ -305,6 +305,25 @@ Timing &timing() {
     static Timing t;
     return t;
 }
+enum class Geometry { Direct, Converted, Index };
+struct GeometryStats {
+    std::unordered_map<uint64_t, uint32_t> seen;
+    Timing::Counter total{}, clean{};
+};
+using GeometryCounters = std::array<GeometryStats, 3>;
+// Only the scene producer accesses the maps. The timer may report the
+// atomic byte counts concurrently with initialization or a new session.
+GeometryCounters *geometry_counters() {
+    static GeometryCounters *const counters = []() -> GeometryCounters * {
+        const char *option = std::getenv("VITA3K_GEOM_STATS");
+        if (!option || std::strcmp(option, "1") != 0) return nullptr;
+        static GeometryCounters enabled;
+        return &enabled;
+    }();
+    return counters;
+}
+GeometryCounters *geometry_stats = nullptr;
+
 bool survey_mode() {
     static const bool enabled = web_gxm_survey_enabled() != 0;
     return enabled;
@@ -703,14 +722,79 @@ void fail_gxm(EmuEnvState &env) {
     if (const auto callback = gxm_failure_callback.load(std::memory_order_acquire))
         callback();
 }
-void drain_gxm_scenes() {
+bool CachedTexture::unchanged(const MemState &mem, uint32_t epoch) const {
+    return checked_epoch && checked_epoch <= epoch
+        && !mem_written_since(mem, source, footprint, checked_epoch)
+        && (!palette_size || !mem_written_since(mem, palette, palette_size, checked_epoch));
+}
+void drain_gxm_scenes(EmuEnvState &env) {
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
-    renderer::drain_scene_queue();
+    renderer::drain_scene_queue(env);
 #endif
 }
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+extern "C" EMSCRIPTEN_KEEPALIVE void vita3k_web_gxm_async_fail(uint32_t generation) {
+    const std::lock_guard lock(session_mutex);
+    if (active_env && generation == active_session_gen.load())
+        fail_gxm(*active_env);
+}
+
+static void fail_scene_ring(std::unique_lock<std::mutex> lock) {
+    const auto generation = active_session_gen.load();
+    scene_ring.failed.store(1, std::memory_order_seq_cst);
+    scene_ring.producer_waiting.store(0, std::memory_order_seq_cst);
+    emscripten_futex_wake(&scene_ring.producer_waiting, 1);
+    lock.unlock();
+    vita3k_web_gxm_async_fail(generation);
+}
+
+SceneBarrier::SceneBarrier() : lock(session_mutex) {
+    if (!ring_registered) return;
+    generation = active_session_gen.load();
+    scene_ring.pending_barriers.fetch_add(1, std::memory_order_seq_cst);
+    sequence = scene_ring.head.load(std::memory_order_seq_cst);
+}
+
+void SceneBarrier::cancel() {
+    if (!generation || generation != active_session_gen.load() || scene_ring.pending_barriers.fetch_sub(1) != 1)
+        return;
+    // A concurrent drain may have seen the reservation but not yet cleared
+    // its wake bit. It will return without looking at head again.
+    scene_ring.wakeup_pending.store(0);
+    if (scene_ring.head.load() != scene_ring.tail.load() && !try_wake_scene_coordinator())
+        fail_scene_ring(std::move(lock));
+}
+
+void close_gxm_session() {
+    {
+        const std::lock_guard lock(session_mutex);
+        ring_registered = false;
+        ++active_session_gen;
+        active_env = nullptr;
+    }
+    renderer::release_scene_slots();
+}
+
+static void collect_scene_timings() {
+    timing().queue_wait_us.fetch_add(scene_ring.wait_us.exchange(0), std::memory_order_relaxed);
+    timing().submit_us.fetch_add(scene_ring.submit_us.exchange(0), std::memory_order_relaxed);
+}
+#endif
 void gxm_timing_report() {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    collect_scene_timings();
+#endif
     const auto &t = timing();
     const auto count = [](const Timing::Counter &n) -> unsigned long long { return n.load(std::memory_order_relaxed); };
+    if (const auto *counters = geometry_counters()) {
+        constexpr const char *names[] = {"direct_vb", "converted_vb", "ib"};
+        for (size_t i = 0; i < counters->size(); ++i) {
+            const auto &stats = (*counters)[i];
+            const auto clean = count(stats.clean), total = count(stats.total);
+            std::printf("[gxm] clean_geom_ratio %s=%.6f clean=%llu total=%llu\n", names[i],
+                total ? double(clean) / total : 0.0, clean, total);
+        }
+    }
     const auto ms = [&](const Timing::Counter &us) { return count(us) / 1000.0; };
     std::printf("[gxm] scene_ms=%.0f (decode_ms=%.0f decodes=%llu hashes=%llu clean=%llu untracked=%llu js_submit_ms=%.0f)"
         " gpu_wait_ms=%.0f surface_syncs=%llu surface_sync_ms=%.0f read_targets=%llu"
@@ -730,7 +814,29 @@ void gxm_survey_report() {
 int gxm_initialize(EmuEnvState &env) {
     GXM_GUARD;
     if (env.renderer) return SCE_GXM_ERROR_ALREADY_INITIALIZED;
+    geometry_stats = geometry_counters();
+    if (geometry_stats)
+        for (auto &counter : *geometry_stats) counter.seen.clear();
     if (web_gxm_init(gxm_submission_protocol) != 0) return SCE_GXM_ERROR_DRIVER;
+    gxm_failed.store(false, std::memory_order_release);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    struct Registration {
+        bool ready = false;
+        ~Registration() { if (!ready) close_gxm_session(); }
+    } registration;
+    const auto generation = ++active_session_gen;
+    if (!skip_coordinator_call("gxm-ring")) {
+        {
+            const std::lock_guard lock(session_mutex);
+            active_env = &env;
+        }
+        if (coordinator_call("gxm-ring", {reinterpret_cast<uintptr_t>(&scene_ring),
+                reinterpret_cast<uintptr_t>(scene_descriptors.data()), kRingSlots, generation}) != 0)
+            return SCE_GXM_ERROR_DRIVER;
+        const std::lock_guard lock(session_mutex);
+        ring_registered = true;
+    }
+#endif
     renderer::reset_gxm_registry();
     if (surface_sync())
         std::puts("[vita3k-web] GXM surface sync: on (rendered targets are read back into guest memory)");
@@ -748,27 +854,38 @@ int gxm_initialize(EmuEnvState &env) {
         Ptr<void>(0), SCE_KERNEL_HIGHEST_PRIORITY_USER, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT,
         SCE_KERNEL_STACK_SIZE_USER_DEFAULT, nullptr);
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
-    const std::lock_guard display_guard(env.display.mutex);
+    std::unique_lock display_guard(env.display.mutex);
 #endif
-    if (!display_queue_thread || env.display.abort.load()) {
+    if (!display_queue_thread || env.display.abort.load() || gxm_failed.load(std::memory_order_acquire)) {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        display_guard.unlock();
+#endif
+        if (display_queue_thread) display_queue_thread->exit_delete(false);
         free(env.mem, env.gxm.notification_region.address());
         env.gxm.notification_region.reset();
         return SCE_GXM_ERROR_DRIVER;
     }
-    gxm_failed.store(false, std::memory_order_release);
     env.renderer = std::make_unique<WebState>(env);
     env.gxm.display_queue_thread = display_queue_thread->id;
     env.gxm.display_queue.reset();
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    registration.ready = true;
+#endif
     std::printf("[vita3k-web] SceGxmDisplayQueue thread=%d callback=%08x dataSize=%u maxPending=%u\n",
         env.gxm.display_queue_thread, env.gxm.params.displayQueueCallback.address(),
         env.gxm.params.displayQueueCallbackDataSize, env.gxm.params.displayQueueMaxPendingCount);
     return 0;
 }
 int gxm_terminate(EmuEnvState &env) {
-    drain_gxm_scenes(); // before the lock, which the scene thread takes
+    drain_gxm_scenes(env); // before the lock, which the scene thread takes
     GXM_GUARD;
     if (!env.renderer) return SCE_GXM_ERROR_UNINITIALIZED;
-    const bool failed = web_gxm_terminate() != 0;
+    const int result = web_gxm_terminate();
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    if (result == kStaleBarrierResult) return SCE_GXM_ERROR_UNINITIALIZED;
+    close_gxm_session();
+#endif
+    const bool failed = result != 0;
     if (failed)
         fail_gxm(env);
     // The display queue has already stopped, even if its final flush failed.
@@ -868,7 +985,7 @@ bool create_context(State &s, std::unique_ptr<Context> &ctx) {
 void destroy_context_during_shutdown(State &s, std::unique_ptr<Context> &ctx) { if (s.context == ctx.get()) s.context = nullptr; ctx.reset(); }
 void destroy_context(State &s, std::unique_ptr<Context> &ctx) {
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
-    drain_scene_queue(); // queued lists still point at this context
+    drain_scene_queue(static_cast<WebState &>(s).env); // queued lists still point at this context
 #endif
     destroy_context_during_shutdown(s, ctx);
 }
@@ -880,7 +997,7 @@ bool create_render_target(State &, std::unique_ptr<RenderTarget> &rt, const SceG
 void destroy_render_target_during_shutdown(State &, std::unique_ptr<RenderTarget> &rt) { rt.reset(); }
 void destroy_render_target(State &s, std::unique_ptr<RenderTarget> &rt) {
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
-    drain_scene_queue(); // queued SetContext commands still point at this target
+    drain_scene_queue(static_cast<WebState &>(s).env); // queued SetContext commands still point at this target
 #endif
     destroy_render_target_during_shutdown(s, rt);
 }
@@ -1016,6 +1133,9 @@ void set_program(State &state, Context *ctx, Ptr<const void> program, const bool
     backend->retain();
 }
 
+static void record_geometry(MemState &mem, Geometry kind, Address source, uint32_t size,
+    uint32_t uploaded, const browser::WebGPUVertexProgramData::Attribute *attr = nullptr, uint32_t stride = 0);
+
 // --- GXS2 scene stream (browser/web/gxm_scene.js is the only consumer) -------
 namespace scene {
 constexpr uint32_t kMagic = 0x32535847; // "GXS2"
@@ -1097,6 +1217,7 @@ struct Writer {
             return it->second;
         uint32_t offset;
         auto *dest = buf_data.reserve(size, 4, offset);
+        if (geometry_stats) record_geometry(mem, Geometry::Converted, key.source, size, size, &attr, stride);
         attr.convert(dest, Ptr<const uint8_t>(key.source).get(mem), stride, size);
         conversions.emplace_hint(it, key, offset);
         timing().converted_vb_bytes.fetch_add(size, std::memory_order_relaxed);
@@ -1134,6 +1255,7 @@ struct Writer {
                 end = std::max(end, uint64_t(next.base) + next.size);
             }
             const uint32_t size = end - base;
+            if (geometry_stats) record_geometry(mem, Geometry::Direct, base, size, size);
             const uint32_t offset = bytes(Ptr<const uint8_t>(base).get(mem), size, 4);
             timing().vb_bytes.fetch_add(size, std::memory_order_relaxed);
             for (; first < last; ++first) {
@@ -1235,26 +1357,45 @@ std::unordered_map<Address, RenderedTarget> &rendered_targets() {
     return targets;
 }
 
-// A texture is rehashed only when a page of its guest bytes was written
-// (MemState write epochs) since the submission that last checked it.
-struct CachedTexture {
-    uint32_t id = 0;
-    uint64_t hash = 0;
-    uint32_t checked_epoch = 0; // 0 = never checked
-    Address source = 0;
-    uint32_t footprint = 0;
-    Address palette = 0;
-    uint32_t palette_size = 0;
-};
+static bool all_pages_written(const MemState &mem, Address base, uint64_t size, uint32_t rendered) {
+    const uint64_t end = uint64_t(base) + size;
+    constexpr uint64_t page = MemState::guest_page_size;
+    for (uint64_t start = base; start < end;) {
+        const auto stop = std::min(end, (start / page + 1) * page);
+        if (!mem_written_since(mem, Address(start), stop - start, rendered))
+            return false;
+        start = stop;
+    }
+    return true;
+}
+
+using browser::CachedTexture;
 struct TextureCache {
     std::unordered_map<uint64_t, CachedTexture> entries;
     uint32_t next_id = 1;
+    uint64_t check_serial = 1;
     uint32_t epoch = 0; // write epoch of the submission being built
 };
 TextureCache &texture_cache() {
     static TextureCache cache;
     return cache;
 }
+[[gnu::noinline]] static void record_geometry(MemState &mem, Geometry kind, Address source, uint32_t size,
+    uint32_t uploaded, const browser::WebGPUVertexProgramData::Attribute *attr, uint32_t stride) {
+    if (attr) {
+        const auto count = uploaded / (attr->components * 4);
+        size = (count - 1) * stride + attr->components * gxm::attribute_format_size(static_cast<SceGxmAttributeFormat>(attr->format));
+    }
+    auto &stats = (*geometry_stats)[size_t(kind)];
+    stats.total.fetch_add(uploaded, std::memory_order_relaxed);
+    if (!size) return; // Gathered vertices have no contiguous source span.
+    auto &previous = stats.seen[(uint64_t(source) << 32) | size];
+    const auto epoch = texture_cache().epoch;
+    if (previous && previous < epoch && !mem_written_since(mem, source, size, previous))
+        stats.clean.fetch_add(uploaded, std::memory_order_relaxed);
+    previous = epoch;
+}
+
 static void reset_gxm_registry() {
     ++programs().generation;
     programs().ids.clear();
@@ -1265,6 +1406,7 @@ static void reset_gxm_registry() {
 // After the bridge itself wrote guest memory: later writes get a new epoch,
 // which rendered targets and texture checks compare against.
 static uint32_t advance_write_epoch(MemState &mem) {
+    ++texture_cache().check_serial;
     return texture_cache().epoch = mem_next_write_epoch(mem);
 }
 
@@ -1905,10 +2047,14 @@ static bool bind_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &o
         entry.palette_size = palette_size;
     }
     bound.id = entry.id;
-    const bool unwritten = entry.checked_epoch
-        && !mem_written_since(mem, entry.source, entry.footprint, entry.checked_epoch)
-        && (!entry.palette_size || !mem_written_since(mem, entry.palette, entry.palette_size, entry.checked_epoch));
+    if (!texture_verify() && entry.verified_serial == cache.check_serial) {
+        timing().clean.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    const bool unwritten = entry.unchanged(mem, cache.epoch);
     if (unwritten && !texture_verify()) {
+        entry.checked_epoch = cache.epoch;
+        entry.verified_serial = cache.check_serial;
         timing().clean.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -1927,6 +2073,7 @@ static bool bind_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &o
         return false;
     timing().hashes.fetch_add(1, std::memory_order_relaxed);
     entry.checked_epoch = cache.epoch;
+    entry.verified_serial = cache.check_serial;
     entry.source = decoded.source;
     entry.footprint = decoded.footprint;
     if (!decoded.levels)
@@ -2349,6 +2496,7 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
             const auto *src = Ptr<const uint8_t>(source + index_at(n) * stride).get(mem);
             std::memcpy(dest + n * binding.stride, src, direct.width());
         }
+        if (geometry_stats) record_geometry(mem, Geometry::Direct, source, 0, binding.size);
         timing().vb_bytes.fetch_add(size, std::memory_order_relaxed);
     }
     const uint32_t attribute_count = vertex.attribute_count;
@@ -2371,6 +2519,7 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
                 const auto *src = Ptr<const uint8_t>(base + index_at(n) * stride + attr.offset).get(mem);
                 attr.convert(dest + n * copy.stride, src, stride, copy.stride);
             }
+            if (geometry_stats) record_geometry(mem, Geometry::Converted, base, 0, copy.size);
             timing().converted_vb_bytes.fetch_add(size, std::memory_order_relaxed);
         } else {
             copy.offset = out.convert(mem, attr, base, stride, copy.size);
@@ -2397,6 +2546,7 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
         else
             emit_indices<uint32_t>(dest, index_bytes, count, first, fan, gather);
     }
+    if (geometry_stats) record_geometry(mem, Geometry::Index, indices.address(), count * index_size, index_count * output_index_size);
     timing().ib_bytes.fetch_add(size_t(index_count) * output_index_size, std::memory_order_relaxed);
 
     // Render info blocks (see renderer/src/vulkan/scene.cpp). Render pixels:
@@ -2549,15 +2699,82 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
     ++out.draws;
 }
 
-static bool wait_for_gpu_capacity() {
+static int wait_for_gpu_capacity() {
     const double started = emscripten_get_now();
     const int result = web_gxm_wait_capacity();
     add_elapsed(timing().queue_wait_us, started);
-    return result == 0;
+    return result;
 }
 
-// False when gxm_scene.js rejected the stream (its error is logged).
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+struct SceneRing {
+    struct Slot {
+        std::vector<uint32_t> words;
+        scene::Writer::Bytes buf, tex;
+    };
+    std::array<Slot, browser::kRingSlots> slots;
+    uint32_t reclaimed_tail = 0;
+
+    // Only the producer reclaims storage on enqueue, completion waits, drain and termination.
+    void reclaim_accepted_slots() {
+        constexpr size_t kMaxRecycledBytes = 2 << 20;
+        const auto tail = browser::scene_ring.tail.load(std::memory_order_acquire);
+        while (reclaimed_tail != tail) {
+            auto &slot = slots[reclaimed_tail++ & (slots.size() - 1)];
+            if (slot.words.capacity() > kMaxRecycledBytes / sizeof(uint32_t))
+                std::vector<uint32_t>().swap(slot.words);
+            if (slot.buf.capacity > kMaxRecycledBytes) slot.buf = {};
+            if (slot.tex.capacity > kMaxRecycledBytes) slot.tex = {};
+        }
+    }
+};
+static SceneRing payloads;
+
+void release_scene_slots() {
+    payloads.slots = {};
+    payloads.reclaimed_tail = browser::scene_ring.tail.load();
+}
+
+static bool wait_ring_tail(uint32_t sequence) {
+    const bool accepted = browser::wait_for_scene(sequence);
+    payloads.reclaim_accepted_slots();
+    return accepted;
+}
+
+static bool enqueue_scene(scene::Writer &out) {
+    using namespace browser;
+    static_assert(std::has_single_bit(kRingSlots));
+    const auto head = scene_ring.head.load(std::memory_order_relaxed);
+    if (!wait_ring_tail(head + 1 - kRingSlots))
+        return false;
+    const auto index = head & (kRingSlots - 1);
+    auto &slot = payloads.slots[index];
+    slot.words.swap(out.words);
+    std::swap(slot.buf, out.buf_data);
+    std::swap(slot.tex, out.tex_data);
+    scene_descriptors[index] = {reinterpret_cast<uintptr_t>(slot.words.data()), slot.words.size(),
+        reinterpret_cast<uintptr_t>(slot.buf.data()), slot.buf.size(),
+        reinterpret_cast<uintptr_t>(slot.tex.data()), slot.tex.size()};
+    scene_ring.head.store(head + 1, std::memory_order_seq_cst);
+    if (!(head & (kRingSlots - 1)))
+        collect_scene_timings();
+    if (try_wake_scene_coordinator()) return true;
+    fail_scene_ring(std::unique_lock(session_mutex));
+    return false;
+}
+#endif
+
 static bool submit_scene(scene::Writer &out, MemState &mem) {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    if (browser::skip_coordinator_call("gxm-submit-v2")) {
+        out.reset();
+        return true;
+    }
+    if (browser::scene_ring.failed.load(std::memory_order_acquire)) {
+        out.reset();
+        return false;
+    }
+#endif
     end_pass(out);
     out.copy_streams(mem);
     // WebGPU writes whole words (writeBuffer throws otherwise and the scene
@@ -2568,29 +2785,32 @@ static bool submit_scene(scene::Writer &out, MemState &mem) {
     GXM_TRACE("submit draws=%u buffer=%zu vb_bytes=%llu converted_vb_bytes=%llu\n", out.draws, out.buf_data.size(),
         static_cast<unsigned long long>(timing().vb_bytes.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(timing().converted_vb_bytes.load(std::memory_order_relaxed)));
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    const bool accepted = out.words.size() <= 1 || enqueue_scene(out);
+    out.reset();
+    return accepted;
+#else
     int result = 0;
     if (out.words.size() > 1) {
         for (;;) {
             const double started = emscripten_get_now();
-            uint32_t wait_us = 0, submit_us = UINT32_MAX;
-            result = web_gxm_submit(out.words.data(), uint32_t(out.words.size()), out.buf_data.data(), uint32_t(out.buf_data.size()),
-                out.tex_data.data(), uint32_t(out.tex_data.size()), &wait_us, &submit_us);
-            if (submit_us != UINT32_MAX) {
-                timing().submit_us.fetch_add(submit_us, std::memory_order_relaxed);
-                timing().queue_wait_us.fetch_add(wait_us, std::memory_order_relaxed);
-            } else {
-                // The single Worker times submission here.
-                add_elapsed(timing().submit_us, started);
-            }
+            result = web_gxm_submit_direct(out.words.data(), uint32_t(out.words.size()), out.buf_data.data(), uint32_t(out.buf_data.size()),
+                out.tex_data.data(), uint32_t(out.tex_data.size()));
+            add_elapsed(timing().submit_us, started);
             if (result != 1) break;
             // Do not reset the writer or publish notifications until the
             // complete stream has been accepted, including capacity retries.
-            if (!wait_for_gpu_capacity() || gxm_failed.load(std::memory_order_acquire)) { result = -1; break; }
+            if (wait_for_gpu_capacity() != 0 || gxm_failed.load(std::memory_order_acquire)) { result = -1; break; }
         }
     }
     out.reset();
     return result == 0;
+#endif
 }
+
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+struct StaleSurfaceRead {};
+#endif
 
 // Surface sync (VITA3K_SURFACE_SYNC=1) of one color surface a submitted scene
 // drew into: its GPU target is copied into the guest texels the surface
@@ -2614,13 +2834,17 @@ struct TexelMarks {
 static void write_texels(MemState &mem, scene::Writer &out, Address base, const SurfaceGeometry &g,
     const TexelMarks &marked, const uint8_t *marks) {
     const uint32_t w = marked.x1 - marked.x0 + 1, h = marked.y1 - marked.y0 + 1;
-    const uint8_t *guest = Ptr<const uint8_t>(base).get(mem);
     uint32_t data_offset = 0, mask_offset = 0xffffffffu;
     const size_t count = size_t(w) * h;
     uint8_t *texels = out.tex_data.reserve(count * g.pixel_bytes, 4, data_offset);
-    for (uint32_t y = 0; y < h; ++y)
-        for (uint32_t x = 0; x < w; ++x)
-            std::memcpy(texels + (size_t(y) * w + x) * g.pixel_bytes, guest + g.byte_offset(marked.x0 + x, marked.y0 + y), g.pixel_bytes);
+    {
+        const std::lock_guard lock(mem.generation_mutex);
+        require_guest(mem, base, g.footprint());
+        const uint8_t *guest = Ptr<const uint8_t>(base).get(mem);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x)
+                std::memcpy(texels + (size_t(y) * w + x) * g.pixel_bytes, guest + g.byte_offset(marked.x0 + x, marked.y0 + y), g.pixel_bytes);
+    }
     const bool masked = marked.count != count;
     if (masked) {
         uint8_t *mask = out.tex_data.reserve(count, 4, mask_offset);
@@ -2637,10 +2861,18 @@ static void write_texels(MemState &mem, scene::Writer &out, Address base, const 
 // arrives, and another thread may read a surface meanwhile.
 static std::vector<uint8_t> read_target(MemState &mem, const SurfaceReadback &r) {
     const auto &g = r.geometry;
-    require_guest(mem, r.address, g.footprint());
+    {
+        const std::lock_guard lock(mem.generation_mutex);
+        require_guest(mem, r.address, g.footprint());
+    }
     std::vector<uint8_t> rows(size_t(g.width) * g.pixel_bytes * g.height);
+    GXM_TRACE("read_target %08x\n", r.address);
     timing().read_targets.fetch_add(1, std::memory_order_relaxed);
-    if (web_gxm_sync_surface(r.address, rows.data(), g.width, g.height, g.pixel_bytes) != 0)
+    const int result = web_gxm_sync_surface(r.address, rows.data(), g.width, g.height, g.pixel_bytes);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    if (result == browser::kStaleBarrierResult) throw StaleSurfaceRead{};
+#endif
+    if (result != 0)
         unsupported("surface sync failed (see browser log)");
     return rows;
 }
@@ -2649,17 +2881,21 @@ static void sync_surface(MemState &mem, const SurfaceReadback &r) {
     const double started = emscripten_get_now();
     const auto rows = read_target(mem, r);
     const size_t row = size_t(g.width) * g.pixel_bytes;
-    uint8_t *guest = Ptr<uint8_t>(r.address).get(mem);
-    for (uint32_t y = 0; y < g.height; ++y) {
-        const uint8_t *source = rows.data() + y * row;
-        if (g.layout == Layout::Linear) {
-            std::memcpy(guest + g.byte_offset(0, y), source, row);
-            continue;
+    {
+        const std::lock_guard mem_guard(mem.generation_mutex);
+        require_guest(mem, r.address, g.footprint());
+        uint8_t *guest = Ptr<uint8_t>(r.address).get(mem);
+        for (uint32_t y = 0; y < g.height; ++y) {
+            const uint8_t *source = rows.data() + y * row;
+            if (g.layout == Layout::Linear) {
+                std::memcpy(guest + g.byte_offset(0, y), source, row);
+                continue;
+            }
+            for (uint32_t x = 0; x < g.width; ++x)
+                std::memcpy(guest + g.byte_offset(x, y), source + size_t(x) * g.pixel_bytes, g.pixel_bytes);
         }
-        for (uint32_t x = 0; x < g.width; ++x)
-            std::memcpy(guest + g.byte_offset(x, y), source + size_t(x) * g.pixel_bytes, g.pixel_bytes);
+        mem_mark_written(mem, r.address, g.footprint());
     }
-    mem_mark_written(mem, r.address, g.footprint());
     // The GPU target and these bytes now agree (texels_in_target).
     rendered_targets()[r.address].rendered_epoch = advance_write_epoch(mem);
     add_elapsed(timing().sync_us, started);
@@ -2724,6 +2960,11 @@ static bool transfer_image(MemState &mem, const SceGxmTransferImage &image, SceG
 static bool overlaps(Address a, uint64_t a_size, Address b, uint64_t b_size) {
     return uint64_t(a) < uint64_t(b) + b_size && uint64_t(b) < uint64_t(a) + a_size;
 }
+static bool target_range_mapped(MemState &mem, Address base, uint64_t footprint) {
+    const std::lock_guard lock(mem.generation_mutex);
+    return is_valid_addr_range(mem, base, uint64_t(base) + footprint);
+}
+
 // Before a transfer touches guest bytes: pending draws read memory from
 // before it; without surface sync, rendered targets under the source are
 // read back into memory (reconciled with newer guest writes), and so are
@@ -2733,20 +2974,28 @@ static bool overlaps(Address a, uint64_t a_size, Address b, uint64_t b_size) {
 static void prepare_transfer(MemState &mem, scene::Writer &out, const TransferImage *source, const TransferImage &dest) {
     if (out.pass_open)
         unsupported("transfer inside a scene");
+    GXM_TRACE("transfer %ux%u bpp=%u from=%08x to=%08x\n", dest.width, dest.height, dest.geometry.pixel_bytes,
+        source ? source->address : 0, dest.address);
     out.copy_streams(mem);
-    if (surface_sync())
-        return;
+    if (surface_sync()) return;
     // Local state: read_target suspends the thread, and another thread's
     // transfer may run meanwhile.
-    struct Read { uint64_t order; Address base; SurfaceGeometry geometry; uint32_t rendered; };
+    struct Read { uint64_t order; Address base; SurfaceGeometry geometry; uint32_t rendered; bool wrote_guest = false; };
     std::vector<Read> reads;
-    for (const auto &[base, target] : rendered_targets()) {
+    auto &targets = rendered_targets();
+    for (auto it = targets.begin(); it != targets.end();) {
+        const auto current = it++;
+        const auto &[base, target] = *current;
         const auto &g = target.geometry;
         const bool under_source = source && overlaps(base, g.footprint(), source->address + source->begin, source->end - source->begin);
         const bool split_texels = overlaps(base, g.footprint(), dest.address + dest.begin, dest.end - dest.begin)
             && (dest.geometry.pixel_bytes != g.pixel_bytes || (dest.address - base) % g.pixel_bytes);
         if (!under_source && !split_texels)
             continue;
+        if (!target_range_mapped(mem, base, g.footprint())) {
+            targets.erase(current);
+            continue;
+        }
         reads.push_back({target.render_order, base, g, target.rendered_epoch});
     }
     if (reads.empty())
@@ -2760,6 +3009,13 @@ static void prepare_transfer(MemState &mem, scene::Writer &out, const TransferIm
     // Claimed bytes by 4 KiB page: the targets may lie far apart.
     struct Claims {
         std::unordered_map<uint64_t, std::array<uint8_t, 4096>> pages;
+        void claim(uint64_t start, uint64_t size) {
+            for (const auto end = start + size; start < end;) {
+                const auto stop = std::min(end, (start | 4095) + 1);
+                std::fill_n(&at(start), stop - start, 1);
+                start = stop;
+            }
+        }
         uint8_t &at(uint64_t address) {
             auto [page, inserted] = pages.try_emplace(address >> 12);
             if (inserted) page->second.fill(0);
@@ -2770,30 +3026,49 @@ static void prepare_transfer(MemState &mem, scene::Writer &out, const TransferIm
             return page != pages.end() && page->second[address & 4095];
         }
     } claimed;
-    for (const auto &read : reads) {
+    for (auto &read : reads) {
+        const auto &g = read.geometry;
+        if (all_pages_written(mem, read.base, g.footprint(), read.rendered)) {
+            // Later loads and presentation still use this target on the GPU.
+            if (&read != &reads.back()) {
+                if (g.layout == Layout::Linear && g.stride_px == g.width) {
+                    claimed.claim(read.base, g.footprint());
+                } else {
+                    for (uint32_t y = 0; y < g.height; ++y)
+                        for (uint32_t x = 0; x < g.width; ++x)
+                            claimed.claim(read.base + g.byte_offset(x, y), g.pixel_bytes);
+                }
+            }
+            write_texels(mem, out, read.base, g, {0, 0, g.width - 1, g.height - 1, g.width * g.height}, nullptr);
+            continue;
+        }
         if (!submit_scene(out, mem)) // the scenes rendering it, before the read
             unsupported("scene submission failed (see browser log)");
-        const auto &g = read.geometry;
         const auto rows = read_target(mem, {read.base, g});
-        uint8_t *guest = Ptr<uint8_t>(read.base).get(mem);
         std::vector<uint8_t> kept(size_t(g.width) * g.height, 0);
         TexelMarks memory_newer;
-        for (uint32_t y = 0; y < g.height; ++y) {
-            for (uint32_t x = 0; x < g.width; ++x) {
-                const uint64_t offset = g.byte_offset(x, y), address = read.base + offset;
-                const uint8_t *texel = rows.data() + (size_t(y) * g.width + x) * g.pixel_bytes;
-                const bool guest_newer = mem_written_since(mem, Address(address), g.pixel_bytes, read.rendered);
-                bool keeps = guest_newer;
-                for (uint32_t byte = 0; byte < g.pixel_bytes; ++byte) {
-                    if (guest_newer || claimed.test(address + byte))
-                        keeps = true;
-                    else
-                        guest[offset + byte] = texel[byte];
-                    claimed.at(address + byte) = 1;
-                }
-                if (keeps) {
-                    kept[size_t(y) * g.width + x] = 1;
-                    memory_newer.add(x, y);
+        {
+            const std::lock_guard mem_guard(mem.generation_mutex);
+            require_guest(mem, read.base, g.footprint());
+            uint8_t *guest = Ptr<uint8_t>(read.base).get(mem);
+            for (uint32_t y = 0; y < g.height; ++y) {
+                for (uint32_t x = 0; x < g.width; ++x) {
+                    const uint64_t offset = g.byte_offset(x, y), address = read.base + offset;
+                    const bool guest_newer = mem_written_since(mem, Address(address), g.pixel_bytes, read.rendered);
+                    bool keeps = guest_newer;
+                    for (uint32_t byte = 0; byte < g.pixel_bytes; ++byte) {
+                        if (guest_newer || claimed.test(address + byte))
+                            keeps = true;
+                        else {
+                            guest[offset + byte] = rows[(size_t(y) * g.width + x) * g.pixel_bytes + byte];
+                            read.wrote_guest = true;
+                        }
+                        if (&read != &reads.back()) claimed.at(address + byte) = 1;
+                    }
+                    if (keeps) {
+                        kept[size_t(y) * g.width + x] = 1;
+                        memory_newer.add(x, y);
+                    }
                 }
             }
         }
@@ -2802,7 +3077,8 @@ static void prepare_transfer(MemState &mem, scene::Writer &out, const TransferIm
     }
     // Marked only now: the page epochs above had to show the guest's writes alone.
     for (const auto &read : reads)
-        mem_mark_written(mem, read.base, read.geometry.footprint());
+        if (read.wrote_guest)
+            mem_mark_written(mem, read.base, read.geometry.footprint());
     const uint32_t epoch = advance_write_epoch(mem);
     for (const auto &read : reads)
         rendered_targets()[read.base].rendered_epoch = epoch;
@@ -2815,10 +3091,17 @@ static void refresh_targets(MemState &mem, scene::Writer &out, const TransferIma
     const uint8_t *written_texels = nullptr) {
     mem_mark_written(mem, dest.address, dest.end);
     const auto &d = dest.geometry;
-    for (auto &[base, target] : rendered_targets()) {
+    auto &targets = rendered_targets();
+    for (auto it = targets.begin(); it != targets.end();) {
+        const auto current = it++;
+        auto &[base, target] = *current;
         const auto &g = target.geometry;
         if (!overlaps(base, g.footprint(), dest.address + dest.begin, dest.end - dest.begin))
             continue;
+        if (!target_range_mapped(mem, base, g.footprint())) {
+            targets.erase(current);
+            continue;
+        }
         // Texels of the target a byte of which the transfer wrote.
         static std::vector<uint8_t> written; // kept: no locals with destructors on the command path
         TexelMarks marked;
@@ -2992,6 +3275,10 @@ struct Submission {
 [[gnu::noinline]] static void publish(MemState &mem, scene::Writer &out, Submission &sub) {
     if (gxm_failed.load(std::memory_order_acquire) || !submit_scene(out, mem))
         unsupported("scene submission failed (see browser log)");
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    if (!sub.completions.empty() && !wait_ring_tail(browser::scene_ring.head.load()))
+        unsupported("scene acceptance failed (see browser log)");
+#endif
     for (const auto &readback : sub.readbacks)
         sync_surface(mem, readback);
     sub.readbacks.clear();
@@ -3192,6 +3479,11 @@ static void consume_commands(State &state, Context *ctx, Command *&cursor, MemSt
 // Consumes one command list from `first`. `epoch` is the write epoch taken
 // when the list was submitted: guest writes after the submission belong to a
 // newer epoch, which the texture checks see even if the list is consumed later.
+static bool needs_write_epoch(Context *ctx, const Command *first) {
+    return ctx || first->next || (first->opcode != CommandOpcode::NewFrame && first->opcode != CommandOpcode::Nop
+        && first->opcode != CommandOpcode::SignalNotification);
+}
+
 static void consume_list(State &state, Context *ctx, Command *first, uint32_t epoch) {
     Submission sub;
     if (gxm_failed.load(std::memory_order_acquire))
@@ -3199,9 +3491,18 @@ static void consume_list(State &state, Context *ctx, Command *first, uint32_t ep
     auto &web = static_cast<WebState &>(state);
     auto &mem = web.env.mem;
     Command *cursor = first;
+    const auto reject = [&] {
+        for (const auto &c : sub.completions)
+            if (c.status)
+                set_status(c.status, command_failed);
+        fail_commands(ctx, cursor);
+    };
     try {
         const double started = emscripten_get_now();
-        texture_cache().epoch = epoch;
+        if (epoch) {
+            texture_cache().epoch = epoch;
+            ++texture_cache().check_serial;
+        }
         auto &out = scene::writer();
         out.reset();
         while (cursor) {
@@ -3220,13 +3521,15 @@ static void consume_list(State &state, Context *ctx, Command *first, uint32_t ep
         }
         publish(mem, out, sub);
         add_elapsed(timing().build_us, started);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    } catch (const StaleSurfaceRead &) {
+        // Retire this list without publishing stale pixels or failing the new session.
+        reject();
+#endif
     } catch (...) {
         if (!survey_mode())
             browser::fail_gxm(web.env);
-        for (const auto &c : sub.completions)
-            if (c.status)
-                set_status(c.status, command_failed);
-        fail_commands(ctx, cursor);
+        reject();
         throw;
     }
 }
@@ -3285,10 +3588,16 @@ void scene_thread_main(SceneQueue &queue) {
 }
 } // namespace
 
-void drain_scene_queue() {
+void drain_scene_queue(EmuEnvState &env) {
     auto &queue = scene_queue();
     std::unique_lock<std::mutex> lock(queue.mutex);
     queue.idle.wait(lock, [&] { return queue.is_idle(); });
+    // Keep producers out while borrowing their single ring wait slot.
+    if (env.renderer && !browser::skip_coordinator_call("gxm-submit-v2")
+        && !wait_ring_tail(browser::scene_ring.head.load())) {
+        lock.unlock();
+        browser::fail_gxm(env);
+    }
 }
 #endif
 
@@ -3300,13 +3609,13 @@ void submit_command_list(State &state, Context *ctx, CommandList &list) {
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
         // Freeing a context command advances the oldest slot of its ring.
         // Earlier lists must release their slots first.
-        if (ctx) drain_scene_queue();
+        if (ctx) drain_scene_queue(static_cast<WebState &>(state).env);
 #endif
         return fail_commands(ctx, first);
     }
     // Writes after this point (the guest's next scene, stream-ordered
     // transfer fills) belong to a new epoch the next check will see.
-    const uint32_t epoch = mem_next_write_epoch(static_cast<WebState &>(state).env.mem);
+    const uint32_t epoch = needs_write_epoch(ctx, first) ? mem_next_write_epoch(static_cast<WebState &>(state).env.mem) : 0;
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
     if (async_scenes()) {
         auto &queue = scene_queue();
@@ -3370,12 +3679,19 @@ bool gxm_present_gpu_target(EmuEnvState &env, uint32_t base) {
     int result;
     uint32_t wait_us = 0;
     while ((result = web_gxm_present(base, &wait_us)) == 2) {
-        if (!renderer::wait_for_gpu_capacity() || gxm_failed.load(std::memory_order_acquire)) {
+        const int capacity = renderer::wait_for_gpu_capacity();
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        if (capacity == kStaleBarrierResult) return false;
+#endif
+        if (capacity != 0 || gxm_failed.load(std::memory_order_acquire)) {
             fail_gxm(env);
             unsupported("GXM presentation queue failed (see browser log)");
         }
         wait_us = 0;
     }
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    if (result == kStaleBarrierResult) return false;
+#endif
     if (wait_us)
         timing().queue_wait_us.fetch_add(wait_us, std::memory_order_relaxed);
     if (result < 0) {

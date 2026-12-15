@@ -15,6 +15,7 @@
 #include <psp2/message_dialog.h>
 #include <psp2/gxm.h>
 #include <psp2/display.h>
+#include <psp2/kernel/sysmem.h>
 #include <stddef.h>
 #include <string.h>
 
@@ -28,6 +29,7 @@
 #define SENTINEL 0x12345678u
 
 #define ALIGNED __attribute__((aligned(4096)))
+static unsigned int scaled[960 * 544] ALIGNED;
 static unsigned int linear64[480 * 272] ALIGNED; // 64x64 target, reused as a CPU framebuffer after termination
 static unsigned int linear64b[64 * 32] ALIGNED;  // linear 64x32
 static unsigned int linear48[48 * 32] ALIGNED;   // linear 48x32
@@ -222,6 +224,13 @@ static unsigned int p3264_keyed(unsigned x, unsigned y) {
 }
 static unsigned int p64_halved(unsigned x, unsigned y) { return pattern(64, 64, 2 * x, 2 * y); }
 static unsigned int p64_raw64(unsigned x, unsigned y) { return x < 32 && y < 32 ? YELLOW : pattern(64, 64, x, y); }
+static unsigned int p64_cyan_raw(unsigned x, unsigned y) {
+    return y < 16 ? CYAN : y >= 32 && x < 32 ? YELLOW : p64(x, y);
+}
+static unsigned int loaded_rect(unsigned x, unsigned y) {
+    if (x >= 16 && x < 32 && y >= 8 && y < 16) return RED;
+    return !x && !y ? YELLOW : CYAN;
+}
 static unsigned int blue_green(unsigned x, unsigned y) { (void)y; return x < 32 ? BLUE : GREEN; }
 static unsigned int all_blue(unsigned x, unsigned y) { (void)x; (void)y; return BLUE; }
 static unsigned int all_cyan(unsigned x, unsigned y) { (void)x; (void)y; return CYAN; }
@@ -489,6 +498,12 @@ int main(void) {
     fill(linear64, 64 * 64, CYAN);
     read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
     if (check(64, 64, all_cyan, 75)) return failed;
+    // A subrect refresh must not resurrect the old GPU pixels on the
+    // other pages of the fully overwritten target.
+    if (sceGxmTransferFill(YELLOW, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, linear64, 0, 0, 1, 1, 64 * 4, 0, 0, 0)) return 180;
+    sceGxmTransferFinish();
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 63, 64);
+    if (readback[0] != YELLOW || readback[64 * 63 - 1] != CYAN) return 181;
 
     // Only the first 16 rows (one 4 KiB page) rewritten by the guest: a
     // transfer of the whole surface sees them and the rendered rest, and the
@@ -503,6 +518,32 @@ int main(void) {
     begin(rt64, &s_scratch64); texture_quad(64, 64, &t); end();
     read_surface(msaa_full, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
     if (check(64, 64, p64_cyan_top, 79)) return failed;
+    // A different transfer texel size reconciles the target before the copy.
+    begin(rt64, &s_linear64); draw_pattern(64, 64, 0); end();
+    fill(linear64, 16 * 64, CYAN);
+    if (sceGxmTransferCopy(16, 32, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+            SCE_GXM_TRANSFER_FORMAT_RAW64, SCE_GXM_TRANSFER_LINEAR, keyed, 0, 0, 16 * 8,
+            SCE_GXM_TRANSFER_FORMAT_RAW64, SCE_GXM_TRANSFER_LINEAR, linear64, 0, 32, 64 * 4, 0, 0, 0)) return 182;
+    sceGxmTransferFinish();
+    if (!sync) {
+        begin(rt64, &s_scratch64); texture_quad(64, 64, &t); end();
+        read_surface(msaa_full, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+        if (check(64, 64, p64_cyan_raw, 183)) return failed;
+    }
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
+    if (check(64, 64, p64_cyan_raw, 184)) return failed;
+    // A fully rejected copy changes no pixels. A subsequent one-pixel
+    // fill must not upload the stale guest bytes around it.
+    begin(rt6432, &s_linear64b); color_rect(64, 32, 0, 0, 64, 32, BLUE, 0); end();
+    if (sceGxmTransferCopy(64, 32, YELLOW, 0xffffffffu, SCE_GXM_TRANSFER_COLORKEY_REJECT,
+            SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, keyed, 0, 0, 64 * 4,
+            SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, SCE_GXM_TRANSFER_LINEAR, linear64b, 0, 0, 64 * 4, 0, 0, 0)) return 199;
+    if (sceGxmTransferFill(YELLOW, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, linear64b, 0, 0, 1, 1, 64 * 4, 0, 0, 0)) return 200;
+    sceGxmTransferFinish();
+    read_surface(linear64b, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 32, 64);
+    for (unsigned i = 0; i < 64 * 32; ++i)
+        if (readback[i] != (i ? BLUE : YELLOW)) return 201;
+
     // A 16-bit fill into the lower half of an RGBA8 texel of a surface whose
     // GPU copy is newer than memory (which holds cyan there without surface
     // sync): the upper half keeps the rendered green bytes.
@@ -512,12 +553,34 @@ int main(void) {
     begin(rt64, &s_scratch64); texture_quad(64, 64, &t); end();
     read_surface(msaa_full, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);
     if (check(64, 64, green_split, 83)) return failed;
+    SceGxmColorSurface s_lower;
+    surface(&s_lower, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE, 64, 32, 64, linear64 + 32 * 64);
+    // Reading only the top of a fully replaced surface must not mark the
+    // bottom pages as guest writes after the smaller red pass.
+    begin(rt64, &s_linear64); color_rect(64, 64, 0, 0, 64, 64, BLUE, 0); end();
+    fill(linear64, 64 * 64, CYAN);
+    begin(rt6432, &s_lower); color_rect(64, 32, 0, 0, 64, 32, RED, 0); end();
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 16, 64);
+    if (readback[0] != CYAN) return 188;
+    read_surface(linear64 + 32 * 64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 32, 64);
+    for (unsigned i = 0; i < 64 * 32; ++i)
+        if (readback[i] != RED) return 189;
+
+    // A dirty upper page and a fill there do not involve the lower
+    // target. Reading the larger target here would overwrite the red rows.
+    begin(rt64, &s_linear64); color_rect(64, 64, 0, 0, 64, 64, BLUE, 0); end();
+    begin(rt6432, &s_lower); color_rect(64, 32, 0, 0, 64, 32, RED, 0); end();
+    fill(linear64, 64 * 16, CYAN);
+    if (sceGxmTransferFill(YELLOW, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, linear64, 0, 0, 1, 1, 64 * 4, 0, 0, 0)) return 203;
+    sceGxmTransferFinish();
+    read_surface(linear64 + 32 * 64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 32, 64);
+    for (unsigned i = 0; i < 64 * 32; ++i)
+        if (readback[i] != RED) return 204;
+
     // Two targets over the same rows: the later one (blue, 64x32 at row 32 of
     // the red 64x64 one) is what a texture over those rows shows, also after
     // a transfer wrote one texel both share.
     begin(rt64, &s_linear64); color_rect(64, 64, 0, 0, 64, 64, RED, 0); end();
-    SceGxmColorSurface s_lower;
-    surface(&s_lower, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE, 64, 32, 64, linear64 + 32 * 64);
     begin(rt6432, &s_lower); color_rect(64, 32, 0, 0, 64, 32, BLUE, 0); end();
     if (sceGxmTransferFill(YELLOW, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, linear64, 0, 40, 1, 1, 64 * 4, 0, 0, 0)) return 84;
     sceGxmTransferFinish();
@@ -869,6 +932,59 @@ int main(void) {
     if (sceMsgDialogClose() || sceMsgDialogTerm()) return 127;
 
     if (failed) return failed;
+    // The uncached pool starts empty, so freeing and shrinking the first
+    // allocation reuses the address without mapping the entire old surface.
+    void *large, *small;
+    SceUID block = sceKernelAllocMemBlock("surface", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 16384, 0);
+    if (block < 0 || sceKernelGetMemBlockBase(block, &large)) return 190;
+    SceGxmColorSurface transient;
+    surface(&transient, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE, 64, 64, 64, large);
+    begin(rt64, &transient); color_rect(64, 64, 0, 0, 64, 64, RED, 0); end();
+    if (sceKernelFreeMemBlock(block)) return 191;
+    block = sceKernelAllocMemBlock("buffer", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 4096, 0);
+    if (block < 0 || sceKernelGetMemBlockBase(block, &small) || small != large) return 192;
+    if (sceGxmTransferFill(CYAN, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, small, 0, 0, 64, 16, 64 * 4, 0, 0, 0)) return 193;
+    sceGxmTransferFinish();
+    for (unsigned i = 0; i < 1024; ++i)
+        if (((unsigned int *)small)[i] != CYAN) return 194;
+    if (sceKernelFreeMemBlock(block)) return 195;
+
+    if (sync) {
+        // At scale 2 the left and right halves are distinct GPU pixels.
+        // Replacing the left half again must leave the right half pure red.
+        SceGxmRenderTarget *big = target(960, 544, SCE_GXM_MULTISAMPLE_NONE);
+        SceGxmColorSurface hires;
+        surface(&hires, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE, 960, 544, 960, scaled);
+        begin(big, &hires);
+        color_rect(960, 544, 0, 0, 960, 544, RED, 0);
+        color_rect(960, 544, 0, 64, 0.5f, 65, BLUE, 0);
+        color_rect(960, 544, 1, 64, 2, 65, YELLOW, 0);
+        end();
+        if (!near(scaled[64 * 960], 0xff800080)) return 196;
+        if (sceGxmTransferFill(BLUE, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, scaled, 1, 0, 1, 1, 960 * 4, 0, 0, 0)) return 197;
+        sceGxmTransferFinish();
+        begin(big, &hires); color_rect(960, 544, 0, 64, 0.5f, 65, GREEN, 0); end();
+        if (!near(scaled[64 * 960], 0xff008080) || scaled[0] != RED || scaled[1] != BLUE) return 198;
+    }
+    if (failed) return failed;
+    // The display and a later partial pass must both load the refreshed target.
+    SceGxmRenderTarget *screen = target(480, 272, SCE_GXM_MULTISAMPLE_NONE);
+    SceGxmColorSurface display;
+    surface(&display, SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_NONE, 480, 272, 480, linear64);
+    begin(screen, &display); color_rect(480, 272, 0, 0, 480, 272, sync ? CYAN : GREEN, 0); end();
+    if (!sync) {
+        fill(linear64, 480 * 272, CYAN);
+        // Reading the overwritten source refreshes the entire GPU target.
+        read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 1, 480);
+        if (readback[0] != CYAN) return 202;
+    }
+    if (sceGxmTransferFill(YELLOW, SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR, linear64, 0, 0, 1, 1, 480 * 4, 0, 0, 0)) return 185;
+    sceGxmTransferFinish();
+    SceDisplayFrameBuf fb = {sizeof(fb), linear64, 480, SCE_DISPLAY_PIXELFORMAT_A8B8G8R8, 480, 272};
+    if (sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME)) return 186;
+    begin(screen, &display); color_rect(480, 272, 16, 8, 32, 16, RED, 0); end();
+    read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 480);
+    if (check(64, 64, loaded_rect, 187)) return failed;
     sceGxmDestroyContext(context);
     if (sceGxmTerminate()) return 151;
     if (sceGxmShaderPatcherForceUnregisterProgram(patcher, cv)
@@ -877,7 +993,6 @@ int main(void) {
         || sceGxmShaderPatcherForceUnregisterProgram(patcher, tf)
         || sceGxmShaderPatcherDestroy(patcher)) return 160;
     fill(linear64, 480 * 272, YELLOW);
-    SceDisplayFrameBuf fb = {sizeof(fb), linear64, 480, SCE_DISPLAY_PIXELFORMAT_A8B8G8R8, 480, 272};
     if (sceDisplaySetFrameBuf(&fb, SCE_DISPLAY_SETBUF_NEXTFRAME)) return 152;
     return sync ? 100 : 101;
 }

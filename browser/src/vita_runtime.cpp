@@ -38,7 +38,7 @@ static_assert(sizeof(SceSize) == 4 && sizeof(SceUIntPtr) == 4 && sizeof(SceIntPt
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
 extern "C" void vita3k_web_notify_exit(int code) { browser::coordinator_call("exit", {uint64_t(uint32_t(code))}); }
 extern "C" void vita3k_web_post_frame_hook(int generation, int width, int height, const uint8_t *ptr) {
-    browser::coordinator_call("frame", {uint64_t(generation), uint64_t(width), uint64_t(height), reinterpret_cast<uintptr_t>(ptr)});
+    browser::scene_barrier_call("frame", {uint64_t(generation), uint64_t(width), uint64_t(height), reinterpret_cast<uintptr_t>(ptr)});
 }
 #else
 EM_JS(void, vita3k_web_notify_exit, (int code), {
@@ -170,7 +170,7 @@ static int run_vita(const uint8_t *bytes, uint32_t size) {
         std::printf("[vita3k-web] Vita module: %.28s entry=%08x\n", module.module_name, module.start_entry.address());
 #ifdef VITA3K_USE_WASM_JIT
         if (const char *aot_out = std::getenv("VITA3K_AOT_BUILD"))
-            return build_aot_image(*env, aot_out);
+            return build_aot_image(*env, {}, aot_out);
         load_aot_image(*env);
 #endif
         if (!module.start_entry) return -5;

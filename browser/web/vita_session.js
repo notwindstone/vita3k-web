@@ -17,7 +17,7 @@ const mib = (bytes) => (bytes / 1048576).toFixed(1);
 const siteUrl = (path) => new URL(path, import.meta.url).href;
 
 // Worker options a session passes through from its settings (worker.js).
-const diagnosticOptions = ['aotCache', 'gxmTrace', 'gxmTraceLines', 'nullGpu'];
+const diagnosticOptions = ['aotCache', 'geomStats', 'gxmTrace', 'gxmTraceLines', 'nullGpu'];
 export const WORKER_OPTIONS = ['fpsHack', 'scale', 'surfaceSync', 'maxInFlight', 'cores', 'hleProfile', 'gles',
   'readback', 'stampLru', 'writeObserver', 'regionCache', 'textureVerify', 'threads', 'asyncScene', 'hleIntrinsics', 'strictImports',
   ...diagnosticOptions];

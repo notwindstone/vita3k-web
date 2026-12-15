@@ -39,7 +39,7 @@ function(build_surface_fixture name)
         COMMAND "${VITASDK}/bin/arm-vita-eabi-gcc" -O1 ${ARGN} -I "${CMAKE_CURRENT_BINARY_DIR}"
                 -c "${CMAKE_CURRENT_SOURCE_DIR}/main.c" -o ${name}.o
         COMMAND "${VITASDK}/bin/arm-vita-eabi-gcc" ${name}.o -Wl,-q
-                -lSceGxm_stub -lSceCommonDialog_stub -lSceDisplay_stub -o ${name}.elf
+                -lSceGxm_stub -lSceCommonDialog_stub -lSceDisplay_stub -lSceSysmem_stub -o ${name}.elf
         COMMAND "${VITASDK}/bin/vita-elf-create" ${name}.elf ${name}.velf
         COMMAND "${VITASDK}/bin/vita-make-fself" ${name}.velf ${name}.bin
         DEPENDS main.c "${_shader_header}" "${VITASDK}/bin/arm-vita-eabi-gcc"

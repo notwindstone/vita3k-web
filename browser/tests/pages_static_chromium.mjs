@@ -174,7 +174,8 @@ try {
         assert.match(log, /AOT loaded from browser storage/);
         assert.equal(probe.compiled.source, 'storage');
         assert.equal(probe.compiled.downloadMs, 0);
-        if (probe.runtime.threaded) assert.equal(probe.compiled.path, 'mt.aot.wasm');
+        if (probe.runtime.threaded) assert.equal(probe.compiled.path,
+          new URL(page.url()).searchParams.get('hleProfile') === '1' ? 'mt-hle.aot.wasm' : 'mt.aot.wasm');
       }
       if (expectFastMutex !== undefined) {
         assert.equal(probe.runtime.threaded, true);
@@ -253,7 +254,10 @@ try {
         profiled.searchParams.set('hleProfile', '1');
         await page.locator('#stop').click();
         await page.goto(profiled.href);
-        await boot('profiled inlineMutex', false, false);
+        await boot('profiled inlineMutex', true, false);
+        await page.locator('#stop').click();
+        await page.reload();
+        await boot('reloaded profiled inlineMutex', false, false);
       }
       await page.locator('#stop').click();
       const restored = new URL(original);

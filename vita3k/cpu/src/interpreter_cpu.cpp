@@ -636,6 +636,18 @@ int InterpreterCPU::arm(uint32_t op, uint32_t pc) {
         if (logical && flags) nzc(value, b.carry);
         if (opcode >= 8 && opcode <= 11) return 0; // TST, TEQ, CMP, CMN write no register
         if (d == 15) set_pc(value); else regs[d] = value; // ARMv7 ALUWritePC interworks
+    } else if ((op & 0x0ff000f0) == 0x01800010) { // ORR with register-controlled LSL
+        const unsigned n = (op >> 16) & 15, d = (op >> 12) & 15, s = (op >> 8) & 15, m = op & 15;
+        if (n == 15 || d == 15 || s == 15 || m == 15) return -1;
+        regs[d] = regs[n] | shift(regs[m], 0, regs[s] & 255, false).value;
+    } else if ((op & 0x0fb00000) == 0x05800000) { // STR/STRB positive immediate, no writeback
+        const unsigned n = (op >> 16) & 15, d = (op >> 12) & 15;
+        if (n == 15 || d == 15) return -1;
+        write_memory(parent, regs[n] + (op & 0xfff), regs[d], (op & 0x400000) ? 1 : 4);
+    } else if ((op & 0x0ff00000) == 0x05d00000) { // LDRB positive immediate, no writeback
+        const unsigned n = (op >> 16) & 15, d = (op >> 12) & 15;
+        if (n == 15 || d == 15) return -1;
+        regs[d] = read_memory(parent, regs[n] + (op & 0xfff), 1);
     } else if ((op & 0x0e500000) == 0x04100000) { // LDR word immediate
         const unsigned n = (op >> 16) & 15, d = (op >> 12) & 15;
         const bool pre = op & 0x1000000, up = op & 0x800000, wb = !pre || (op & 0x200000);

@@ -14,10 +14,11 @@
 #pragma once
 
 #include <emuenv/state.h>
+#include "hle_stub_intrinsics.h"
 
 // Build one AOT module from the modules env has loaded. Offline: writes
 // out_path and returns 0, or a negative value on failure.
-int build_aot_image(EmuEnvState &env, const char *out_path);
+int build_aot_image(EmuEnvState &env, const browser::HleTrampolines &page, const char *out_path);
 
 // Hand the module the host supplied (a page fetches and compiles it, then sets
 // Module.vita3kAotModule before calling the launch entry point) to the runtime

@@ -2,6 +2,7 @@
 // Guest ABI + transfer fill + real GXP indexed draw; guest checks the rendered
 // pixels in memory, so it needs surface sync (gxm_guest_probe_chromium.mjs).
 #include <psp2/gxm.h>
+#include <psp2/display.h>
 #include "probe_shaders.h"
 static unsigned char patch_heap[256 * 1024] __attribute__((aligned(16)));
 static unsigned patch_used;
@@ -87,6 +88,11 @@ int main(void) {
     if (sceGxmSetVertexDefaultUniformBuffer(context, matrix)) return 40;
     if (sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, indices, 3)) return 41;
     if (sceGxmEndScene(context, NULL, NULL)) return 43;
+#ifdef WAIT_AFTER_SCENE
+    for (;;) sceDisplayWaitVblankStartMulti(60000);
+#elif defined(EXIT_AFTER_SCENE)
+    return 0;
+#endif
     sceGxmFinish(context);
     for (unsigned i = 0; i < 32 * 32; ++i) if (frame[i] != 0xff0000ff) return 44;
     // A second draw changes both vertex color and guest WVP data. Pixels

@@ -562,11 +562,11 @@ void host_write_epochs() {
     // The old maximum must not pin a page after the counter wraps.
     mem.write_epoch = UINT32_MAX;
     mem_mark_written(mem, kData, 4);
-    CHECK(mem_next_write_epoch(mem) == 0);
+    CHECK(mem_next_write_epoch(mem) == 1);
     CHECK(mem.write_epochs[kData >> 12] == UINT32_MAX);
     mem_mark_written(mem, kData, 4);
-    CHECK(mem_next_write_epoch(mem) == 1);
-    CHECK(mem.write_epochs[kData >> 12] == 0);
+    CHECK(mem_next_write_epoch(mem) == 2);
+    CHECK(mem.write_epochs[kData >> 12] == 1);
 }
 
 // Write tracking (mem_mark_written): guest stores through lazy regions and

@@ -18,6 +18,8 @@ import { dirname, join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
 
 const params = new URLSearchParams(process.env.LIMBO_WORKER_PARAMS);
+params.set('geomStats', '1');
+params.set('scale', '2');
 const threaded = params.get('threads') === '1';
 const asyncScenes = threaded && params.get('asyncScene') !== '0';
 const fixture = resolve(process.env.GXM_SURFACE_FIXTURE
@@ -31,7 +33,7 @@ try {
   for (const [surfaceSync, exitCode] of [['1', 100], ['0', 101]]) {
     const log = join(stage, `worker-${surfaceSync}.log`);
     const child = spawn(process.execPath, ['browser/tests/limbo_app_chromium.mjs'], {
-      env: { ...process.env, LIMBO_STAGE: stage, LIMBO_TITLE: title, LIMBO_SURFACE_SYNC: surfaceSync,
+      env: { ...process.env, LIMBO_WORKER_PARAMS: params.toString(), LIMBO_STAGE: stage, LIMBO_TITLE: title, LIMBO_SURFACE_SYNC: surfaceSync,
         // The guest checks sceMsgDialogClose itself. An injected button races it on pthreads.
         LIMBO_GXM_TRACE: '0', LIMBO_GXM_TRACE_LINES: '4000', LIMBO_DIALOG: 'none', LIMBO_DEADLINE_MS: '90000', LIMBO_MAX_FRAMES: '0', LIMBO_FRAME_OUT: join(stage, 'frame'), LIMBO_LOG_OUT: log },
       stdio: ['ignore', 'pipe', 'pipe'] });
@@ -48,12 +50,38 @@ try {
       `surface sync ${surfaceSync}: fixture exit (see main.c)\n${logs.split('\n').slice(-60).join('\n')}`);
     assert.equal(code, 0, output.slice(-3000));
     assert(logs.includes(`threaded=${threaded} `), 'requested runtime must actually run');
-    assert.equal(report.framesPresented, 1);
-    const frame = report.firstFrame;
+    assert.equal(report.memory, params.get('memory') === 'w32' ? 'wasm32-sparse' : 'wasm64-direct');
+    assert.equal(report.framesPresented, 2);
+    let checksum = 5381;
+    for (let i = 0; i < 480 * 272; ++i)
+      for (const byte of i ? [0, 255, 255, 255] : [255, 255, 0, 255])
+        checksum = ((checksum * 33) ^ byte) >>> 0;
+    assert.equal(report.firstFrame.checksum, checksum, 'GPU presentation after a one-pixel fill');
+    const frame = report.lastFrame;
     assert.deepEqual([frame.width, frame.height, frame.mean], [480, 272, 170]);
     assert.equal(frame.head, Array(16).fill('ff ff 00 ff').join(' '), 'CPU pixels after GXM termination');
     assert.deepEqual(report.gxmSkips, [], 'no draw may be skipped');
     assert.deepEqual(report.gxmFailures, []);
+    // Between a transfer and the next render pass or transfer, every
+    // read_target belongs to that transfer, even if submission suspended.
+    const transfers = logs.split('[gxm-trace] transfer ').slice(1).map(block => {
+      const [, size, from] = /^(\d+x\d+) bpp=\d+ from=(\w+)/.exec(block);
+      const reads = block.split('[gxm-trace] pass target=')[0].match(/\[gxm-trace\] read_target /g)?.length ?? 0;
+      return { size, from, reads };
+    });
+    const reuse = transfers.findIndex(t => t.size === '64x63');
+    assert.ok(reuse >= 2);
+    const base = transfers[reuse].from;
+    assert.equal(transfers[reuse - 2].from, base);
+    assert.equal(transfers[reuse - 2].reads, 0, 'all four pages overwritten');
+    assert.equal(transfers[reuse + 1].from, base);
+    assert.equal(transfers[reuse + 1].reads, surfaceSync === '1' ? 0 : 1, 'one page overwritten');
+    if (surfaceSync === '0') {
+      const screenRead = transfers.at(-3);
+      assert.equal(screenRead.size, '64x1');
+      assert.equal(screenRead.from, base);
+      assert.equal(screenRead.reads, 0, 'full screen guest overwrite requires no readback');
+    }
     const constants = logs.match(/converted from fmt=9 to fmt=9 x4 stride=0 bytes=16 /g);
     assert.equal(constants?.length, 3, 'one vec4 per constant color for the wide quad and both sparse points');
     const scenes = [...logs.matchAll(/submit draws=(\d+) buffer=(\d+) vb_bytes=(\d+) converted_vb_bytes=(\d+)/g)]
@@ -75,6 +103,11 @@ try {
       'three gathered vertices and one dense quad survive mid-scene program reuse');
     assert.ok(scenes[directSparse].bytes < 2048, 'direct sparse scene including indices and uniforms');
     const converted = Number([...logs.matchAll(/\[gxm\] scene_ms=.* converted_vb_bytes=(\d+)/g)].at(-1)?.[1]);
+    const totals = [...logs.matchAll(/vb_bytes=(\d+) converted_vb_bytes=(\d+) ib_bytes=(\d+)/g)].at(-1);
+    for (const [i, name] of ['direct_vb', 'converted_vb', 'ib'].entries()) {
+      const stats = logs.split('clean_geom_ratio ' + name + '=').at(-1).match(/^[^\n]* total=(\d+)/);
+      assert.equal(stats?.[1], totals[i + 1], name + ' includes all gathered uploads');
+    }
     // Seven packed quad attributes, one wide position, three constant colors.
     const otherBytes = (7 * 4 + 4 + 3) * 16;
     assert.equal(converted, otherBytes + 48 * (1 + 4 + 128 + Number(asyncScenes)));

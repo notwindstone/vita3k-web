@@ -1,7 +1,11 @@
 // Real host threads, real emitted ARM code, no staged game assets.
 #include <cpu/functions.h>
+#include <cpu/impl/interpreter_cpu.h>
+#include <modules/module_parent.h>
+#include <renderer/commands.h>
 #include <cpu/disasm/functions.h>
 #include <cpu/impl/wasm_jit_cpu.h>
+#include <display/state.h>
 #include <emuenv/state.h>
 #include <kernel/state.h>
 #include <kernel/thread/thread_state.h>
@@ -9,8 +13,12 @@
 #include <mem/ptr.h>
 #include "guest_thread_semaphore_fixture.h"
 #include "gxm_webgpu_bridge.h"
+#include "thread_bridge.h"
+#include <emscripten/threading.h>
+#include <emscripten/proxying.h>
 #include "gxm_webgpu_program.h"
 #include "hle_stub_intrinsics.h"
+#include <gxm/state.h>
 #include <gxm/types.h>
 #include <module/module.h>
 #include <renderer/functions.h>
@@ -41,28 +49,201 @@ static CPUStatePtr make_cpu(SceUID id, std::size_t core, MemState &mem) {
 DECL_EXPORT(int, sceKernelLockLwMutex, Ptr<SceKernelLwMutexWork> workarea, int count, unsigned int *timeout);
 DECL_EXPORT(SceInt32, _sceKernelGetLwMutexInfoById, SceUID id, Ptr<SceKernelLwMutexInfo> info, const SceSize *size);
 
-static void texture_type(EmuEnvState &env, Address code, Address data) {
+static void getter_intrinsics(EmuEnvState &env, Address code, Address data) {
     browser::install_hle_stub_intrinsics(env.kernel);
-    uint32_t stub[]{0xef000000, 0xe1a0f00e, 0xf65d4917, 0xef000042};
-    env.kernel.patch_hle_stub(stub[2], stub);
-    REQUIRE(mem_write(env.mem, code, stub, sizeof(stub)));
-    auto cpu = make_cpu(1, 0, env.mem);
-    auto *texture = Ptr<SceGxmTexture>(data).get(env.mem);
+    auto &mem = env.mem;
+    auto *texture = Ptr<SceGxmTexture>(data).get(mem);
     std::memset(texture, 0xff, sizeof(*texture));
+    auto *param = Ptr<SceGxmProgramParameter>(data + 32).get(mem);
+    param->component_count = 3;
+    param->container_index = 11;
+    param->array_size = 0x12345678;
+    Ptr<SceGxmPrecomputedVertexState>(data + 64).get(mem)->uniform_buffers = Ptr<UniformBuffer>(data + 128);
+    Ptr<SceGxmPrecomputedFragmentState>(data + 96).get(mem)->uniform_buffers = Ptr<UniformBuffer>(data + 132);
+    *Ptr<UniformBuffer>(data + 128).get(mem) = UniformBuffer(data + 256);
+    *Ptr<UniformBuffer>(data + 132).get(mem) = UniformBuffer(data + 512);
+
+    auto jit = make_cpu(1, 0, mem);
+    auto interpreter = make_cpu(1, 0, mem);
+    interpreter->cpu = std::make_unique<InterpreterCPU>(interpreter.get(), 0);
+    const auto check = [&](uint32_t nid, Address arg, uint32_t expected) {
+        uint32_t stub[]{0xef000000, 0xe1a0f00e, nid, 0xef000042};
+        env.kernel.patch_hle_stub(nid, stub);
+        REQUIRE(mem_write(mem, code, stub, sizeof(stub)));
+        for (auto *cpu : {interpreter.get(), jit.get()}) {
+            write_pc(*cpu, code);
+            write_lr(*cpu, code + 12);
+            write_reg(*cpu, 0, arg);
+            REQUIRE(run(*cpu) == 0 && cpu->svc_called && cpu->svc == 0x42);
+            REQUIRE(read_reg(*cpu, 0) == expected);
+        }
+        code += sizeof(stub);
+    };
     for (uint32_t type = 0; type < 8; ++type) {
         texture->type = type;
-        write_pc(*cpu, code);
-        write_lr(*cpu, code + 12);
-        write_reg(*cpu, 0, data);
-        REQUIRE(run(*cpu) == 0 && cpu->svc_called && cpu->svc == 0x42);
-        REQUIRE(read_reg(*cpu, 0) == (type << 29));
+        check(0xf65d4917, data, type << 29);
     }
-    std::puts("sceGxmTextureGetType: all 8 types with non-type bits set passed");
+    check(0xbd2998d1, data + 32, 3);
+    check(0xdba8d061, data + 32, 0x12345678);
+    check(0xbe5a68ef, data + 64, data + 256);
+    check(0xcecb584a, data + 96, data + 512);
+    std::puts("Five GXM getters: interpreter and JIT passed");
 }
 
 EM_JS(void, supply_aot, (const uint8_t *bytes, uint32_t length), {
     Module['vita3kAotModule'] = new WebAssembly.Module(Module['vita3kHostBytes'](bytes, length).slice());
 });
+
+struct SceGxmContext;
+struct SceGxmCommandList;
+DECL_EXPORT(int, sceGxmCreateDeferredContext, SceGxmDeferredContextParams *, Ptr<SceGxmContext> *);
+DECL_EXPORT(int, sceGxmSetDeferredContextVdmBuffer, SceGxmContext *, Ptr<void>, uint32_t);
+DECL_EXPORT(int, sceGxmSetDeferredContextVertexBuffer, SceGxmContext *, Ptr<void>, uint32_t);
+DECL_EXPORT(int, sceGxmSetDeferredContextFragmentBuffer, SceGxmContext *, Ptr<void>, uint32_t);
+DECL_EXPORT(int, sceGxmBeginCommandList, SceGxmContext *);
+DECL_EXPORT(int, sceGxmEndCommandList, SceGxmContext *, SceGxmCommandList *);
+DECL_EXPORT(int, sceGxmDestroyDeferredContext, SceGxmContext *);
+
+// Only one AOT image can be installed per runtime. Include both fixtures
+// and hand the same image to every Worker that executes the mutex loops.
+static void setter_intrinsics(EmuEnvState &env, WasmJitCPU::AotBuildSpec &spec, std::vector<uint8_t> &image) {
+    REQUIRE(browser::gxm_initialize(env) == 0);
+    auto &mem = env.mem;
+    const auto code = alloc(mem, 4096, "GXM setters");
+    const auto data = alloc(mem, 4 * 4096, "GXM context and rings");
+    REQUIRE(code && data);
+    SceGxmDeferredContextParams params{};
+    params.hostMem = Ptr<void>(data);
+    params.hostMemSize = 2048;
+    Ptr<SceGxmContext> ctx;
+    REQUIRE(export_sceGxmCreateDeferredContext(env, 1, "test", &params, &ctx) == 0);
+    auto *context = ctx.get(mem);
+    REQUIRE(export_sceGxmSetDeferredContextVdmBuffer(env, 1, "test", context, Ptr<void>(data + 4096), 4096) == 0);
+    REQUIRE(export_sceGxmSetDeferredContextVertexBuffer(env, 1, "test", context, Ptr<void>(data + 8192), 4096) == 0);
+    REQUIRE(export_sceGxmSetDeferredContextFragmentBuffer(env, 1, "test", context, Ptr<void>(data + 12288), 4096) == 0);
+    const auto layout = browser::gxm_context_intrinsic_layout();
+    const Address texture = data + 2048;
+    const auto dirty = Ptr<uint8_t>(data + layout.depth_dirty).get(mem);
+    const auto mode = Ptr<uint32_t>(data + layout.depth).get(mem);
+    constexpr uint32_t nids[] = {0xfa695fd7, 0x416764e3, 0x1ca9fe0b, 0xb65ee6f7, 0x29c34df5, 0xf32cbf34};
+    struct Case { unsigned id; Address arg0; uint32_t arg1; bool slow = false; bool null_source = false; bool strided = false; };
+    const Case cases[] = {
+        {0, texture, 6}, {0, 0, 1, true}, {0, texture, 3, false, false, true},
+        {1, texture, 5}, {1, 0, 1, true}, {1, texture, 3, true, false, true},
+        {2, texture, 0}, {2, texture, 0x200}, {2, texture, 2}, {2, 0, 1, true}, {2, texture, 0, true, false, true},
+        {3, texture, 0}, {3, texture, 63}, {3, texture, 64, true}, {3, 0, 1, true}, {3, texture, 1, true, false, true},
+        {4, data, 0}, {4, data, 15}, {4, data, 16, true}, {4, 0, 1, true}, {4, data, 1, true, true},
+        {5, data, SCE_GXM_DEPTH_WRITE_ENABLED}, {5, 0, SCE_GXM_DEPTH_WRITE_DISABLED, true},
+        {5, data, SCE_GXM_DEPTH_WRITE_DISABLED},
+    };
+    struct Result { std::array<uint8_t, 2064> bytes; uint32_t r0; };
+    std::array<Result, std::size(cases)> reference;
+    browser::HleTrampolines page;
+    enum Backend { Hle, Interpreter, Lazy, Aot };
+    for (auto backend : {Hle, Interpreter, Lazy, Aot}) {
+        if (backend == Hle || backend == Interpreter) {
+            REQUIRE(setenv("VITA3K_HLE_INTRINSICS", backend == Hle ? "0" : "1", 1) == 0);
+            page = browser::install_hle_stub_intrinsics(env.kernel, &mem);
+            REQUIRE(bool(env.kernel.patch_hle_stub) == (backend != Hle));
+            for (size_t i = 0; i < std::size(nids); ++i) {
+                uint32_t stub[]{0xef000000, 0xe1a0f00e, nids[i], 0xef000042};
+                if (backend != Hle) {
+                    REQUIRE(page.entries[i] && mem.page_permissions[page.base >> 12] == MemPerm::ReadExecute);
+                    env.kernel.patch_hle_stub(nids[i], stub);
+                    REQUIRE(stub[3] == 0xef000042);
+                }
+                REQUIRE(mem_write(mem, code + i * 16, stub, sizeof(stub)));
+            }
+        }
+        if (backend == Aot) {
+            spec.code.push_back({code, std::size(nids) * 16});
+            for (size_t i = 0; i < std::size(nids); ++i) {
+                spec.function_roots.push_back(WasmJitCPU::aot_location(code + i * 16));
+                spec.function_roots.push_back(WasmJitCPU::aot_location(code + i * 16 + 12));
+            }
+            browser::add_hle_trampolines(spec, page);
+            std::string report;
+            REQUIRE(WasmJitCPU::build_aot(mem, spec, image, report));
+            supply_aot(image.data(), image.size());
+            // Both the patched module and the generated ARM code must
+            // participate in v9 verification, even for an otherwise valid image.
+            for (const auto address : {code, page.base}) {
+                uint32_t saved;
+                constexpr uint32_t svc = 0xef000000;
+                REQUIRE(mem_read(mem, address, &saved, sizeof(saved)) && saved != svc);
+                REQUIRE(mem_set_permissions(mem, address, 4096, MemPerm::ReadWrite));
+                REQUIRE(mem_write(mem, address, &svc, sizeof(svc)));
+                REQUIRE(mem_set_permissions(mem, address, 4096, MemPerm::ReadExecute));
+                REQUIRE(WasmJitCPU::load_aot(mem, report) == -1 && report.find("guest code") != std::string::npos);
+                REQUIRE(mem_set_permissions(mem, address, 4096, MemPerm::ReadWrite));
+                REQUIRE(mem_write(mem, address, &saved, sizeof(saved)));
+                REQUIRE(mem_set_permissions(mem, address, 4096, MemPerm::ReadExecute));
+            }
+            REQUIRE(WasmJitCPU::load_aot(mem, report) == 1);
+        }
+        auto cpu = make_cpu(1, 0, mem);
+        if (backend == Hle || backend == Interpreter)
+            cpu->cpu = std::make_unique<InterpreterCPU>(cpu.get(), 0);
+        for (size_t i = 0; i < std::size(cases); ++i) {
+            const auto &c = cases[i];
+            const auto pc = code + c.id * 16;
+            auto *t = Ptr<SceGxmTexture>(texture).get(mem);
+            std::memset(t, 0xa5, sizeof(*t));
+            t->type = c.strided ? 6 : 1;
+            std::memset(Ptr<uint8_t>(data + layout.textures).get(mem), 0x33, 16 * 16);
+            *Ptr<uint32_t>(data + layout.fragment_dirty).get(mem) = 0x42;
+            *mode = SCE_GXM_DEPTH_WRITE_ENABLED;
+            *dirty = 0;
+            const auto r2 = c.null_source ? 0u : texture;
+            write_pc(*cpu, pc);
+            write_lr(*cpu, pc + 12);
+            write_sp(*cpu, data + 4096);
+            write_reg(*cpu, 0, c.arg0);
+            write_reg(*cpu, 1, c.arg1);
+            write_reg(*cpu, 2, r2);
+            for (uint32_t r = 4; r <= 11; ++r) write_reg(*cpu, r, 100 + r);
+            REQUIRE(run(*cpu) == 0 && cpu->svc_called);
+            REQUIRE(cpu->svc == (backend == Hle || c.slow ? 0 : 0x42));
+            if (!cpu->svc) {
+                REQUIRE(read_reg(*cpu, 0) == c.arg0 && read_reg(*cpu, 1) == c.arg1 && read_reg(*cpu, 2) == r2);
+                REQUIRE(read_lr(*cpu) == pc + 12);
+                uint32_t nid;
+                REQUIRE(mem_read(mem, read_pc(*cpu) + 4, &nid, sizeof(nid)) && nid == nids[c.id]);
+                REQUIRE(call_import(env, *cpu, nid, 1));
+                REQUIRE(run(*cpu) == 0 && cpu->svc_called && cpu->svc == 0x42);
+            }
+            REQUIRE(read_sp(*cpu) == data + 4096 && read_lr(*cpu) == pc + 12);
+            for (uint32_t r = 4; r <= 11; ++r) REQUIRE(read_reg(*cpu, r) == 100 + r);
+            Result result;
+            REQUIRE(mem_read(mem, data, result.bytes.data(), result.bytes.size()));
+            result.r0 = read_reg(*cpu, 0);
+            if (backend == Hle) reference[i] = result;
+            else REQUIRE(reference[i].r0 == result.r0 && reference[i].bytes == result.bytes);
+            if (c.id == 5) REQUIRE(result.r0 == c.arg0 && *dirty == (c.arg0 && c.arg1 != SCE_GXM_DEPTH_WRITE_ENABLED));
+        }
+        if (backend == Aot) REQUIRE(static_cast<WasmJitCPU &>(*cpu->cpu).regions_formed() == 0);
+    }
+    REQUIRE(export_sceGxmBeginCommandList(env, 1, "test", context) == 0);
+    REQUIRE(!*dirty);
+    auto cpu = make_cpu(1, 0, mem);
+    write_pc(*cpu, code + 5 * 16);
+    write_lr(*cpu, code + 5 * 16 + 12);
+    write_reg(*cpu, 0, data);
+    write_reg(*cpu, 1, SCE_GXM_DEPTH_WRITE_ENABLED);
+    REQUIRE(run(*cpu) == 0 && cpu->svc == 0x42 && *dirty);
+    alignas(8) uint8_t list[32]{};
+    REQUIRE(export_sceGxmEndCommandList(env, 1, "test", context, reinterpret_cast<SceGxmCommandList *>(list)) == 0);
+    renderer::CommandList *commands;
+    std::memcpy(&commands, list, sizeof(commands));
+    renderer::CommandHelper last(commands->last);
+    REQUIRE(!*dirty && last.pop<renderer::GXMState>() == renderer::GXMState::DepthWriteEnable);
+    REQUIRE(last.pop<bool>() && last.pop<SceGxmDepthWriteMode>() == SCE_GXM_DEPTH_WRITE_ENABLED);
+    REQUIRE(export_sceGxmDestroyDeferredContext(env, 1, "test", context) == 0);
+    free(mem, data);
+    free(mem, code);
+    REQUIRE(browser::gxm_terminate(env) == 0);
+    std::puts("Six GXM setters: HLE, interpreter, lazy JIT, AOT and deferred depth flush passed");
+}
 
 static void mutex_loops(EmuEnvState &env, Address code, Address data) {
     auto &kernel = env.kernel;
@@ -106,10 +287,7 @@ static void mutex_loops(EmuEnvState &env, Address code, Address data) {
             spec.code.push_back({code, release + 12 - code});
             for (auto pc : {code, take, release})
                 spec.function_roots.push_back(WasmJitCPU::aot_location(pc));
-            std::string report;
-            REQUIRE(WasmJitCPU::build_aot(mem, spec, image, report));
-            supply_aot(image.data(), image.size());
-            REQUIRE(WasmJitCPU::load_aot(mem, report) == 1);
+            setter_intrinsics(env, spec, image);
         }
         const auto execute = [&](unsigned i, unsigned iterations, bool uncontended) {
             const auto tid = ids[i];
@@ -192,8 +370,17 @@ static void mutex_loops(EmuEnvState &env, Address code, Address data) {
 
 static void concurrent_write_epochs(MemState &mem, Address code) {
     constexpr unsigned page_size = 4096, rounds = 128;
-    const auto data = alloc(mem, 2 * page_size, "epoch stores");
-    REQUIRE(data);
+    constexpr unsigned chunk = MemState::pages_per_chunk * page_size;
+    const auto storage = alloc(mem, 3 * chunk, "epoch stores");
+    REQUIRE(storage);
+    const Address data = (storage + chunk) & ~(chunk - 1);
+    const auto compare = [&](uint32_t epoch) {
+        for (auto start : {data - 9 * page_size, data - 1, data, data + 1, data + 2 * page_size})
+            for (auto size : {page_size, 3 * page_size, 9 * page_size + 1, chunk + 1})
+                for (auto check : {0u, epoch - 1, epoch, epoch + 1, UINT32_MAX})
+                    REQUIRE(mem_written_since(mem, start, size, check)
+                        == (mem_written_epoch(mem, start, size) >= check));
+    };
     const auto page = data / page_size;
     guest_thread_fixture::Arm p(code);
     p.store(0, 0); // str r0,[r4]
@@ -207,7 +394,7 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
     };
 
     auto epoch = mem_next_write_epoch(mem);
-    std::barrier boundary(3);
+    std::barrier boundary(5);
     const auto drain = [&] {
         for (unsigned i = 0; i < rounds; ++i) {
             boundary.arrive_and_wait();
@@ -218,6 +405,23 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
         }
     };
     std::thread first(drain), second(drain);
+    std::thread adjacent([&] {
+        for (unsigned i = 0; i < rounds; ++i) {
+            boundary.arrive_and_wait();
+            mem_mark_written(mem, data + 2 * page_size, 1);
+            boundary.arrive_and_wait();
+        }
+    });
+    std::thread reader([&] {
+        for (unsigned i = 0; i < rounds; ++i) {
+            boundary.arrive_and_wait();
+            for (unsigned n = 0; n < 16; ++n) {
+                REQUIRE(mem_written_since(mem, data - 8 * page_size, 16 * page_size, epoch));
+                REQUIRE(!mem_written_since(mem, data - 8 * page_size, 8 * page_size, epoch));
+            }
+            boundary.arrive_and_wait();
+        }
+    });
     for (unsigned i = 0; i < rounds; ++i) {
         store(data);
         const auto previous = mem.write_epochs[page + 1];
@@ -228,6 +432,8 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
         REQUIRE(!mem.dirty_pages[page] && mem.write_epochs[page] == epoch);
         REQUIRE(mem.write_epochs[page + 1] >= previous);
         REQUIRE(mem_written_epoch(mem, data + page_size, 4) >= epoch);
+        REQUIRE(mem_written_epoch(mem, data + 2 * page_size, 1) >= epoch);
+        compare(epoch);
         epoch += 2;
         store(data);
         REQUIRE(mem.dirty_pages[page] == 1 && mem.write_epochs[page] == epoch - 2);
@@ -240,13 +446,68 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
     }
     first.join();
     second.join();
-    free(mem, data);
+    adjacent.join();
+    reader.join();
+    mem.write_epoch = UINT32_MAX;
+    mem_mark_written(mem, data - 1, page_size + 2);
+    compare(UINT32_MAX);
+    browser::CachedTexture cached{.source = data + 4 * page_size, .footprint = 4};
+    REQUIRE(!cached.unchanged(mem, UINT32_MAX));
+    cached.checked_epoch = UINT32_MAX;
+    REQUIRE(cached.unchanged(mem, UINT32_MAX));
+    REQUIRE(mem_next_write_epoch(mem) == 1);
+    REQUIRE(!cached.unchanged(mem, 1));
+    mem_mark_written(mem, cached.source, 1);
+    mem_mark_written(mem, data, 1);
+    compare(1);
+    REQUIRE(mem_next_write_epoch(mem) == 2);
+    REQUIRE(!cached.unchanged(mem, 2));
+    cached.checked_epoch = 2;
+    REQUIRE(cached.unchanged(mem, 2));
+    compare(2);
+    REQUIRE(!mem_written_since(mem, data, 1, UINT32_MAX));
+    REQUIRE(mem_written_since(mem, data, 3 * page_size, UINT32_MAX));
+    free(mem, storage);
     std::puts("Guest stores before, during and after competing epoch drains passed");
+}
+
+// Force the proxy queue's allocation-failure path on just the cancelling pthread.
+static thread_local bool reject_proxy;
+extern "C" bool __real_emscripten_proxy_async(em_proxying_queue *, pthread_t, void (*)(void *), void *);
+extern "C" bool __wrap_emscripten_proxy_async(em_proxying_queue *queue, pthread_t target, void (*fn)(void *), void *arg) {
+    return !reject_proxy && __real_emscripten_proxy_async(queue, target, fn, arg);
 }
 
 static void busy_scene_release(EmuEnvState &env, Address storage) {
     REQUIRE(setenv("VITA3K_ASYNC_SCENES", "1", 1) == 0);
-    EM_ASM({ Module['vita3kNullGpu'] = true; });
+    MAIN_THREAD_EM_ASM({
+        let header;
+        let pendingPresent;
+        Module['vita3kThreadCall'] = (operation, args) => {
+            if (operation === 'gxm-ring') {
+                const bytes = Module['vita3kHostBytes'](args[0], 32);
+                header = new Int32Array(bytes.buffer, bytes.byteOffset, 8);
+                Atomics.store(header, 7, 0);
+            }
+            if (operation === 'gxm-read') {
+                Module['vita3kHostBytes'](args[1], args[2] * args[3] * args[4]).fill(0x55);
+                Atomics.sub(header, 7, 1);
+                return 0;
+            }
+            if (operation === 'gxm-present') {
+                if (args[0] === 1)
+                    return new Promise(resolve => { pendingPresent = { generation: args[7], resolve }; });
+                if (pendingPresent.generation === args[7]) throw Error('session did not restart');
+                pendingPresent.resolve(-2);
+                pendingPresent = null;
+                Atomics.sub(header, 7, 1);
+                return 1;
+            }
+            if (operation === 'gxm-terminate') Atomics.sub(header, 7, 1);
+            if (!['gxm-init-v2', 'gxm-ring', 'gxm-terminate'].includes(operation)) throw Error(operation);
+            return 0;
+        };
+    });
     REQUIRE(browser::gxm_initialize(env) == 0);
     std::unique_ptr<renderer::Context> ctx;
     REQUIRE(renderer::create_context(*env.renderer, ctx));
@@ -292,6 +553,168 @@ static void busy_scene_release(EmuEnvState &env, Address storage) {
     sync->~SceGxmSyncObject();
     REQUIRE(browser::gxm_terminate(env) == 0);
     std::puts("GXM program payload reclaimed with the next list blocked");
+}
+
+static void delayed_present(EmuEnvState &env) {
+    auto &ring = browser::scene_ring;
+    REQUIRE(browser::gxm_initialize(env) == 0);
+    env.gxm.initialized = true;
+    static std::atomic<bool> fatal{};
+    browser::set_gxm_failure_callback([] { fatal = true; });
+    std::thread display([&] { REQUIRE(!browser::gxm_present_gpu_target(env, 1)); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ring.pending_barriers && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    REQUIRE(ring.pending_barriers == 1);
+    REQUIRE(browser::gxm_terminate(env) == 0);
+    REQUIRE(browser::gxm_initialize(env) == 0);
+    REQUIRE(browser::gxm_present_gpu_target(env, 2));
+    display.join();
+    REQUIRE(!env.display.abort && !fatal && !ring.failed && !ring.pending_barriers);
+    browser::set_gxm_failure_callback(nullptr);
+    env.gxm.initialized = false;
+    REQUIRE(browser::gxm_terminate(env) == 0);
+    std::puts("Delayed GXM presentation retired without aborting the restarted session");
+}
+
+static void scene_uploads(EmuEnvState &env) {
+    auto &ring = browser::scene_ring;
+    ring.wakeup_pending = 1;
+    REQUIRE(browser::gxm_initialize(env) == 0);
+    // The fixture rejects unsupported operations before entering the JS chain.
+    REQUIRE(browser::scene_barrier_call("gxm-capacity") == -1);
+    REQUIRE(!ring.pending_barriers && !ring.wakeup_pending);
+    ring.wakeup_pending = 1;
+    constexpr uint32_t width = 1024, height = 768, bytes = width * height * 4;
+    const auto data = alloc(env.mem, bytes, "oversized scene");
+    REQUIRE(data);
+    std::unique_ptr<renderer::Context> ctx;
+    REQUIRE(renderer::create_context(*env.renderer, ctx));
+    ctx->alloc_func = renderer::generic_command_allocate;
+    ctx->free_func = renderer::generic_command_free;
+    renderer::RenderTarget target{};
+    const auto accept = [&](uint32_t count = 1) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (ring.head - ring.tail < count && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        REQUIRE(ring.head - ring.tail == count);
+        const auto size = browser::scene_descriptors[ring.tail % browser::kRingSlots][5];
+        ring.tail = ring.head.load();
+        browser::drain_gxm_scenes(env);
+        return size;
+    };
+    const auto render = [&](Address base, unsigned w, unsigned h, unsigned stride) {
+        auto *surface = new SceGxmColorSurface{};
+        surface->data = Ptr<void>(base);
+        surface->width = w;
+        surface->height = h;
+        surface->strideInPixels = stride;
+        surface->colorFormat = SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR;
+        surface->surfaceType = SCE_GXM_COLOR_SURFACE_LINEAR;
+        renderer::set_context(*env.renderer, ctx.get(), &target, surface, nullptr);
+        renderer::submit_command_list(*env.renderer, ctx.get(), ctx->command_list);
+        REQUIRE(accept() == 0);
+    };
+    render(data, width, height, width);
+    const auto baseline = mallinfo().uordblks;
+    for (unsigned i = 0; i < browser::kRingSlots; ++i) {
+        auto *dest = new SceGxmTransferImage{};
+        dest->address = Ptr<void>(data);
+        dest->format = SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR;
+        dest->width = width;
+        dest->height = height;
+        dest->stride = width * 4;
+        renderer::transfer_fill(*env.renderer, i, dest);
+        REQUIRE(accept() == bytes);
+        REQUIRE(mallinfo().uordblks < baseline + bytes);
+    }
+    std::puts("Oversized scene uploads reclaimed at each acceptance");
+
+    // The fill advances only the larger target's epoch. The smaller target
+    // owns the guest-written texels, but its stride gaps still belong to the GPU.
+    render(data, 4, 3, 4);
+    render(data + 16, 2, 2, 4);
+    auto *pixels = Ptr<uint32_t>(data).get(env.mem);
+    pixels[4] = pixels[5] = pixels[8] = pixels[9] = 0xaaaaaaaa;
+    mem_mark_written(env.mem, data + 16, 24);
+    constexpr auto format = SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR;
+    renderer::transfer_fill(*env.renderer, 0, new SceGxmTransferImage{format, Ptr<void>(data), 0, 0, 1, 1, 16});
+    REQUIRE(accept() == 4);
+    auto *images = new SceGxmTransferImage[2]{
+        {format, Ptr<void>(data + 16), 0, 0, 4, 2, 16},
+        {format, Ptr<void>(data + 48), 0, 0, 4, 2, 16}};
+    renderer::transfer_copy(*env.renderer, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE, images, SCE_GXM_TRANSFER_LINEAR, SCE_GXM_TRANSFER_LINEAR);
+    REQUIRE(accept(2) == 16);
+    for (unsigned i = 0; i < 8; ++i)
+        REQUIRE(pixels[12 + i] == (i % 4 < 2 ? 0xaaaaaaaa : 0x55555555));
+    renderer::destroy_context(*env.renderer, ctx);
+    free(env.mem, data);
+    REQUIRE(browser::gxm_terminate(env) == 0);
+    REQUIRE(!ring.pending_barriers);
+    std::puts("Fully guest-written surface leaves stride padding to the older target");
+}
+
+static void scene_acceptance(EmuEnvState &env, Address data, bool transfer, bool reject) {
+    auto &ring = browser::scene_ring;
+    ring.failed = 0;
+    ring.tail = ring.head.load();
+    ring.wakeup_pending = 1; // Hold coordinator capacity closed until we inspect the guest.
+    env.display.abort = false;
+    REQUIRE(browser::gxm_initialize(env) == 0);
+    std::unique_ptr<renderer::Context> ctx;
+    REQUIRE(renderer::create_context(*env.renderer, ctx));
+    ctx->alloc_func = renderer::generic_command_allocate;
+    ctx->free_func = renderer::generic_command_free;
+    const Ptr<SceGxmSyncObject> gate(data);
+    auto *sync = new (gate.get(env.mem)) SceGxmSyncObject{};
+    sync->timestamp_ahead = 1;
+    const SceGxmNotification notification{Ptr<uint32_t>(data + sizeof(*sync)), 7};
+    auto *value = notification.address.get(env.mem);
+    *value = 0;
+    renderer::RenderTarget target{};
+    auto *surface = new SceGxmColorSurface{};
+    surface->data = Ptr<void>(data + 1024);
+    surface->width = surface->height = surface->strideInPixels = 16;
+    surface->colorFormat = SCE_GXM_COLOR_FORMAT_U8U8U8U8_ABGR;
+    surface->surfaceType = SCE_GXM_COLOR_SURFACE_LINEAR;
+    renderer::set_context(*env.renderer, ctx.get(), &target, surface, nullptr);
+    if (!transfer) {
+        renderer::sync_surface_data(*env.renderer, ctx.get(), {}, notification);
+        REQUIRE(renderer::add_command(ctx.get(), renderer::CommandOpcode::SignalSyncObject, nullptr, gate, 1u));
+    }
+    renderer::submit_command_list(*env.renderer, ctx.get(), ctx->command_list);
+    if (transfer) {
+        auto *dest = new SceGxmTransferImage{};
+        dest->address = Ptr<void>(data + 1024);
+        dest->format = SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR;
+        dest->width = dest->height = 1;
+        dest->stride = 64;
+        renderer::transfer_fill(*env.renderer, 0xff00ff00, dest);
+        renderer::send_single_command(*env.renderer, nullptr, renderer::CommandOpcode::SignalNotification, false, notification);
+        renderer::send_single_command(*env.renderer, nullptr, renderer::CommandOpcode::SignalSyncObject, false, gate, 1u);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!ring.producer_waiting.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    REQUIRE(ring.producer_waiting && ring.head - ring.tail == (transfer ? 2 : 1));
+    REQUIRE(!*value && !sync->timestamp_current);
+    if (reject) {
+        // Both the barrier enqueue and cancellation's drain re-arm fail.
+        reject_proxy = true;
+        REQUIRE(browser::scene_barrier_call("gxm-capacity") == -1);
+        reject_proxy = false;
+        REQUIRE(!ring.pending_barriers && !ring.wakeup_pending && ring.failed);
+        REQUIRE(!ring.producer_waiting && env.display.abort);
+    } else {
+        ring.tail = ring.head.load();
+        if (ring.producer_waiting.exchange(0)) emscripten_futex_wake(&ring.producer_waiting, 1);
+    }
+    browser::drain_gxm_scenes(env);
+    REQUIRE(*value == (reject ? 0 : 7) && sync->timestamp_current == (reject ? 0 : 1));
+    REQUIRE(env.display.abort.load() == reject);
+    renderer::destroy_context(*env.renderer, ctx);
+    sync->~SceGxmSyncObject();
+    REQUIRE(browser::gxm_terminate(env) == 0);
 }
 
 int main() {
@@ -375,8 +798,14 @@ int main() {
     }
     REQUIRE(callbacks == 16);
     busy_scene_release(*env, data);
-    texture_type(*env, code + 0x500, data);
+    getter_intrinsics(*env, code + 0x500, data);
     mutex_loops(*env, code + 0x600, data);
+    delayed_present(*env);
+    scene_uploads(*env);
+    for (bool reject : {false, true})
+        for (bool transfer : {false, true})
+            scene_acceptance(*env, data, transfer, reject);
+    std::puts("Scene and standalone transfer completions wait for acceptance and fail closed");
     env->kernel.deinit(env->mem);
     deinit_mem(env->mem);
     std::puts("module return, nested callback, restart and Worker reuse passed");

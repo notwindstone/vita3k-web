@@ -90,8 +90,10 @@ if(EMSCRIPTEN)
     if(CMAKE_CXX_FLAGS MATCHES "-pthread")
         add_executable(vita3k_threaded_jit_tests tests/threaded_jit_test.cpp)
         target_link_libraries(vita3k_threaded_jit_tests PRIVATE vita3k_web_runtime_hle vita3k_wasm_jit vita3k_web_mspace)
+        target_compile_definitions(vita3k_threaded_jit_tests PRIVATE VITA3K_USE_WASM_JIT=1)
         target_include_directories(vita3k_threaded_jit_tests PRIVATE src)
-        target_link_options(vita3k_threaded_jit_tests PRIVATE -sPROXY_TO_PTHREAD=1 -sPTHREAD_POOL_SIZE=8 -sEXIT_RUNTIME=1)
+        target_link_options(vita3k_threaded_jit_tests PRIVATE -Wl,--wrap=emscripten_proxy_async
+            -sPROXY_TO_PTHREAD=1 -sPTHREAD_POOL_SIZE=8 -sEXIT_RUNTIME=1)
         set(_gtest "${EXT_ROOT}/googletest/googletest")
         add_executable(advance_vblank_tests EXCLUDE_FROM_ALL
             "${VITA_ROOT}/display/tests/advance_vblank_tests.cpp"
