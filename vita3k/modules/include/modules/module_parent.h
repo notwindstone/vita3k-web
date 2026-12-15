@@ -28,7 +28,8 @@ struct KernelModule;
 
 void init_libraries(EmuEnvState &emuenv);
 void init_exported_vars(EmuEnvState &emuenv);
-void call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id);
+// False after the missing-NID handler has supplied the guest's zero return.
+bool call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id);
 
 // Returns true if the NID has an HLE (C++) implementation in nids.inc.
 // Used to determine if an LLE export should be overridden with HLE dispatch.

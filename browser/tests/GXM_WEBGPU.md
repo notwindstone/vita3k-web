@@ -11,9 +11,8 @@ GXP_TRANSLATION.md), keeps render targets and textures on the GPU, and presents
 a target to the OffscreenCanvas the page transferred, reading pixels back only
 when asked (`?readback=N`, or every frame when no canvas is attached).
 
-Display-sized targets render at an internal resolution scale
-(`VITA3K_RESOLUTION_SCALE`, worker `?scale=N`, 1-4, default 2); smaller
-intermediate targets stay at guest resolution (reason next to
+Display-sized targets use `VITA3K_RESOLUTION_SCALE` (worker `?scale=N`, range
+1–4, default 1). Smaller intermediate targets stay at guest resolution (see
 `resolution_scale()` in the bridge). The supported guest formats and states are
 the translation tables in those two files. A draw they cannot represent is
 skipped and its reason logged once as `[gxm-skip]`; an unsupported command fails
@@ -42,9 +41,15 @@ its command list. Nothing is rendered implicitly.
   layout, pitch and texel format match; otherwise guest memory, like desktop),
   and transfers (fill, copy, downscale), which run on the CPU, read a rendered
   source back first and write the texels they changed into the GPU copy.
-- A downscaled surface (`SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE`) renders
-  at twice its size and is box-filtered wherever its texels are read. A
-  multisampled render target renders one pixel per sample, as on desktop.
+- With MSAA, `SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE` renders at 1×,
+  matching desktop Vita3K Vulkan. Without MSAA, the same flag renders at
+  2×2 and resolves lazily with a box filter when the surface is read.
+  These factors apply before the internal resolution scale. MSAA without
+  downscale renders one pixel per sample.
+- Switching MSAA or downscale modes recreates backed depth/stencil surfaces
+  when the attachment dimensions change. As in desktop Vulkan's surface cache
+  when an attachment outgrows its allocation, prior contents are discarded.
+  WGSL cannot export stencil values to rescale them with the color surface.
 - `sceGxmDisplayQueueAddEntry` drains the queue inline (`display_entry_thread`
   on the display queue thread, which runs the guest callback). Its
   `sceDisplaySetFrameBuf` leads to `vita3k_web_present_frame`;

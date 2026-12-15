@@ -43,40 +43,52 @@ if (ENVIRONMENT_IS_PTHREAD) {
   // An AOT image built at launch on a pthread (vita_app.cpp) comes back
   // here for the whole pool. Emscripten ignores messages without a cmd. The
   // initial pool loaded before this file ran, so it is listened to here.
-  const vita3kListen = (worker) => worker.addEventListener('message', (event) => {
-    if (!(event.data?.vita3kAotModule instanceof WebAssembly.Module)) return;
-    Module['vita3kAotModule'] = event.data.vita3kAotModule;
-    Module['vita3kConfigureWorkers']();
-  });
+  const vita3kListen = (worker) => {
+    const onMsg = (data) => {
+      if (!(data?.vita3kAotModule instanceof WebAssembly.Module)) return;
+      Module['vita3kAotModule'] = data.vita3kAotModule;
+      Module['vita3kConfigureWorkers']();
+    };
+    if (typeof worker.addEventListener === 'function')
+      worker.addEventListener('message', (event) => onMsg(event.data));
+    else if (typeof worker.on === 'function')
+      worker.on('message', onMsg);
+  };
   PThread.unusedWorkers.forEach(vita3kListen);
   PThread.loadWasmModuleToWorker = (worker) => {
     vita3kListen(worker);
     worker.postMessage({vita3kWorkerConfig: vita3kWorkerConfig()});
     return vita3kLoadWorker(worker);
   };
-  // The browser finishes staging after runtime initialization. Call this
-  // before starting the application pthread, while every pool Worker is idle.
-  // Refill asynchronously; Emscripten still handles exhausted pools normally.
+  // Only speculative spares are capped. Emscripten can still grow on demand.
   const vita3kTakeWorker = PThread.getNewWorker;
   let vita3kPoolMisses = 0;
+  let refillEnabled = false, refillPending = false;
+  const spareWorkers = 2, poolLimit = 32;
+  const refillWorkers = () => {
+    refillPending = false;
+    const idle = PThread.unusedWorkers.length;
+    if (!refillEnabled || idle >= spareWorkers) return;
+    const total = idle + Object.keys(PThread.pthreads).length;
+    for (let i = 0; i < Math.min(spareWorkers - idle, poolLimit - total); ++i) {
+      PThread.allocateUnusedWorker();
+      PThread.loadWasmModuleToWorker(PThread.unusedWorkers.at(-1));
+    }
+  };
   PThread.getNewWorker = () => {
     if (!PThread.unusedWorkers.length) ++vita3kPoolMisses;
-    return vita3kTakeWorker();
+    const worker = vita3kTakeWorker();
+    if (refillEnabled && !refillPending && PThread.unusedWorkers.length < spareWorkers) {
+      refillPending = true;
+      queueMicrotask(refillWorkers);
+    }
+    return worker;
   };
   Module['vita3kPoolStats'] = () => ({idle: PThread.unusedWorkers.length,
     busy: Object.keys(PThread.pthreads).length, misses: vita3kPoolMisses});
   Module['vita3kStartPoolRefill'] = () => {
-    const timer = setInterval(() => {
-      const idle = PThread.unusedWorkers.length;
-      const total = idle + Object.keys(PThread.pthreads).length;
-      if (idle < 4 && total < 64) {
-        for (let i = 0; i < Math.min(4, 64 - total); ++i) {
-          PThread.allocateUnusedWorker();
-          PThread.loadWasmModuleToWorker(PThread.unusedWorkers.at(-1));
-        }
-      }
-    }, 50);
-    return () => clearInterval(timer);
+    refillEnabled = true;
+    return () => { refillEnabled = false; };
   };
   // Idle Workers and running ones: a running thread's Worker keeps the
   // vita3kMessage wrapper, and the AOT module is only read when a thread

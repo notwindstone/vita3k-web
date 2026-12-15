@@ -64,7 +64,7 @@ target_link_options(${VITA3K_WEB_JIT_TARGET} PRIVATE
     "-sEXPORTED_RUNTIME_METHODS=['FS','ccall','cwrap','HEAPU8']")
 
 if(VITA3K_WEB_THREADS)
-    target_link_options(${VITA3K_WEB_JIT_TARGET} PRIVATE -sPTHREAD_POOL_SIZE=24
+    target_link_options(${VITA3K_WEB_JIT_TARGET} PRIVATE -sPTHREAD_POOL_SIZE=8
         "-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=['$PThread','$setWasmTableEntry','$getWasmTableEntry']")
 endif()
 

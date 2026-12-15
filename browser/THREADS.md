@@ -110,9 +110,10 @@ threads never wait for one in the normal case:
   the new guest thread starts when it is ready (one 10–20 ms delay). This is the
   only slow path and the stats report it (`pool_misses`).
 
-As built (`memory64_post.js`): `-sPTHREAD_POOL_SIZE=24`, and a coordinator
-timer checks every 50 ms; with fewer than 4 idle Workers it allocates 4 more
-through `PThread.allocateUnusedWorker` / `loadWasmModuleToWorker`, up to 64.
+As built (`memory64_post.js`): `-sPTHREAD_POOL_SIZE=8`, and `PThread.getNewWorker`
+schedules an asynchronous microtask refill whenever fewer than 2 idle spares
+remain, allocating through `PThread.allocateUnusedWorker` / `loadWasmModuleToWorker`
+up to a speculative pool cap of 32 (demand growth beyond 32 remains unrestricted).
 Busy Workers are counted from `PThread.pthreads` (Emscripten 6 has no
 `runningWorkers`). `Module.vita3kPoolStats()` reports idle, busy and misses.
 Every Worker receives the compiled AOT `WebAssembly.Module` and the `VITA3K_*`
@@ -214,8 +215,9 @@ every browser operation is one proxied call on a dedicated
 promise finishes the call later through `vita3k_web_proxy_finish`, so the
 coordinator's event loop never blocks. Operations: `gxm-init`, `gxm-program`,
 `gxm-submit`, `gxm-capacity`, `gxm-read`, `gxm-present`, `frame`, `audio-ring`,
-`dialog`, `ime`, `ime-take`, `exit`. Scene data is copied out of shared memory
-before `writeBuffer` (WebGPU rejects shared views). Calls pending for over 2 s
+`dialog`, `ime`, `ime-take`, `exit`. Scene data is passed directly as a shared
+view when the browser's `writeBuffer` accepts `SharedArrayBuffer` (probed once
+at init), falling back to a copy only where WebGPU rejects shared views. Calls pending for over 2 s
 are logged (`[thread-bridge] ... pending`), which names the operation a
 stalled guest thread waits on.
 

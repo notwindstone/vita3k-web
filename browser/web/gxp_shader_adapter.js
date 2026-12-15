@@ -2,23 +2,113 @@
 // No fetches to a compilation server, native executable, or shader lookup table.
 // One instance is synchronous/non-reentrant during compilation; use a Worker for
 // untrusted inputs/time limits. The native GXP decoder is not a hardened parser.
+const COMPILER_VERSION = 'v1';
+const translation = 'Vita3K USSE Wasm -> SPIR-V -> Naga WASI WGSL';
+
+function openShaderCache() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined' || !globalThis.crypto?.subtle) return resolve(null);
+    const request = indexedDB.open('vita3k-gxp', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('shaders');
+    request.onerror = () => reject(request.error);
+    let blocked = false;
+    request.onblocked = () => { blocked = true; resolve(null); };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (blocked) return db.close();
+      db.onversionchange = () => db.close();
+      resolve(db);
+    };
+  });
+}
+
+function readShader(db, key) {
+  return new Promise((resolve, reject) => {
+    const request = db.transaction('shaders').objectStore('shaders').get(key);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function loadCompiler(createCompiler, compilerBinary) {
+  if (!compilerBinary) return createCompiler();
+  const compilerModule = await WebAssembly.compile(compilerBinary);
+  // Emscripten only supplies a success callback to instantiateWasm.
+  let rejectInstantiation;
+  const failure = new Promise((_, reject) => { rejectInstantiation = reject; });
+  const compiler = createCompiler({
+    instantiateWasm(imports, receiveInstance) {
+      WebAssembly.instantiate(compilerModule, imports).then(receiveInstance).catch(rejectInstantiation);
+    },
+  });
+  return Promise.race([compiler, failure]);
+}
+
 export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL }) {
-  const [{ default: createCompiler }, shim, nagaBytes] = await Promise.all([
+  let cache;
+  const disableCache = error => {
+    console.warn('[gxm-scene] shader cache disabled:', error);
+    cache?.close();
+    cache = null;
+  };
+  const opening = openShaderCache().catch(disableCache);
+  const parsed = new URL(compilerURL, import.meta.url);
+  let compilerWasmURL = null;
+  if (parsed.pathname.endsWith('.mjs')) {
+    parsed.pathname = parsed.pathname.slice(0, -4) + '.wasm';
+    compilerWasmURL = parsed.href;
+  }
+  const [{ default: createCompiler }, shim, nagaBytes, compilerWasmBytes] = await Promise.all([
     import(compilerURL), import(wasiShimURL), fetch(nagaURL).then(r => {
       if (!r.ok) throw new Error(`Naga fetch failed: ${r.status}`);
       return r.arrayBuffer();
     }),
+    compilerWasmURL ? fetch(compilerWasmURL).then(r => (r.ok ? r.arrayBuffer() : null)).catch(() => null) : Promise.resolve(null),
   ]);
-  const compiler = await createCompiler();
-  const naga = await WebAssembly.compile(nagaBytes);
+  const compilerBinary = compilerWasmBytes?.byteLength ? new Uint8Array(compilerWasmBytes) : null;
+  const [compiler, naga] = await Promise.all([
+    loadCompiler(createCompiler, compilerBinary), WebAssembly.compile(nagaBytes),
+  ]).catch(error => {
+    opening.then(db => db?.close());
+    throw error;
+  });
   const { WASI, File, OpenFile, PreopenDirectory } = shim;
   const decoder = new TextDecoder();
+  cache = await opening;
+  if (!compilerBinary) {
+    cache?.close();
+    cache = null;
+  }
+  let versionKey = COMPILER_VERSION;
+  if (cache) {
+    try {
+      const nagaPart = new Uint8Array(nagaBytes);
+      const combined = new Uint8Array(nagaPart.byteLength + compilerBinary.byteLength);
+      combined.set(nagaPart, 0);
+      combined.set(compilerBinary, nagaPart.byteLength);
+      const versionDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', combined));
+      versionKey = `${COMPILER_VERSION}:${Array.from(versionDigest.subarray(0, 8), b => b.toString(16).padStart(2, '0')).join('')}`;
+    } catch (error) { disableCache(error); }
+  }
   return {
     async translate(gxp, { textureFormats } = {}) {
       if (!(gxp instanceof Uint8Array) || gxp.byteLength < 156 || gxp.byteLength > 16*1024*1024)
         throw new TypeError('Expected GXP bytes (156 bytes to 16 MiB)');
       if (textureFormats !== undefined && (!(textureFormats instanceof Uint32Array) || textureFormats.length !== 32))
         throw new TypeError('textureFormats must be Uint32Array(32): vertex then fragment');
+      let key;
+      if (cache) {
+        // The caller can reuse its buffers while the digest or lookup is pending.
+        gxp = new Uint8Array(gxp);
+        textureFormats = textureFormats?.slice();
+        try {
+          const digest = await crypto.subtle.digest('SHA-256', gxp);
+          key = [versionKey, digest, textureFormats?.join(',') ?? ''];
+          const hit = await readShader(cache, key);
+          if (hit?.spirv instanceof Uint8Array && hit.spirv.length && typeof hit.wgsl === 'string' && hit.wgsl.trim())
+            return { spirv: hit.spirv, wgsl: hit.wgsl, translation };
+        } catch (error) { disableCache(error); }
+      }
       const ptr = compiler._malloc(gxp.length);
       const hints = textureFormats ? compiler._malloc(128) : 0;
       if (!ptr || (textureFormats && !hints)) {
@@ -45,7 +135,17 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
       const exit = wasi.start(instance);
       const wgsl = decoder.decode(result.data);
       if (exit !== 0 || !wgsl.trim()) throw new Error(`Naga failed (${exit}): ${decoder.decode(stderr.data)}${decoder.decode(stdout.data)}`);
-      return { spirv, wgsl, translation: 'Vita3K USSE Wasm -> SPIR-V -> Naga WASI WGSL' };
+      if (cache) {
+        // Persist both outputs so hits preserve the adapter's public API.
+        try {
+          const tx = cache.transaction('shaders', 'readwrite');
+          tx.onerror = () => disableCache(tx.error);
+          tx.onabort = () => disableCache(tx.error);
+          const putReq = tx.objectStore('shaders').put({ spirv, wgsl }, key);
+          putReq.onerror = () => {};
+        } catch (error) { disableCache(error); }
+      }
+      return { spirv, wgsl, translation };
     },
   };
 }

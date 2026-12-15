@@ -39,12 +39,12 @@ target_include_directories(gxp_compiler PRIVATE
     "${_repo}/vita3k/features/include" "${_repo}/vita3k/util/include"
     "${_repo}/vita3k/mem/include" "${_repo}/external/fmt/include"
     "${_repo}/external/spdlog/include" "${_repo}/external/boost" "${_repo}/external/glslang")
-target_compile_options(gxp_compiler PRIVATE -O0 -g0 -ffunction-sections -fdata-sections)
+target_compile_options(gxp_compiler PRIVATE -O2 -g0 -ffunction-sections -fdata-sections)
 
 if(EMSCRIPTEN)
     target_compile_options(gxp_compiler PRIVATE -fexceptions)
     target_link_options(gxp_compiler PRIVATE
-        -fexceptions -sDISABLE_EXCEPTION_CATCHING=0
+        -O2 -g0 -fexceptions -sDISABLE_EXCEPTION_CATCHING=0
         -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,node,worker
         -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=33554432 -sMAXIMUM_MEMORY=268435456
         -sFILESYSTEM=0 --no-entry

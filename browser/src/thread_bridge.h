@@ -12,8 +12,4 @@ int coordinator_call(const char *operation, std::array<uint64_t, 8> arguments = 
 // One line of per-operation totals since the last call: calls and the time the
 // calling threads spent blocked in them (threaded diagnostics).
 std::string coordinator_report();
-// Start a browser operation without waiting for it (it must not answer).
-// Posted operations run in order with coordinator_call ones from the same
-// thread. False when there is no coordinator (Node null-GPU bench).
-bool coordinator_post(const char *operation, std::array<uint64_t, 8> arguments = {});
 }

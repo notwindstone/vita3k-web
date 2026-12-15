@@ -13,7 +13,7 @@
 // also runs up to twice as fast);
 // ?patches=0 skips the title patches of browser/patches (e.g. Limbo's 60 FPS
 // patch) otherwise staged as <vita fs>/patch/;
-// ?scale=N renders at N times the Vita resolution (1-4; default 2 = 1920x1088);
+// ?scale=N renders at N times the Vita resolution (1-4; default 1 = 960x544);
 // ?surfaceSync=1 reads rendered surfaces back into guest memory after each scene;
 // ?inlineMutex=0 disables the inline-mutex optimization for A/B testing; ?auto=1 (start
 // immediately); ?present=readback keeps the canvas on the page and has the worker

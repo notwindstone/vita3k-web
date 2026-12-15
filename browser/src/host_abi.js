@@ -70,7 +70,7 @@ Module['vita3kNativeFunction'] = (pointer) => {
 // error!" with a byte offset; print its Wasm stack to the log first (err
 // forwards to the main worker's printErr), where the build's symbol map
 // names the frames.
-if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
+if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD && typeof self !== 'undefined') {
   self.addEventListener('error', (event) => {
     err(`[vita3k-web] thread crash: ${event.error?.stack ?? event.message}`);
   });

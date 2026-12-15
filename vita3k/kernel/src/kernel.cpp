@@ -104,6 +104,8 @@ bool KernelState::init(MemState &mem, const CallImportFunc &call_import, bool cp
     halt_ptr[1] = 0xBF30; // WFI
     halt_instruction_pc = halt_instruction.get() | 1; // thumb mode pc
 
+    const std::lock_guard<std::mutex> lock(mutex);
+    exiting = false;
     return true;
 }
 
@@ -164,6 +166,10 @@ ThreadStatePtr KernelState::create_thread(MemState &mem, const char *name, Ptr<c
 
     {
         const std::lock_guard<std::mutex> lock(mutex);
+        if (exiting) {
+            corenum_allocator.free_corenum(get_processor_id(*thread->cpu));
+            return nullptr;
+        }
         threads.emplace(thread->id, thread);
     }
 
@@ -220,14 +226,11 @@ void KernelState::process_exit() {
         execution_host->process_exit();
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto &[_, thread] : threads)
-            thread->exit_delete(false);
-        wake_timer_waiters();
-    }
-
     std::unique_lock<std::mutex> lock(mutex);
+    exiting = true;
+    for (auto &[_, thread] : threads)
+        thread->exit_delete(false);
+    wake_timer_waiters();
     thread_deleted_cond.wait(lock, [this] { return threads.empty(); });
 }
 

@@ -92,7 +92,7 @@ void vita3k_web_present_frame(EmuEnvState &emuenv) {
     // GXM-rendered frames live on the GPU (gxm_webgpu_bridge.cpp): present
     // the target there instead of reading guest memory, which never
     // receives rendered pixels.
-    if (browser::gxm_present_gpu_target(info.base.address())) {
+    if (browser::gxm_present_gpu_target(emuenv, info.base.address())) {
         bridge.last_frame_instructions = guest_instructions_executed(emuenv);
         ++bridge.posted_generation;
         return;

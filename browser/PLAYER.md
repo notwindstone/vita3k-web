@@ -209,8 +209,8 @@ process, which costs real time on a phone CPU, so the draw loop skips
 re-emitting unchanged pipeline, bind groups, buffers, viewport, scissor
 and stencil state (`stateSkips` counts the skipped calls). `uploadMs` vs
 `submitMs` in the stats line tells buffer uploads apart from call/encode
-overhead. If the GPU side is the bottleneck instead, `?scale=1` renders
-at 960x544 (a quarter of the default 1920x1088 pixels).
+overhead. The default `?scale=1` renders at 960x544. Raising it to
+`?scale=2` quadruples the pixel count to 1920x1088.
 
 **GPU back-pressure.** Field measurements showed hundreds of submissions
 outstanding during phone freezes. The renderer limits outstanding GPU

@@ -13,44 +13,92 @@ export function installThreadBridge(module, logger = console.error) {
     const pool = module.vita3kPoolStats?.();
     if (pool) logger(`[thread-bridge] pool idle=${pool.idle} busy=${pool.busy} misses=${pool.misses} calls in flight=${inFlight.size}`);
   }, 5000);
-  // GXM operations run one after another, in the order guest threads issued
-  // them: a posted scene may still wait for GPU capacity when the next
-  // present or readback arrives.
+  // A scene may still be waiting for capacity when another thread presents.
   let gxmChain = Promise.resolve();
+  let gxmFailure = null;
   const inOrder = (work) => {
     const result = gxmChain.then(work);
     gxmChain = result.catch(() => {});
     return result;
   };
-  // Posted scene (gxm_webgpu_bridge.cpp, post_scene): copy it out of shared
-  // memory now and free its slot, so the guest thread builds the next scene
-  // while this one waits its turn and for GPU capacity.
-  const submitPosted = (a) => {
-    const view = bytes(a[2], a[3]);
-    const data = new Uint8Array(view);
-    const words = new Uint32Array(new Uint32Array(view.buffer, Number(module.vita3kHostOffset(a[0], a[1] * 4)), a[1]));
+  const inOrderedGxm = work => inOrder(async () => {
+    if (gxmFailure) throw gxmFailure;
+    try {
+      return await work();
+    } catch (error) {
+      gxmFailure ??= error || new Error('GXM operation failed');
+      throw gxmFailure;
+    }
+  });
+  const writeUint32 = (ptr, value) => {
+    if (!ptr) return;
+    const view = bytes(ptr, 4);
+    new DataView(view.buffer, view.byteOffset, 4).setUint32(0, Math.min(0xffffffff, Math.max(0, Math.round(value))), true);
+  };
+  // Only the coordinator writes staging. Ordered calls consume all CPU
+  // views synchronously, including queue.writeBuffer and writeTexture.
+  let staging = new Uint8Array(0);
+  const submitScene = (gxm, a) => {
+    const shared = bytes(a[2], a[3]);
+    const words = new Uint32Array(shared.buffer, module.vita3kHostOffset(a[0], a[1] * 4), a[1]);
+    if (gxm.supportsSharedUploads()) return gxm.trySubmitScene(words, shared);
+    if (shared.length > staging.length) staging = new Uint8Array(2 ** Math.ceil(Math.log2(shared.length)));
+    staging.set(shared);
+    return gxm.trySubmitScene(words, staging.subarray(0, shared.length));
+  };
+  const acceptScene = async (gxm, a, waitPtr, submitPtr) => {
+    let waitMs = 0, submitMs = 0;
+    try {
+      while (true) {
+        if (gxm.hasCapacityForScene()) {
+          const started = performance.now();
+          if (submitScene(gxm, a)) {
+            submitMs = performance.now() - started;
+            return 0;
+          }
+        }
+        const started = performance.now();
+        try { await gxm.waitForCapacity(); }
+        finally { waitMs += performance.now() - started; }
+      }
+    } finally {
+      writeUint32(waitPtr, waitMs * 1000);
+      writeUint32(submitPtr, submitMs * 1000);
+    }
+  };
+  // Protocol 1 posted scenes have only a busy flag. Even a scene rejected
+  // before it starts must release its producer's slot.
+  const submitPosted = async (a) => {
     const flag = bytes(a[4], 4);
     const busy = new Int32Array(flag.buffer, flag.byteOffset, 1);
-    Atomics.store(busy, 0, 0);
-    Atomics.notify(busy, 0);
-    return inOrder(async () => {
-      const gxm = module.vita3kGxm;
-      if (!gxm) return 0;
-      while (!gxm.trySubmitScene(words, data)) await gxm.waitForCapacity();
-      return 0;
-    }).catch((error) => { logger(`[thread-bridge] posted scene rejected: ${error?.name ?? 'Error'}: ${error?.message ?? error}\n${error?.stack ?? ''}`); return -1; });
+    try {
+      return await inOrderedGxm(() => {
+        if (!module.vita3kGxm) throw new Error('GXM is not initialized');
+        return acceptScene(module.vita3kGxm, a);
+      });
+    } catch (error) {
+      logger(`[thread-bridge] posted scene rejected: ${error.stack || error}`);
+      return -1;
+    } finally {
+      Atomics.store(busy, 0, 0);
+      Atomics.notify(busy, 0);
+    }
   };
   module.vita3kThreadCall = async (operation, a) => {
     const id = ++nextCall;
     inFlight.set(id, { operation, started: performance.now(), args: a });
     try {
       if (operation === 'gxm-submit-async') return await submitPosted(a);
-      return await (operation.startsWith('gxm-') ? inOrder(() => dispatch(operation, a)) : dispatch(operation, a));
+      if (!operation.startsWith('gxm-')) return await dispatch(operation, a);
+      // Registration errors skip individual shaders and remain recoverable.
+      const ordered = operation === 'gxm-init' || operation === 'gxm-program' ? inOrder : inOrderedGxm;
+      return await ordered(() => dispatch(operation, a));
     } finally { inFlight.delete(id); }
   };
   const dispatch = async (operation, a) => {
     switch (operation) {
       case 'gxm-init': {
+        gxmFailure = null;
         if (module.vita3kNullGpu) return 0;
         const scene = await import('./gxm_scene.js');
         await scene.init({
@@ -65,14 +113,12 @@ export function installThreadBridge(module, logger = console.error) {
         return 0;
       }
       case 'gxm-program':
-        await module.vita3kGxm?.registerProgram(a[0], new Uint8Array(bytes(a[1], a[2])), a[3] !== 0);
+        await module.vita3kGxm?.registerProgram(a[0], bytes(a[1], a[2]), a[3] !== 0);
         return 0;
       case 'gxm-submit': {
-        if (!module.vita3kGxm) return 0;
-        const shared = bytes(a[2], a[3]);
-        const words = new Uint32Array(shared.buffer, a[0], a[1]);
-        const data = new Uint8Array(shared);
-        return module.vita3kGxm.trySubmitScene(words, data) ? 0 : 1;
+        const gxm = module.vita3kGxm;
+        if (!gxm) return 0;
+        return acceptScene(gxm, a, a[4], a[5]);
       }
       case 'gxm-capacity':
         await module.vita3kGxm?.waitForCapacity();
@@ -89,11 +135,23 @@ export function installThreadBridge(module, logger = console.error) {
         return 0;
       }
       case 'gxm-present': {
-        if (!module.vita3kGxm) return 0;
+        const gxm = module.vita3kGxm;
+        if (!gxm) return 0;
         const configured = module.VITA3K_FRAME_READBACK;
         const every = configured !== undefined ? Number(configured) : (globalThis.vita3kHasCanvas ? 0 : 1);
-        const result = module.vita3kGxm.presentTarget(a[0], (...frame) => globalThis.vita3kWebOnGpuFrame?.(...frame), every);
-        return result === null ? 2 : result ? 1 : 0;
+        const onFrame = (...frame) => globalThis.vita3kWebOnGpuFrame?.(...frame);
+        let waitMs = 0;
+        try {
+          while (true) {
+            const result = gxm.presentTarget(a[0], onFrame, every);
+            if (result !== null) return result ? 1 : 0;
+            const started = performance.now();
+            try { await gxm.waitForCapacity(); }
+            finally { waitMs += performance.now() - started; }
+          }
+        } finally {
+          writeUint32(a[1], waitMs * 1000);
+        }
       }
       case 'audio':
         globalThis.vita3kWebOnAudio?.(a[0], a[1], a[2], bytes(a[3], a[4]), a[5]);

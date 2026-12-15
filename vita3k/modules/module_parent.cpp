@@ -178,21 +178,24 @@ static void log_import_call(char emulation_level, uint32_t nid, SceUID thread_id
     // make the function return 0
     write_reg(*thread->cpu, 0, 0);
 
-    if (!emuenv.missing_nids.contains(nid) || LOG_UNK_NIDS_ALWAYS) {
-        LOG_ERROR("Import function for NID {} not found (thread name: {}, thread ID: {})", log_hex(nid), thread->name, thread_id);
-        if (!LOG_UNK_NIDS_ALWAYS)
-            emuenv.missing_nids.insert(nid);
+    if (!LOG_UNK_NIDS_ALWAYS) {
+        const std::lock_guard<std::mutex> guard(emuenv.kernel.mutex);
+        if (!emuenv.missing_nids.insert(nid).second)
+            return;
     }
+    LOG_ERROR("Import function for NID {} not found (thread name: {}, thread ID: {})", log_hex(nid), thread->name, thread_id);
 }
 
-void call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id) {
+bool call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id) {
     // HLE - call our C++ function
     if (emuenv.kernel.debugger.watch_import_calls)
         watch_hle_call(cpu, nid, thread_id);
-    if (const ImportFn *fn = resolve_import(nid))
+    if (const ImportFn *fn = resolve_import(nid)) {
         (*fn)(emuenv, cpu, thread_id);
-    else
-        missing_import(emuenv, nid, thread_id);
+        return true;
+    }
+    missing_import(emuenv, nid, thread_id);
+    return false;
 }
 
 struct SceKernelBootimageModules {
@@ -366,6 +369,8 @@ static uint32_t run_module_start(EmuEnvState &emuenv, const SceKernelModuleInfo 
         SceInt32 affinity = SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT;
         // module_start is always called from new thread
         const ThreadStatePtr module_thread = emuenv.kernel.create_thread(emuenv.mem, module_name, module_start, priority, affinity, stack_size, nullptr);
+        if (!module_thread)
+            return SCE_KERNEL_ERROR_NO_MEMORY;
 
         const uint32_t ret = module_thread->run_guest_function(module_start.address(), args, argp.cast<void>());
         module_thread->exit_delete(false);
@@ -392,6 +397,8 @@ static uint32_t run_module_stop(EmuEnvState &emuenv, const SceKernelModuleInfo &
         SceInt32 affinity = SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT;
         // module_stop is always called from new thread
         const ThreadStatePtr module_thread = emuenv.kernel.create_thread(emuenv.mem, module_name, module_stop, priority, affinity, stack_size, nullptr);
+        if (!module_thread)
+            return SCE_KERNEL_ERROR_NO_MEMORY;
 
         const uint32_t ret = module_thread->run_guest_function(module_stop.address(), args, argp.cast<void>());
         module_thread->exit_delete(false);

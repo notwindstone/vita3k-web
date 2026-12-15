@@ -55,17 +55,15 @@ inline static CondvarPtrs &get_condvars(KernelState &kernel, SyncWeight weight) 
     return weight == SyncWeight::Light ? kernel.lwcondvars : kernel.condvars;
 }
 
-inline static int find_mutex(MutexPtr &mutex_out, MutexPtrs **mutexes_out, KernelState &kernel, const char *export_name, SceUID mutexid, SyncWeight weight) {
-    MutexPtrs &mutexes = get_mutexes(kernel, weight);
-    mutex_out = lock_and_find(mutexid, mutexes, kernel.mutex);
-    if (!mutex_out) {
-        return unknown_mutex_id(export_name, weight);
+inline static int find_mutex(MutexPtr &mutex_out, KernelState &kernel, const char *export_name, SceUID mutexid, SyncWeight weight,
+    ThreadStatePtr *caller = nullptr, SceUID thread_id = 0) {
+    {
+        const std::lock_guard<std::mutex> guard(kernel.mutex);
+        mutex_out = util::find(mutexid, get_mutexes(kernel, weight));
+        if (mutex_out && caller)
+            *caller = util::find(thread_id, kernel.threads);
     }
-
-    if (mutexes_out)
-        *mutexes_out = &mutexes;
-
-    return SCE_KERNEL_OK;
+    return mutex_out ? SCE_KERNEL_OK : unknown_mutex_id(export_name, weight);
 }
 
 inline static int find_condvar(CondvarPtr &condvar_out, CondvarPtrs **condvars_out, KernelState &kernel, const char *export_name, SceUID condid, SyncWeight weight) {
@@ -81,24 +79,31 @@ inline static int find_condvar(CondvarPtr &condvar_out, CondvarPtrs **condvars_o
     return SCE_KERNEL_OK;
 }
 
+// exit_delete can wake a waiter before it unlinks itself. Check under
+// the primitive and thread locks before consuming a signal or assigning ownership.
+static bool skip_cancelled_waiter(const WaitingThreadData &data) {
+    if (data.thread->status == ThreadStatus::wait)
+        return false;
+    if (data.wake_error)
+        *data.wake_error = SCE_KERNEL_ERROR_WAIT_CANCEL;
+    return true;
+}
+
 // Dequeues every waiter and wakes it with `error`, returning how many were
 // still waiting. The caller holds the primitive lock. Firmware deletes and
 // cancels waitable objects with this one wake-all (WAIT_DELETE, WAIT_CANCEL).
-static SceUInt32 wake_waiters_with_error(KernelState &kernel, ThreadDataQueue<WaitingThreadData> &queue, SceInt32 error) {
+static SceUInt32 wake_waiters_with_error(ThreadDataQueue<WaitingThreadData> &queue, SceInt32 error) {
     SceUInt32 woken = 0;
     while (!queue.empty()) {
         const auto data = *queue.begin();
         const std::lock_guard<std::mutex> thread_lock(data.thread->mutex);
         queue.pop();
-        // A browser waiter already woken by its own deletion unlinks itself
-        // later; it reports the cancellation, not this error.
-        const bool cancelled = kernel.execution_host && data.thread->status != ThreadStatus::wait;
+        if (skip_cancelled_waiter(data))
+            continue;
         if (data.wake_error)
-            *data.wake_error = cancelled ? SCE_KERNEL_ERROR_WAIT_CANCEL : error;
-        if (!cancelled) {
-            data.thread->update_status(ThreadStatus::run);
-            ++woken;
-        }
+            *data.wake_error = error;
+        data.thread->update_status(ThreadStatus::run);
+        ++woken;
     }
     return woken;
 }
@@ -191,7 +196,6 @@ static bool mutex_count_is_illegal(const Mutex &mutex, int count) {
     return count <= 0 || (count > 1 && !(mutex.attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE));
 }
 
-// TODO: Write remaining time to timeout ptr when it's successfully signaled
 // Assumes primitive_lock is locked and thread_lock is unlocked
 inline static int handle_timeout(KernelState &kernel, const ThreadStatePtr &thread, std::unique_lock<std::mutex> &thread_lock,
     std::unique_lock<std::mutex> &primitive_lock, WaitingThreadQueuePtr &queue,
@@ -207,42 +211,49 @@ inline static int handle_timeout(KernelState &kernel, const ThreadStatePtr &thre
         thread_lock.unlock();
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
     }
-    if (timeout) {
-        bool status = false;
-        auto start = std::chrono::steady_clock::now();
-        if (*timeout > 0) {
-            status = thread->status_cond.wait_for(primitive_lock, std::chrono::microseconds{ *timeout }, [&] { return thread->status == ThreadStatus::run; });
-        }
-
-        if (!status) {
-            *timeout = 0; // Time run out, so remaining time is 0
-
-            thread_lock.lock();
+    if (timeout && *timeout == 0) {
+        queue->erase(data_it);
+        thread_lock.lock();
+        const bool cancelled = thread->status != ThreadStatus::wait;
+        if (!cancelled)
             thread->update_status(ThreadStatus::run, ThreadStatus::wait);
-            thread_lock.unlock();
-
-            queue->erase(data_it);
-
-            return RET_ERROR(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
-        } else {
-            auto end = std::chrono::steady_clock::now();
-            uint32_t real_timeout = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
-            if (real_timeout > *timeout) {
-                *timeout = 0;
-            } else {
-                *timeout = *timeout - real_timeout;
-            }
-        }
-    } else {
-        thread->status_cond.wait(primitive_lock, [&] { return thread->status == ThreadStatus::run; });
+        thread_lock.unlock();
+        return cancelled ? SCE_KERNEL_ERROR_WAIT_CANCEL : RET_ERROR(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
     }
+    // exit_delete changes the predicate under the thread mutex alone.
+    thread_lock.lock();
+    primitive_lock.unlock();
+    const auto running = [&] { return thread->status == ThreadStatus::run; };
+    std::chrono::steady_clock::time_point start;
+    bool timed_out = false;
+    if (timeout) {
+        start = std::chrono::steady_clock::now();
+        timed_out = !thread->status_cond.wait_for(thread_lock, std::chrono::microseconds{ *timeout }, running);
+    } else {
+        thread->status_cond.wait(thread_lock, running);
+    }
+    thread_lock.unlock();
+    primitive_lock.lock();
 
-    // Wakers dequeue the waiter; ThreadState::exit_delete only sets it
-    // running. A deleted thread must not stay linked (nor report success).
+    // A signaler can dequeue us after wait_for expires but before we relock.
     const auto pending = queue->find(thread);
     if (pending != queue->end()) {
         queue->erase(pending);
-        return SCE_KERNEL_ERROR_WAIT_CANCEL;
+        if (!timed_out)
+            return SCE_KERNEL_ERROR_WAIT_CANCEL;
+
+        *timeout = 0;
+        thread_lock.lock();
+        // exit_delete may already have set us running while we relocked.
+        if (thread->status == ThreadStatus::wait)
+            thread->update_status(ThreadStatus::run, ThreadStatus::wait);
+        thread_lock.unlock();
+        return RET_ERROR(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+    }
+    if (timeout) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        *timeout = elapsed >= *timeout ? 0 : *timeout - static_cast<uint32_t>(elapsed);
     }
     return SCE_KERNEL_OK;
 }
@@ -407,6 +418,11 @@ static void set_simple_event(SimpleEvent &event, SceUInt32 pattern, SceUInt64 us
         const auto waiting_pattern = waiting_thread_data.pattern;
 
         if (event.pattern & waiting_pattern) {
+            const std::lock_guard<std::mutex> waiting_thread_lock(waiting_thread->mutex);
+            if (skip_cancelled_waiter(waiting_thread_data)) {
+                event.waiting_threads->erase(it++);
+                continue;
+            }
             if (waiting_thread_data.result_pattern)
                 *waiting_thread_data.result_pattern = new_pattern;
 
@@ -416,8 +432,6 @@ static void set_simple_event(SimpleEvent &event, SceUInt32 pattern, SceUInt64 us
             if (event.auto_reset)
                 // all common bit are zeroed
                 event.pattern &= ~waiting_pattern;
-
-            const std::lock_guard<std::mutex> waiting_thread_lock(waiting_thread->mutex);
 
             waiting_thread->update_status(ThreadStatus::run, ThreadStatus::wait);
 
@@ -512,7 +526,7 @@ SceInt32 simple_event_close(KernelState &kernel, const char *export_name, SceUID
     }
 
     event->deleted = true;
-    wake_waiters_with_error(kernel, *event->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
+    wake_waiters_with_error(*event->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
     return SCE_KERNEL_OK;
 }
 
@@ -572,6 +586,11 @@ static void set_timer_event(Timer &timer, SceUInt32 pattern, SceUInt64 user_data
             ++it;
             continue;
         }
+        const std::lock_guard<std::mutex> thread_lock(data.thread->mutex);
+        if (skip_cancelled_waiter(data)) {
+            timer.waiting_threads->erase(it++);
+            continue;
+        }
         if (data.result_pattern)
             *data.result_pattern = timer_pattern(timer);
         if (data.user_data)
@@ -581,7 +600,6 @@ static void set_timer_event(Timer &timer, SceUInt32 pattern, SceUInt64 user_data
             if (matched & SCE_KERNEL_EVENT_TIMER)
                 timer.event_set = false;
         }
-        const std::lock_guard<std::mutex> thread_lock(data.thread->mutex);
         data.thread->update_status(ThreadStatus::run);
         timer.waiting_threads->erase(it++);
     }
@@ -629,7 +647,7 @@ SceInt32 timer_close(KernelState &kernel, const char *export_name, SceUID thread
         timer->deleted = true;
         timer->is_started = false;
         timer->next_event = std::numeric_limits<uint64_t>::max();
-        wake_waiters_with_error(kernel, *timer->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
+        wake_waiters_with_error(*timer->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
         timer->condvar.notify_all();
     }
     return SCE_KERNEL_OK;
@@ -771,9 +789,20 @@ SceInt32 timer_waitorpoll(KernelState &kernel, const char *export_name, SceUID t
                 break;
             }
         }
-        if (first && (timer->event_set || fire(true))) {
-            timer->waiting_threads->erase(queued);
-            break;
+        if (first && (timer->event_set || current_time >= timer->next_event)) {
+            std::unique_lock<std::mutex> thread_lock(thread->mutex);
+            if (thread->status != ThreadStatus::wait) {
+                timer->waiting_threads->erase(queued);
+                thread_lock.unlock();
+                timer->condvar.notify_all();
+                return SCE_KERNEL_ERROR_WAIT_CANCEL;
+            }
+            if (timer->event_set || fire(true)) {
+                timer->waiting_threads->erase(queued);
+                thread->update_status(ThreadStatus::run, ThreadStatus::wait);
+                thread_lock.unlock();
+                break;
+            }
         }
         if (first && timer->next_event != std::numeric_limits<uint64_t>::max())
             timer->condvar.wait_for(lock, std::chrono::microseconds(timer->next_event - current_time));
@@ -781,7 +810,6 @@ SceInt32 timer_waitorpoll(KernelState &kernel, const char *export_name, SceUID t
             timer->condvar.wait(lock);
     }
 
-    thread->update_status(ThreadStatus::run, ThreadStatus::wait);
     report(SCE_KERNEL_EVENT_TIMER);
     if (!auto_reset && timer->is_pulse)
         timer->event_set = false;
@@ -1077,14 +1105,12 @@ SceUID mutex_open(KernelState &kernel, const char *export_name, const char *pNam
 
 inline static void mutex_release_locked(KernelState &kernel, Mutex &mutex, int unlock_count);
 
-inline static int mutex_lock_impl(KernelState &kernel, MemState &mem, const char *export_name, SceUID thread_id, int lock_count, MutexPtr &mutex, SyncWeight weight, SceUInt *timeout, bool only_try, SceUID relock_cond = 0) {
+inline static int mutex_lock_impl(KernelState &kernel, MemState &mem, const char *export_name, SceUID thread_id, const ThreadStatePtr &thread, int lock_count, MutexPtr &mutex, SyncWeight weight, SceUInt *timeout, bool only_try, SceUID relock_cond = 0) {
     if (LOG_SYNC_PRIMITIVES) {
         LOG_DEBUG("{}: uid: {} thread_id: {} name: \"{}\" attr: {} lock_count: {} timeout: {} waiting_threads: {}",
             export_name, mutex->uid, thread_id, mutex->name, mutex->attr, mutex->lock_count, timeout ? *timeout : 0,
             mutex->waiting_threads->size());
     }
-
-    const ThreadStatePtr thread = kernel.get_thread(thread_id);
 
     std::unique_lock<std::mutex> mutex_lock(mutex->mutex);
     if (mutex->deleted)
@@ -1195,20 +1221,22 @@ int mutex_lock(KernelState &kernel, MemState &mem, const char *export_name, SceU
     assert(mutexid >= 0);
 
     MutexPtr mutex;
-    if (auto error = find_mutex(mutex, nullptr, kernel, export_name, mutexid, weight))
+    ThreadStatePtr thread;
+    if (auto error = find_mutex(mutex, kernel, export_name, mutexid, weight, &thread, thread_id))
         return error;
 
-    return mutex_lock_impl(kernel, mem, export_name, thread_id, lock_count, mutex, weight, timeout, false);
+    return mutex_lock_impl(kernel, mem, export_name, thread_id, thread, lock_count, mutex, weight, timeout, false);
 }
 
 int mutex_try_lock(KernelState &kernel, MemState &mem, const char *export_name, SceUID thread_id, SceUID mutexid, int lock_count, SyncWeight weight) {
     assert(mutexid >= 0);
 
     MutexPtr mutex;
-    if (auto error = find_mutex(mutex, nullptr, kernel, export_name, mutexid, weight))
+    ThreadStatePtr thread;
+    if (auto error = find_mutex(mutex, kernel, export_name, mutexid, weight, &thread, thread_id))
         return error;
 
-    return mutex_lock_impl(kernel, mem, export_name, thread_id, lock_count, mutex, weight, nullptr, true);
+    return mutex_lock_impl(kernel, mem, export_name, thread_id, thread, lock_count, mutex, weight, nullptr, true);
 }
 
 // The caller holds mutex.mutex and an InlineMutexAccessGuard, and has checked
@@ -1225,11 +1253,7 @@ inline static void mutex_release_locked(KernelState &kernel, Mutex &mutex, int u
             const auto waiting_lock_count = waiting_thread_data.lock_count;
 
             const std::lock_guard<std::mutex> waiting_thread_lock(waiting_thread->mutex);
-            // Deletion wakes a parked waiter before its HLE continuation
-            // unlinks itself. Skip it and keep searching: ownership must
-            // never be handed to a cancelled waiter, nor lost behind it.
-            if (kernel.execution_host && waiting_thread->status != ThreadStatus::wait) {
-                *waiting_thread_data.wake_error = SCE_KERNEL_ERROR_WAIT_CANCEL;
+            if (skip_cancelled_waiter(waiting_thread_data)) {
                 mutex.waiting_threads->pop();
                 continue;
             }
@@ -1247,9 +1271,7 @@ inline static void mutex_release_locked(KernelState &kernel, Mutex &mutex, int u
 
 // Error order of SceKernelThreadMgr 3.74 ksceKernelUnlockMutex (0x8100e5dc)
 // and SceLibKernel sceKernelUnlockLwMutex (0x81000436): count, owner, underflow.
-inline static int mutex_unlock_impl(KernelState &kernel, const char *export_name, SceUID thread_id, int unlock_count, MutexPtr &mutex, SyncWeight weight) {
-    const ThreadStatePtr current_thread = kernel.get_thread(thread_id);
-
+inline static int mutex_unlock_impl(KernelState &kernel, const char *export_name, const ThreadStatePtr &current_thread, int unlock_count, MutexPtr &mutex, SyncWeight weight) {
     const std::lock_guard<std::mutex> mutex_lock(mutex->mutex);
     if (mutex->deleted)
         return unknown_mutex_id(export_name, weight);
@@ -1271,7 +1293,8 @@ int mutex_unlock(KernelState &kernel, const char *export_name, SceUID thread_id,
     assert(mutexid >= 0);
 
     MutexPtr mutex;
-    if (auto error = find_mutex(mutex, nullptr, kernel, export_name, mutexid, weight))
+    ThreadStatePtr thread;
+    if (auto error = find_mutex(mutex, kernel, export_name, mutexid, weight, &thread, thread_id))
         return error;
 
     if (LOG_SYNC_PRIMITIVES) {
@@ -1280,17 +1303,14 @@ int mutex_unlock(KernelState &kernel, const char *export_name, SceUID thread_id,
             mutex->waiting_threads->size());
     }
 
-    const int result = mutex_unlock_impl(kernel, export_name, thread_id, unlock_count, mutex, weight);
+    const int result = mutex_unlock_impl(kernel, export_name, thread, unlock_count, mutex, weight);
     if (result == SCE_KERNEL_OK && kernel.execution_host && weight == SyncWeight::Light) {
         // The unlock API has no MemState argument. The calling CPU belongs to
         // this runtime's memory. No swap occurs during unlock or notification.
-        const auto thread = kernel.get_thread(thread_id);
-        if (thread) {
-            const std::lock_guard<std::mutex> lock(mutex->mutex);
-            auto *work = mutex->workarea.get(*thread->cpu->mem);
-            work->lockCount = mutex->lock_count;
-            work->owner = mutex->owner ? static_cast<uint32_t>(mutex->owner->id) : static_cast<uint32_t>(-1);
-        }
+        const std::lock_guard<std::mutex> lock(mutex->mutex);
+        auto *work = mutex->workarea.get(*thread->cpu->mem);
+        work->lockCount = mutex->lock_count;
+        work->owner = mutex->owner ? static_cast<uint32_t>(mutex->owner->id) : static_cast<uint32_t>(-1);
     }
     return result;
 }
@@ -1335,12 +1355,12 @@ int mutex_close(KernelState &kernel, const char *export_name, SceUID thread_id, 
         const std::lock_guard<std::mutex> condvar_lock(condvar->mutex);
         if (condvar->associated_mutex != mutex)
             continue;
-        wake_waiters_with_error(kernel, *condvar->waiting_threads, cond_error);
+        wake_waiters_with_error(*condvar->waiting_threads, cond_error);
         condvar->associated_mutex.reset();
     }
     {
         const std::lock_guard<std::mutex> mutex_lock(mutex->mutex);
-        wake_waiters_with_error(kernel, *mutex->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
+        wake_waiters_with_error(*mutex->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
     }
     if (weight == SyncWeight::Light) {
         const std::lock_guard<std::mutex> kernel_guard(kernel.mutex);
@@ -1356,7 +1376,7 @@ int mutex_cancel(KernelState &kernel, const char *export_name, SceUID thread_id,
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
 
     MutexPtr mutex;
-    if (auto error = find_mutex(mutex, nullptr, kernel, export_name, mutexid, SyncWeight::Heavy))
+    if (auto error = find_mutex(mutex, kernel, export_name, mutexid, SyncWeight::Heavy))
         return error;
 
     const std::lock_guard<std::mutex> mutex_lock(mutex->mutex);
@@ -1380,7 +1400,7 @@ int mutex_cancel(KernelState &kernel, const char *export_name, SceUID thread_id,
     // the caller owns it with the new count, if any.
     set_mutex_owner(*mutex, nullptr);
     mutex->lock_count = 0;
-    const SceUInt32 woken = wake_waiters_with_error(kernel, *mutex->waiting_threads, SCE_KERNEL_ERROR_WAIT_CANCEL);
+    const SceUInt32 woken = wake_waiters_with_error(*mutex->waiting_threads, SCE_KERNEL_ERROR_WAIT_CANCEL);
     if (new_count > 0) {
         set_mutex_owner(*mutex, thread);
         mutex->lock_count = new_count;
@@ -1394,8 +1414,7 @@ MutexPtr mutex_get(KernelState &kernel, const char *export_name, SceUID thread_i
     assert(mutexid >= 0);
 
     MutexPtr mutex;
-    MutexPtrs *mutexes;
-    if (auto error = find_mutex(mutex, &mutexes, kernel, export_name, mutexid, weight))
+    if (auto error = find_mutex(mutex, kernel, export_name, mutexid, weight))
         return nullptr;
 
     if (LOG_SYNC_PRIMITIVES) {
@@ -1532,7 +1551,7 @@ SceInt32 rwlock_unlock(KernelState &kernel, MemState &mem, const char *export_na
 
     if (!rwlock->waiting_threads->empty()) {
         for (auto it = rwlock->waiting_threads->begin(); it != rwlock->waiting_threads->end();) {
-            const auto &waiting_thread_data = *it;
+            const auto waiting_thread_data = *it;
             const auto waiting_thread = waiting_thread_data.thread;
             const auto waiting_is_write = waiting_thread_data.is_write;
 
@@ -1542,11 +1561,10 @@ SceInt32 rwlock_unlock(KernelState &kernel, MemState &mem, const char *export_na
                 continue;
             }
 
-            auto old_it = it;
-            ++it;
-            rwlock->waiting_threads->erase(old_it);
-
             const std::lock_guard<std::mutex> waiting_thread_lock(waiting_thread->mutex);
+            rwlock->waiting_threads->erase(it++);
+            if (skip_cancelled_waiter(waiting_thread_data))
+                continue;
             waiting_thread->update_status(ThreadStatus::run, ThreadStatus::wait);
             rwlock->owners.emplace(waiting_thread, 1);
 
@@ -1581,7 +1599,7 @@ SceInt32 rwlock_close(KernelState &kernel, const char *export_name, SceUID threa
 
     const std::lock_guard<std::mutex> rwlock_lock(rwlock->mutex);
     rwlock->deleted = true;
-    wake_waiters_with_error(kernel, *rwlock->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
+    wake_waiters_with_error(*rwlock->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
     return SCE_KERNEL_OK;
 }
 
@@ -1705,17 +1723,13 @@ int semaphore_signal(KernelState &kernel, const char *export_name, SceUID thread
         const auto waiting_thread = waiting_thread_data.thread;
         const auto waiting_signal_count = waiting_thread_data.signal;
 
-        // A deletion can wake a browser waiter before its continuation gets a
-        // dispatch to unlink itself. Do not consume a permit or assert wait.
-        if (kernel.execution_host && waiting_thread->status != ThreadStatus::wait) {
-            *waiting_thread_data.wake_error = SCE_KERNEL_ERROR_WAIT_CANCEL;
+        const std::lock_guard<std::mutex> waiting_thread_lock(waiting_thread->mutex);
+        if (skip_cancelled_waiter(waiting_thread_data)) {
             semaphore->waiting_threads->pop();
             continue;
         }
         if (semaphore->val < waiting_signal_count)
             break;
-
-        const std::unique_lock<std::mutex> waiting_thread_lock(waiting_thread->mutex);
 
         waiting_thread->update_status(ThreadStatus::run, ThreadStatus::wait);
 
@@ -1742,7 +1756,7 @@ int semaphore_close(KernelState &kernel, const char *export_name, SceUID thread_
 
     const std::lock_guard<std::mutex> semaphore_lock(semaphore->mutex);
     semaphore->deleted = true;
-    wake_waiters_with_error(kernel, *semaphore->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
+    wake_waiters_with_error(*semaphore->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
     return SCE_KERNEL_OK;
 }
 
@@ -1768,7 +1782,7 @@ int semaphore_cancel(KernelState &kernel, const char *export_name, SceUID thread
     // the maximum before waking anyone; a negative count restores the initial one.
     if (setCount > semaphore->max)
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_COUNT);
-    const SceUInt32 nb_threads = wake_waiters_with_error(kernel, *semaphore->waiting_threads, SCE_KERNEL_ERROR_WAIT_CANCEL);
+    const SceUInt32 nb_threads = wake_waiters_with_error(*semaphore->waiting_threads, SCE_KERNEL_ERROR_WAIT_CANCEL);
 
     if (setCount < 0) {
         semaphore->val = semaphore->init_val;
@@ -1789,7 +1803,7 @@ SceUID condvar_create(SceUID *uid_out, KernelState &kernel, const char *export_n
         return RET_ERROR(SCE_KERNEL_ERROR_UID_NAME_TOO_LONG);
     }
     MutexPtr assoc_mutex;
-    if (auto error = find_mutex(assoc_mutex, nullptr, kernel, export_name, assoc_mutexid, weight))
+    if (auto error = find_mutex(assoc_mutex, kernel, export_name, assoc_mutexid, weight))
         return error;
 
     const SceUID uid = kernel.get_next_uid();
@@ -1863,7 +1877,7 @@ int condvar_wait(KernelState &kernel, MemState &mem, const char *export_name, Sc
     MutexPtr mutex = condvar->associated_mutex;
     if (!mutex)
         return unknown_mutex_id(export_name, weight);
-    if (auto error = mutex_unlock_impl(kernel, export_name, thread_id, 1, mutex, weight))
+    if (auto error = mutex_unlock_impl(kernel, export_name, thread, 1, mutex, weight))
         return error;
     if (kernel.execution_host && light) {
         // The inline fast paths compare this mirror with the kernel object;
@@ -1904,23 +1918,18 @@ int condvar_wait(KernelState &kernel, MemState &mem, const char *export_name, Sc
         return res;
     condition_variable_lock.unlock();
 
-    const int relock = mutex_lock_impl(kernel, mem, export_name, thread_id, 1, mutex, weight, nullptr, false, condvar->uid);
+    const int relock = mutex_lock_impl(kernel, mem, export_name, thread_id, thread, 1, mutex, weight, nullptr, false, condvar->uid);
     if (relock == SCE_KERNEL_ERROR_WAIT_DELETE)
         return light ? SCE_KERNEL_ERROR_WAIT_DELETE_LW_MUTEX : SCE_KERNEL_ERROR_WAIT_DELETE_MUTEX;
     return relock < 0 ? relock : res;
 }
 
-// Pops `data` from the front of `waiting_threads` and wakes it. Under the
-// browser host a waiter already woken by its own deletion unlinks itself
-// later: it is dropped and reported as not woken.
-static bool wake_condvar_waiter(KernelState &kernel, ThreadDataQueue<WaitingThreadData> &waiting_threads, ThreadDataQueueInterator<WaitingThreadData> it) {
+static bool wake_condvar_waiter(ThreadDataQueue<WaitingThreadData> &waiting_threads, ThreadDataQueueInterator<WaitingThreadData> it) {
     const auto data = *it;
     const std::lock_guard<std::mutex> waiting_thread_lock(data.thread->mutex);
     waiting_threads.erase(it);
-    if (kernel.execution_host && data.thread->status != ThreadStatus::wait) {
-        *data.wake_error = SCE_KERNEL_ERROR_WAIT_CANCEL;
+    if (skip_cancelled_waiter(data))
         return false;
-    }
     data.thread->update_status(ThreadStatus::run, ThreadStatus::wait);
     return true;
 }
@@ -1969,14 +1978,14 @@ int condvar_signal(KernelState &kernel, MemState &mem, const char *export_name, 
 
     if (target_type == Condvar::SignalTarget::Type::Specific) {
         const auto it = waiting_threads.find(target);
-        if (it == waiting_threads.end() || !wake_condvar_waiter(kernel, waiting_threads, it))
+        if (it == waiting_threads.end() || !wake_condvar_waiter(waiting_threads, it))
             return legacy_signal_to(kernel) ? -1 : RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_THREAD_ID);
         return SCE_KERNEL_OK;
     }
 
     // Signal-one skips waiters that cannot be woken; the next one gets it.
     while (!waiting_threads.empty()) {
-        if (wake_condvar_waiter(kernel, waiting_threads, waiting_threads.begin())
+        if (wake_condvar_waiter(waiting_threads, waiting_threads.begin())
             && target_type == Condvar::SignalTarget::Type::Any)
             break;
     }
@@ -2032,13 +2041,13 @@ int condvar_delete(KernelState &kernel, const char *export_name, SceUID thread_i
             for (const auto &data : relocking) {
                 const std::lock_guard<std::mutex> thread_lock(data.thread->mutex);
                 mutex->waiting_threads->erase(mutex->waiting_threads->find(data.thread));
-                const bool cancelled = kernel.execution_host && data.thread->status != ThreadStatus::wait;
-                *data.wake_error = cancelled ? SCE_KERNEL_ERROR_WAIT_CANCEL : error;
-                if (!cancelled)
-                    data.thread->update_status(ThreadStatus::run);
+                if (skip_cancelled_waiter(data))
+                    continue;
+                *data.wake_error = error;
+                data.thread->update_status(ThreadStatus::run);
             }
         }
-        wake_waiters_with_error(kernel, *condvar->waiting_threads, error);
+        wake_waiters_with_error(*condvar->waiting_threads, error);
     }
     return SCE_KERNEL_OK;
 }
@@ -2223,10 +2232,8 @@ SceInt32 eventflag_set(KernelState &kernel, const char *export_name, SceUID thre
         const auto waiting_thread = waiting_thread_data.thread;
         const auto waiting_flags = waiting_thread_data.flags;
 
-        // A deleted browser waiter unlinks itself later; it must neither be
-        // woken again nor consume (clear) the flags.
-        if (kernel.execution_host && waiting_thread->status != ThreadStatus::wait) {
-            *waiting_thread_data.wake_error = SCE_KERNEL_ERROR_WAIT_CANCEL;
+        const std::lock_guard<std::mutex> waiting_thread_lock(waiting_thread->mutex);
+        if (skip_cancelled_waiter(waiting_thread_data)) {
             event->waiting_threads->erase(it++);
             continue;
         }
@@ -2250,8 +2257,6 @@ SceInt32 eventflag_set(KernelState &kernel, const char *export_name, SceUID thre
             if (waiting_thread_data.wait & SCE_EVENT_WAITCLEAR_PAT) {
                 event->flags &= ~waiting_flags;
             }
-
-            const std::lock_guard<std::mutex> waiting_thread_lock(waiting_thread->mutex);
 
             waiting_thread->update_status(ThreadStatus::run, ThreadStatus::wait);
 
@@ -2284,16 +2289,15 @@ SceInt32 eventflag_cancel(KernelState &kernel, const char *export_name, SceUID t
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_EVF_ID);
 
     while (!event->waiting_threads->empty()) {
-        const auto &waiting_thread_data = *event->waiting_threads->begin();
+        const auto waiting_thread_data = *event->waiting_threads->begin();
         const auto waiting_thread = waiting_thread_data.thread;
 
         const std::lock_guard<std::mutex> waiting_thread_lock(waiting_thread->mutex);
 
-        *waiting_thread_data.wake_error = SCE_KERNEL_ERROR_WAIT_CANCEL;
-        event->waiting_threads->erase(event->waiting_threads->begin());
-        // A deleted browser waiter is no longer waiting: not counted.
-        if (kernel.execution_host && waiting_thread->status != ThreadStatus::wait)
+        event->waiting_threads->pop();
+        if (skip_cancelled_waiter(waiting_thread_data))
             continue;
+        *waiting_thread_data.wake_error = SCE_KERNEL_ERROR_WAIT_CANCEL;
         if (waiting_thread_data.outBits)
             *waiting_thread_data.outBits = pattern;
 
@@ -2325,7 +2329,7 @@ int eventflag_close(KernelState &kernel, const char *export_name, SceUID thread_
     // The last handle destroys the flag.
     const std::lock_guard<std::mutex> event_lock(event->mutex);
     event->deleted = true;
-    wake_waiters_with_error(kernel, *event->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
+    wake_waiters_with_error(*event->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
     return SCE_KERNEL_OK;
 }
 
@@ -2370,6 +2374,42 @@ SceUID msgpipe_open(KernelState &kernel, const char *export_name, const char *pN
     return open_handle(kernel, export_name, kernel.msgpipes, pName, NameLookup::Class);
 }
 
+static void wake_msgpipe_waiter(ThreadDataQueue<WaitingThreadData> &queue, size_t available) {
+    if (queue.empty())
+        return;
+    for (auto it = queue.begin(); it != queue.end(); ++it) {
+        const auto data = *it;
+        if (data.mp.request_size > available)
+            continue;
+        const std::lock_guard thread_lock(data.thread->mutex);
+        if (skip_cancelled_waiter(data))
+            continue;
+        queue.erase(it);
+        data.thread->update_status(ThreadStatus::run, ThreadStatus::wait);
+        break;
+    }
+}
+
+static int wait_msgpipe(KernelState &kernel, const char *export_name, const ThreadStatePtr &thread,
+    MsgPipe &pipe, std::unique_lock<std::mutex> &pipe_lock, WaitingThreadQueuePtr &queue,
+    SceSize required, SceUInt32 *timeout) {
+    WaitingThreadData data;
+    data.thread = thread;
+    data.priority = thread->priority;
+    data.mp.request_size = required;
+    std::unique_lock thread_lock(thread->mutex);
+    thread->update_status(ThreadStatus::wait, ThreadStatus::run);
+    const auto it = queue->push(data);
+    thread_lock.unlock();
+
+    const int result = handle_timeout(kernel, thread, thread_lock, pipe_lock, queue, it, export_name, timeout);
+    if (pipe.deleted)
+        return SCE_KERNEL_ERROR_WAIT_DELETE;
+    if (thread->is_delete_requested())
+        return SCE_KERNEL_ERROR_WAIT_CANCEL;
+    return result;
+}
+
 SceSize msgpipe_recv(KernelState &kernel, const char *export_name, SceUID thread_id, SceUID msgPipeId, SceUInt32 waitMode, void *pRecvBuf, SceSize recvSize, SceUInt32 *pTimeout) {
     assert(msgPipeId >= 0);
 
@@ -2400,89 +2440,27 @@ SceSize msgpipe_recv(KernelState &kernel, const char *export_name, SceUID thread
 
     const ThreadStatePtr thread = kernel.get_thread(thread_id);
     std::unique_lock msgpipe_lock(msgpipe->mutex);
-    // check in case of delete happens while waiting (un)lock
-    if (msgpipe->beingDeleted) {
+    if (msgpipe->deleted)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
-    }
 
-    const auto wakeup_senders = [&] {
-        if (!msgpipe->senders->empty()) {
-            for (auto it = msgpipe->senders->begin(); it != msgpipe->senders->end(); ++it) {
-                auto threadInfo = (*it);
-                if (threadInfo.mp.request_size <= msgpipe->data_buffer.Free()) { // Found a thread we can service
-                    threadInfo.thread->status = ThreadStatus::run;
-                    threadInfo.thread->status_cond.notify_one();
-
-                    msgpipe->senders->erase(it); // Erase other thread's info - done here to avoid race
-                    break; // Should we try to signal other threads, too?
-                }
-            }
-        }
-    };
-
-    std::size_t availableSize = msgpipe->data_buffer.Used();
-    if ((availableSize >= recvSize) || (ASAP && availableSize >= 1)) { // Copy out and return.
-        SceSize copied_size = (SceSize)copyOut();
-        wakeup_senders();
-        return copied_size;
-    } else if (waitMode & SCE_KERNEL_MSG_PIPE_MODE_DONT_WAIT) {
-        return 0;
-    } else { // sleep until we can insert
+    const SceSize required = ASAP && recvSize ? 1 : recvSize;
+    if (msgpipe->data_buffer.Used() < required) {
+        if (waitMode & SCE_KERNEL_MSG_PIPE_MODE_DONT_WAIT)
+            return 0;
         if (kernel.execution_host)
             return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
-        WaitingThreadData wait_data;
-        wait_data.thread = thread;
-        wait_data.priority = thread->priority;
-        wait_data.mp.request_size = (ASAP) ? 1 : recvSize; // If ASAP, we can read as low as 1 byte
-
-        msgpipe->receivers->push(wait_data);
-
-        std::unique_lock thread_lock(thread->mutex); // Lock thread - needed for condition variable
-        thread->update_status(ThreadStatus::wait, ThreadStatus::run); // Mark ourselves as sleeping
-
-        const auto finish = [&] {
-            thread->update_status(ThreadStatus::run); // Wake up
-
-            SceSize readSize = (SceSize)copyOut();
-            // msgpipe->receivers->erase(wait_data); //we've already been erased by the sender
-            wakeup_senders();
-            return readSize;
-        };
-
-        if (!pTimeout) { // No timeout - loop forever until we can fill the buffer
-            do {
-                // FIXME sleep on SimpleEvent
-                msgpipe_lock.unlock(); // Unlock message pipe object, else we'll deadlock
-                thread->status_cond.wait(thread_lock, [&] {
-                    return thread->status == ThreadStatus::run;
-                });
-                if (msgpipe->beingDeleted) { // if beingDeleted then message pipe is locked, so we can't lock again
-                    std::atomic_fetch_add(&msgpipe->remainingThreads, static_cast<size_t>(-1));
-                    return SCE_KERNEL_ERROR_WAIT_DELETE;
-                }
-                msgpipe_lock.lock(); // Lock message pipe again
-                availableSize = msgpipe->data_buffer.Used();
-            } while (!((availableSize >= recvSize) || (ASAP && (availableSize > 0))));
-
-            return finish();
-        } else { // There's a timeout - wait until we can fill buffer or timeout
-            msgpipe_lock.unlock(); // Unlock message pipe object, else we'll deadlock
-            auto status = thread->status_cond.wait_for(thread_lock, std::chrono::microseconds{ *pTimeout }, [&] {
-                return thread->status == ThreadStatus::run;
-            });
-            if (msgpipe->beingDeleted) {
-                std::atomic_fetch_add(&msgpipe->remainingThreads, static_cast<size_t>(-1));
-                return SCE_KERNEL_ERROR_WAIT_DELETE;
-            }
-
-            if (!status) { // Timed out and buffer hasn't been touched
-                thread->update_status(ThreadStatus::run, ThreadStatus::wait);
-                return RET_ERROR(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
-            }
-            msgpipe_lock.lock(); // Lock message pipe again
-            return finish();
-        }
+        SceUInt32 remaining = pTimeout ? *pTimeout : 0;
+        do {
+            if (const int error = wait_msgpipe(kernel, export_name, thread, *msgpipe, msgpipe_lock,
+                    msgpipe->receivers, required, pTimeout ? &remaining : nullptr))
+                return error;
+        } while (msgpipe->data_buffer.Used() < required);
     }
+
+    const SceSize copied_size = copyOut();
+    wake_msgpipe_waiter(*msgpipe->senders, msgpipe->data_buffer.Free());
+    wake_msgpipe_waiter(*msgpipe->receivers, msgpipe->data_buffer.Used());
+    return copied_size;
 }
 
 // FIXME this should be SendVector!
@@ -2506,93 +2484,29 @@ SceSize msgpipe_send(KernelState &kernel, const char *export_name, SceUID thread
     if (sendSize > msgpipe->data_buffer.Capacity())
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_SIZE);
 
-    const auto wakeup_receivers = [&] { // TODO is this correct?
-        if (!msgpipe->receivers->empty()) {
-            for (auto it = msgpipe->receivers->begin(); it != msgpipe->receivers->end(); ++it) {
-                if ((*it).mp.request_size <= msgpipe->data_buffer.Used()) { // Found a thread we can service
-                    (*it).thread->update_status(ThreadStatus::run, ThreadStatus::wait);
-
-                    msgpipe->receivers->erase(it); // Erase other thread's info - done here to avoid race
-                    break; // Should we try to signal other threads, too?
-                }
-            }
-        }
-    };
-
     const ThreadStatePtr thread = kernel.get_thread(thread_id);
     std::unique_lock<std::mutex> msgpipe_lock(msgpipe->mutex);
-    // check in case of delete happens while waiting (un)lock
-    if (msgpipe->beingDeleted) {
+    if (msgpipe->deleted)
         return RET_ERROR(SCE_KERNEL_ERROR_UNKNOWN_MSG_PIPE_ID);
-    }
 
-    // If ASAP and there's at least 1 free byte, or FULL and there's enough space, copy and return directly.
-    std::size_t freeSize = msgpipe->data_buffer.Free();
-    if ((freeSize >= sendSize) || (ASAP && (freeSize >= 1))) {
-        SceSize copied_size = (SceSize)msgpipe->data_buffer.Insert(pSendBuf, sendSize);
-
-        wakeup_receivers();
-
-        return copied_size;
-    } else if (waitMode & SCE_KERNEL_MSG_PIPE_MODE_DONT_WAIT) {
-        return 0;
-    } else { // Go to sleep until there's more space
+    const SceSize required = ASAP && sendSize ? 1 : sendSize;
+    if (msgpipe->data_buffer.Free() < required) {
+        if (waitMode & SCE_KERNEL_MSG_PIPE_MODE_DONT_WAIT)
+            return 0;
         if (kernel.execution_host)
             return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_CONTEXT);
-        WaitingThreadData wait_data;
-        wait_data.thread = thread;
-        wait_data.priority = thread->priority;
-        wait_data.mp.request_size = (ASAP) ? 1 : sendSize; // If ASAP, we can insert as low as 1 byte
-
-        msgpipe->senders->push(wait_data);
-
-        std::unique_lock thread_lock(thread->mutex); // Lock thread - needed for condition variable
-        thread->update_status(ThreadStatus::wait, ThreadStatus::run); // Mark ourselves as sleeping
-
-        const auto finish = [&] {
-            thread->update_status(ThreadStatus::run); // Wake up
-
-            SceSize insertedSize = (SceSize)msgpipe->data_buffer.Insert(pSendBuf, sendSize);
-            // msgpipe->senders->erase(wait_data); //Don't erase ourselves - recv will do it
-            wakeup_receivers();
-            return (int)insertedSize;
-        };
-
-        if (!pTimeout) { // No timeout - loop forever until we can fill the buffer
-            do {
-                // FIXME sleep on SimpleEvent
-                msgpipe_lock.unlock(); // Unlock message pipe object, else we'll deadlock
-                thread->status_cond.wait(thread_lock, [&] {
-                    return thread->status == ThreadStatus::run;
-                });
-                if (msgpipe->beingDeleted) { // if beingDeleted then message pipe is locked, so we can't lock again
-                    std::atomic_fetch_add(&msgpipe->remainingThreads, static_cast<size_t>(-1));
-                    return SCE_KERNEL_ERROR_WAIT_DELETE;
-                }
-                msgpipe_lock.lock(); // Lock message pipe before read from data_buffer
-                freeSize = msgpipe->data_buffer.Free();
-            } while (!((freeSize >= sendSize) || (ASAP && (freeSize >= 1))));
-
-            // Message pipe is still locked here, so we can read from data_buffer in finish()
-            return finish();
-        } else { // There's a timeout - wait until we can fill buffer or timeout
-            msgpipe_lock.unlock(); // Unlock message pipe object, else we'll deadlock
-            auto status = thread->status_cond.wait_for(thread_lock, std::chrono::microseconds{ *pTimeout }, [&] {
-                return thread->status == ThreadStatus::run;
-            });
-            if (msgpipe->beingDeleted) {
-                std::atomic_fetch_add(&msgpipe->remainingThreads, static_cast<size_t>(-1));
-                return SCE_KERNEL_ERROR_WAIT_DELETE;
-            }
-
-            if (!status) { // Timed out and buffer hasn't been touched
-                thread->update_status(ThreadStatus::run, ThreadStatus::wait);
-                return RET_ERROR(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
-            }
-            msgpipe_lock.lock(); // Lock message pipe before read from data_buffer in finish()
-            return finish();
-        }
+        SceUInt32 remaining = pTimeout ? *pTimeout : 0;
+        do {
+            if (const int error = wait_msgpipe(kernel, export_name, thread, *msgpipe, msgpipe_lock,
+                    msgpipe->senders, required, pTimeout ? &remaining : nullptr))
+                return error;
+        } while (msgpipe->data_buffer.Free() < required);
     }
+
+    const SceSize copied_size = msgpipe->data_buffer.Insert(pSendBuf, sendSize);
+    wake_msgpipe_waiter(*msgpipe->receivers, msgpipe->data_buffer.Used());
+    wake_msgpipe_waiter(*msgpipe->senders, msgpipe->data_buffer.Free());
+    return copied_size;
 }
 
 SceInt32 msgpipe_close(KernelState &kernel, const char *export_name, SceUID thread_id, SceUID msgpipe_id, HandleClose how) {
@@ -2608,22 +2522,9 @@ SceInt32 msgpipe_close(KernelState &kernel, const char *export_name, SceUID thre
             export_name, msgpipe->uid, thread_id, msgpipe->name, msgpipe->attr);
     }
 
-    if (!msgpipe->receivers->empty() || !msgpipe->senders->empty()) {
-        const std::lock_guard<std::mutex> event_lock(msgpipe->mutex);
-        msgpipe->remainingThreads = (msgpipe->senders->size() + msgpipe->receivers->size());
-        msgpipe->beingDeleted = true;
-        std::atomic_thread_fence(std::memory_order_release);
-
-        // Wake up every thread
-        for (auto it : *msgpipe->senders) {
-            it.thread->update_status(ThreadStatus::run, ThreadStatus::wait);
-        }
-        for (auto it : *msgpipe->receivers) {
-            it.thread->update_status(ThreadStatus::run, ThreadStatus::wait);
-        }
-        while (std::atomic_load(&msgpipe->remainingThreads) != 0) // FIXME busy loop bad
-            std::this_thread::yield();
-    }
-
+    const std::lock_guard pipe_lock(msgpipe->mutex);
+    msgpipe->deleted = true;
+    wake_waiters_with_error(*msgpipe->senders, SCE_KERNEL_ERROR_WAIT_DELETE);
+    wake_waiters_with_error(*msgpipe->receivers, SCE_KERNEL_ERROR_WAIT_DELETE);
     return SCE_KERNEL_OK;
 }

@@ -120,7 +120,8 @@ void advance_vblank(EmuEnvState &emuenv) {
         // no longer in vblank_wait_infos).
         const std::lock_guard<std::mutex> thread_guard(target_wait->mutex);
 #endif
-        target_wait->update_status(ThreadStatus::run);
+        if (target_wait->status == ThreadStatus::wait)
+            target_wait->update_status(ThreadStatus::run, ThreadStatus::wait);
     }
     for (const SceUID owner : notified)
         wake_callback_wait(emuenv.kernel, owner);
@@ -215,10 +216,12 @@ void wait_vblank(EmuEnvState &emuenv, const ThreadStatePtr &wait_thread, const u
         {
             const std::lock_guard<std::mutex> guard(display.mutex);
 
-            if (target_vcount <= display.vblank_count)
+            if (target_vcount <= display.vblank_count || display.abort.load())
                 return;
 
             wait_thread->update_status(ThreadStatus::wait);
+            if (wait_thread->status != ThreadStatus::wait)
+                return;
             display.vblank_wait_infos.push_back({ wait_thread, target_vcount });
         }
 

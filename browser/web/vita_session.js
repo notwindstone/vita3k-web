@@ -21,8 +21,10 @@ const mib = (bytes) => (bytes / 1048576).toFixed(1);
 const siteUrl = (path) => new URL(path, import.meta.url).href;
 
 // Worker options a session passes through from its settings (worker.js).
+const diagnosticOptions = ['gxmTrace', 'gxmTraceLines', 'nullGpu'];
 export const WORKER_OPTIONS = ['fpsHack', 'scale', 'surfaceSync', 'maxInFlight', 'cores', 'hleProfile', 'gles',
-  'readback', 'stampLru', 'writeObserver', 'regionCache', 'textureVerify', 'threads', 'asyncScene', 'hleIntrinsics', 'strictImports'];
+  'readback', 'stampLru', 'writeObserver', 'regionCache', 'textureVerify', 'threads', 'asyncScene', 'hleIntrinsics', 'strictImports',
+  ...diagnosticOptions];
 
 // What to boot: the server's configuration (player-config.json) for a title,
 // or, on a static host ({"static": true}), what this browser holds.
@@ -277,8 +279,14 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
     const buildAot = settings.buildAot ?? (backend === 'jit' && !target.fromServer ? '1' : null);
     const workerParams = new URLSearchParams({ backend, memory, inlineMutex: String(settings.inlineMutex ?? '1') });
     if (buildAot !== null && buildAot !== undefined) workerParams.set('buildAot', String(buildAot));
-    for (const name of WORKER_OPTIONS)
-      if (settings[name] !== undefined && settings[name] !== null && settings[name] !== '') workerParams.set(name, String(settings[name]));
+    // The Vue settings panel omits diagnostic switches. Honor the page URL
+    // for those switches without persisting them in the user's settings.
+    const query = new URLSearchParams(globalThis.location?.search);
+    const route = new URLSearchParams(globalThis.location?.hash?.split('?')[1]);
+    for (const name of WORKER_OPTIONS) {
+      const value = settings[name] ?? (diagnosticOptions.includes(name) ? route.get(name) ?? query.get(name) : null);
+      if (value !== null && value !== '') workerParams.set(name, String(value));
+    }
     const current = worker = new Worker(siteUrl(`./worker.js?${workerParams}`), { type: 'module' });
     emit('started', { title: target.title, buildAot });
     worker.onerror = (event) => {

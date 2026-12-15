@@ -191,6 +191,7 @@ struct KernelState {
     CallbackPtrs callbacks;
 
     ThreadStatePtrs threads;
+    bool exiting = false; // Guarded by mutex with threads.
     void *jni_env;
     void *jni_activity;
 

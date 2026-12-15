@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "fp64.h"
 
+#include <array>
 #include <bit>
 #include <cmath>
 
@@ -246,21 +247,25 @@ FP64Result fp32_lane_estimate(uint32_t operation, uint32_t lane_a, uint32_t lane
 // functions above return, flags included; wasmjit_recip_tests.inc and
 // wasmjit_tofixed_tests.inc check them against Dynarmic called directly.
 
-// VRECPE: for a normal input, FPRecipEstimate depends only on the sign, the
-// exponent and the top 8 fraction bits (it scales the mantissa to 9 bits), so
-// results are memoized per bits >> 15 from the vendored implementation.
-// Zero, subnormal (flushed, IDC), infinity and NaN inputs call it directly.
+// Dynarmic::Common::RecipEstimate uses the midpoint of each 9-bit
+// significand bucket. Only the eight explicit fraction bits are stored.
 FP64Result recip_estimate_lane(uint32_t lane) noexcept {
+    static constexpr auto fractions = [] {
+        std::array<uint8_t, 256> table{};
+        for (uint32_t i = 0; i < table.size(); ++i) {
+            const uint32_t midpoint = 2 * (256 + i) + 1;
+            table[i] = static_cast<uint8_t>(((1u << 19) / midpoint + 1) / 2);
+        }
+        return table;
+    }();
+    // Re-biasing -(e + 1) gives 253 - exponent. Delegate tiny results
+    // and special inputs to FPRecipEstimate for FZ, DN and exception flags.
+    constexpr uint32_t reciprocal_bias = 2 * 127 - 1;
     const uint32_t exponent = (lane >> 23) & 0xff;
-    if (exponent == 0 || exponent == 0xff)
+    if (exponent == 0 || exponent >= reciprocal_bias)
         return fp32_lane_estimate(4, lane, 0);
-    static uint64_t memo[1u << 17]; // bits | flags << 32 | filled << 40
-    uint64_t &entry = memo[lane >> 15];
-    if (!(entry >> 40)) {
-        const FP64Result result = fp32_lane_estimate(4, lane, 0);
-        entry = (result.bits & 0xffffffffu) | uint64_t(result.flags) << 32 | uint64_t(1) << 40;
-    }
-    return {entry & 0xffffffffu, uint32_t(entry >> 32) & 0xff};
+    const uint32_t fraction = fractions[(lane >> 15) & 0xff];
+    return {(lane & 0x80000000u) | ((reciprocal_bias - exponent) << 23) | (fraction << 15), 0};
 }
 
 // VRECPS: 2.0 + (-a) * b fused, standard FPSCR (RN, FZ, DN). The product of

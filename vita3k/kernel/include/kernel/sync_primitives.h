@@ -220,9 +220,6 @@ struct MsgPipe : SyncPrimitive {
     WaitingThreadQueuePtr receivers;
     ByteRingBuffer data_buffer;
 
-    bool beingDeleted = false;
-    std::atomic<std::size_t> remainingThreads = { 0 };
-
     ~MsgPipe() override = default;
 };
 

@@ -94,7 +94,31 @@ struct ThreadState {
     bool in_callback_wait = false;
 
     CPUStatePtr cpu;
-    ThreadStatus status = ThreadStatus::dormant;
+    // Keep status and pending requests in one word. Some HLE paths publish
+    // status under a primitive's lock, so replacing it must preserve requests
+    // made concurrently under the thread mutex.
+    class Control {
+        friend struct ThreadState;
+        static constexpr uint32_t status_mask = 0xff;
+        static_assert(static_cast<uint32_t>(ThreadStatus::run) == 0);
+        std::atomic<uint32_t> control_flags{ static_cast<uint32_t>(ThreadStatus::dormant) };
+
+        bool set_status(ThreadStatus next) noexcept {
+            uint32_t old = control_flags.load(std::memory_order_relaxed);
+            do {
+                if (next == ThreadStatus::wait && (old & delete_requested))
+                    return false;
+            } while (!control_flags.compare_exchange_weak(old, (old & ~status_mask) | static_cast<uint32_t>(next),
+                std::memory_order_release, std::memory_order_relaxed));
+            return true;
+        }
+
+    public:
+        operator ThreadStatus() const noexcept {
+            return static_cast<ThreadStatus>(control_flags.load(std::memory_order_acquire) & status_mask);
+        }
+        void operator=(ThreadStatus next) noexcept { set_status(next); }
+    } status;
 
     ThreadSignal signal;
     std::vector<CallbackPtr> callbacks;
@@ -109,6 +133,7 @@ struct ThreadState {
     int start(SceSize arglen, const Ptr<void> argp, bool run_entry_callback = false);
     void exit(SceInt32 status);
     void exit_delete(bool exit = true);
+    bool is_delete_requested() const noexcept { return requested(delete_requested); }
 
     void update_status(ThreadStatus status, std::optional<ThreadStatus> expected = std::nullopt);
 
@@ -137,6 +162,7 @@ struct ThreadState {
     std::string log_stack_traceback() const;
 
 private:
+    int start_locked(SceSize arglen, Ptr<void> argp, bool run_entry_callback);
     void push_arguments(const std::vector<uint32_t> &args);
     void dispatch_abort(CPUState &cpu);
     void report_cpu_error();
@@ -152,14 +178,21 @@ private:
     void update_priority();
 
     CPUContext init_cpu_ctx;
-    // sceKernelExitThread (or top-level guest function return): park at dormant, thread reusable via start() / run_guest_function().
-    bool exit_requested = false;
-    // sceKernelExitDeleteThread (or external kill): will return from top-level run_loop(), then host thread joins.
-    bool delete_requested = false;
-    // Set by suspend(), consumed in run_loop() to transition to ThreadStatus::suspend.
-    bool suspend_requested = false;
-    // Single stepping mode.
-    bool single_stepping = false;
+    enum ControlFlag : uint32_t {
+        exit_requested = 1u << 8, // Park dormant for reuse.
+        delete_requested = 1u << 9, // Leave the top-level run_loop.
+        suspend_requested = 1u << 10,
+        single_stepping = 1u << 11,
+    };
+    bool requested(uint32_t flags) const noexcept {
+        return (status.control_flags.load(std::memory_order_acquire) & flags) != 0;
+    }
+    void request(uint32_t flags) noexcept {
+        status.control_flags.fetch_or(flags, std::memory_order_release);
+    }
+    void clear_request(uint32_t flags) noexcept {
+        status.control_flags.fetch_and(~flags, std::memory_order_release);
+    }
 
     // Number of active run_loop frames. The top-level host thread keeps one
     // frame alive (run_loop()) while parked dormant; callbacks add nested frames.

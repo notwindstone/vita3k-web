@@ -40,12 +40,6 @@ static spv::Id get_uv_coeffs(spv::Builder &b, const spv::Id std_builtins, spv::I
     const spv::Id i32 = b.makeIntType(32);
     const spv::Id v2i32 = b.makeVectorType(i32, 2);
 
-#ifdef __EMSCRIPTEN__
-    // WGSL (Naga) has no level-of-detail query; the browser's gather
-    // emulation samples level 0, so its weights come from level 0 too.
-    if (lod == spv::NoResult)
-        lod = b.makeFloatConstant(0.0f);
-#endif
     if (lod == spv::NoResult) {
         // compute the lod here
         const spv::Id query_lod = b.createOp(spv::OpImageQueryLod, v2f32, { sampled_image, coords });
@@ -70,6 +64,16 @@ static spv::Id get_uv_coeffs(spv::Builder &b, const spv::Id std_builtins, spv::I
 
     // the uv coefficients are the fractional values
     return b.setPrecision(b.createBuiltinCall(v2f32, std_builtins, GLSLstd450Fract, { coords }), spv::DecorationRelaxedPrecision);
+}
+
+static spv::Id convert_texture_sample(spv::Builder &b, const utils::SpirvUtilFunctions &utils, spv::Id sample, DataType dest_type) {
+    if (get_data_type_size(dest_type) < 4 && dest_type != DataType::UINT16 && dest_type != DataType::INT16)
+        b.setPrecision(sample, spv::DecorationRelaxedPrecision);
+
+    if (is_integer_data_type(dest_type))
+        return utils::convert_to_int(b, utils, sample, dest_type, true);
+
+    return sample;
 }
 
 spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex, int texture_index, const int dim, const Coord &coord, const DataType dest_type, const int lod_mode, const spv::Id extra1, const spv::Id extra2, const int gather4_comp) {
@@ -121,39 +125,8 @@ spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex,
         }
     }
 
-    spv::Id image_sample = spv::NoResult;
     spv::Op op;
     std::vector<spv::Id> params = { tex, coord_id };
-#ifdef __EMSCRIPTEN__
-    if (gather4_comp != -1) {
-        // The browser converts SPIR-V to WGSL with Naga, which cannot read
-        // OpImageGather (the draw would be dropped: Persona 4 Golden's outdoor
-        // ground). Gather the 2x2 footprint by hand: sampling at each texel's
-        // center at LOD 0 returns that texel under any filter.
-        const spv::Id int_v2 = m_b.makeVectorType(m_b.makeIntType(32), 2);
-        const spv::Id image = m_b.createUnaryOp(spv::OpImage, m_b.getImageType(tex), tex);
-        const spv::Id size = m_b.createUnaryOp(spv::OpConvertSToF, type_f32_v[2],
-            m_b.createBinOp(spv::OpImageQuerySizeLod, int_v2, image, m_b.makeIntConstant(0)));
-        spv::Id uv = coord_id;
-        if (m_b.getNumComponents(uv) > 2)
-            uv = m_b.createOp(spv::OpVectorShuffle, type_f32_v[2], { { true, uv }, { true, uv }, { false, 0 }, { false, 1 } });
-        const auto vec2 = [&](float x, float y) {
-            return m_b.makeCompositeConstant(type_f32_v[2], { m_b.makeFloatConstant(x), m_b.makeFloatConstant(y) });
-        };
-        // The footprint's top-left texel: floor(uv * size - 0.5).
-        const spv::Id base = m_b.createBuiltinCall(type_f32_v[2], std_builtins, GLSLstd450Floor,
-            { m_b.createBinOp(spv::OpFSub, type_f32_v[2], m_b.createBinOp(spv::OpFMul, type_f32_v[2], uv, size), vec2(0.5f, 0.5f)) });
-        const auto texel = [&](float dx, float dy) {
-            const spv::Id center = m_b.createBinOp(spv::OpFDiv, type_f32_v[2],
-                m_b.createBinOp(spv::OpFAdd, type_f32_v[2], base, vec2(dx + 0.5f, dy + 0.5f)), size);
-            const spv::Id sample = m_b.createOp(spv::OpImageSampleExplicitLod, type_f32_v[4],
-                { tex, center, spv::ImageOperandsLodMask, m_b.makeFloatConstant(0.0f) });
-            return m_b.createBinOp(spv::OpVectorExtractDynamic, type_f32, sample, m_b.makeIntConstant(gather4_comp));
-        };
-        // OpImageGather's order: (0,1) (1,1) (1,0) (0,0).
-        image_sample = m_b.createCompositeConstruct(type_f32_v[4], { texel(0, 1), texel(1, 1), texel(1, 0), texel(0, 0) });
-    } else
-#endif
     if (gather4_comp != -1) {
         // The gpx support gather with a grad but I don't think this is possible with spirV
         op = spv::OpImageGather;
@@ -185,16 +158,8 @@ spv::Id shader::usse::USSETranslatorVisitor::do_fetch_texture(const spv::Id tex,
         }
     }
 
-    if (image_sample == spv::NoResult) // the browser's gather emulation built it already
-        image_sample = m_b.createOp(op, type_f32_v[4], params);
-
-    if (get_data_type_size(dest_type) < 4 && dest_type != DataType::UINT16 && dest_type != DataType::INT16)
-        m_b.setPrecision(image_sample, spv::DecorationRelaxedPrecision);
-
-    if (is_integer_data_type(dest_type))
-        image_sample = utils::convert_to_int(m_b, m_util_funcs, image_sample, dest_type, true);
-
-    return image_sample;
+    const spv::Id image_sample = m_b.createOp(op, type_f32_v[4], params);
+    return convert_texture_sample(m_b, m_util_funcs, image_sample, dest_type);
 }
 
 void shader::usse::USSETranslatorVisitor::do_texture_queries(const NonDependentTextureQueryCallInfos &texture_queries) {
@@ -312,22 +277,8 @@ bool USSETranslatorVisitor::smp(
         coord_mask = 0b0001;
     }
 
-    std::string additional_info;
-    switch (sb_mode) {
-    case 1:
-        additional_info = ".gather4";
-        break;
-    case 2:
-        additional_info = ".info";
-        break;
-    case 3:
-        additional_info = ".gather4.uv";
-        break;
-    default:
-        additional_info.clear();
-    }
-
-    LOG_DISASM("{:016x}: {}SMP{}d.{}.{}{} {} {} {} {}", m_instr, disasm::e_predicate_str(pred), dim, disasm::data_type_str(inst.opr.dest.type), disasm::data_type_str(inst.opr.src0.type), additional_info,
+    static constexpr const char *suffix[] = { "", ".gather4", ".info", ".gather4.uv" };
+    LOG_DISASM("{:016x}: {}SMP{}d.{}.{}{} {} {} {} {}", m_instr, disasm::e_predicate_str(pred), dim, disasm::data_type_str(inst.opr.dest.type), disasm::data_type_str(inst.opr.src0.type), suffix[sb_mode],
         disasm::operand_to_str(inst.opr.dest, 0b0001), disasm::operand_to_str(inst.opr.src0, coord_mask), disasm::operand_to_str(inst.opr.src1, 0b0000), (lod_mode == 0) ? "" : disasm::operand_to_str(inst.opr.src2, 0b0001));
 
     m_b.setDebugSourceLocation(m_recompiler.cur_pc, nullptr);
@@ -464,6 +415,45 @@ bool USSETranslatorVisitor::smp(
             store(inst.opr.dest, result, dest_mask);
         } else {
             // sb_mode = 1 or 3 : gather 4 (+ uv if sb_mode = 3)
+#ifdef __EMSCRIPTEN__
+            // Naga cannot read OpImageGather. Sample the footprint once for all channels.
+            const spv::Id image = m_b.createUnaryOp(spv::OpImage, m_b.getImageType(image_sampler), image_sampler);
+            const spv::Id int_v2 = m_b.makeVectorType(m_b.makeIntType(32), 2);
+            const spv::Id size = m_b.createUnaryOp(spv::OpConvertSToF, type_f32_v[2],
+                m_b.createBinOp(spv::OpImageQuerySizeLod, int_v2, image, m_b.makeIntConstant(0)));
+            if (m_b.getNumComponents(coords) > 2)
+                coords = m_b.createOp(spv::OpVectorShuffle, type_f32_v[2], { { true, coords }, { true, coords }, { false, 0 }, { false, 1 } });
+
+            const auto vec2 = [&](float x, float y) {
+                return m_b.makeCompositeConstant(type_f32_v[2], { m_b.makeFloatConstant(x), m_b.makeFloatConstant(y) });
+            };
+            const spv::Id unnorm = m_b.createBinOp(spv::OpFSub, type_f32_v[2],
+                m_b.createBinOp(spv::OpFMul, type_f32_v[2], coords, size), vec2(0.5f, 0.5f));
+            const spv::Id base = m_b.createBuiltinCall(type_f32_v[2], std_builtins, GLSLstd450Floor, { unnorm });
+            const auto texel = [&](float dx, float dy) {
+                const spv::Id center = m_b.createBinOp(spv::OpFDiv, type_f32_v[2],
+                    m_b.createBinOp(spv::OpFAdd, type_f32_v[2], base, vec2(dx + 0.5f, dy + 0.5f)), size);
+                return m_b.createOp(spv::OpImageSampleExplicitLod, type_f32_v[4],
+                    { image_sampler, center, spv::ImageOperandsLodMask, const_f32[0] });
+            };
+            const spv::Id pixels[] = { texel(0, 1), texel(1, 1), texel(1, 0), texel(0, 0) };
+            const auto store_four = [&](spv::Id channels) {
+                store(inst.opr.dest, convert_texture_sample(m_b, m_util_funcs, channels, inst.opr.dest.type), 0b1111);
+                inst.opr.dest.num += get_data_type_size(inst.opr.dest.type);
+            };
+
+            if (sampler.component_count == 1) {
+                const auto red = [&](spv::Id pixel) { return m_b.createCompositeExtract(pixel, type_f32, 0); };
+                store_four(m_b.createCompositeConstruct(type_f32_v[4], { red(pixels[0]), red(pixels[1]), red(pixels[2]), red(pixels[3]) }));
+            } else if (sampler.component_count == 2) {
+                for (int i = 0; i < 4; i += 2)
+                    store_four(m_b.createOp(spv::OpVectorShuffle, type_f32_v[4],
+                        { { true, pixels[i] }, { true, pixels[i + 1] }, { false, 0 }, { false, 1 }, { false, 4 }, { false, 5 } }));
+            } else {
+                for (spv::Id pixel : pixels)
+                    store_four(pixel);
+            }
+#else
             // first gather all components
             std::vector<spv::Id> g4_comps;
             g4_comps.reserve(sampler.component_count);
@@ -498,10 +488,15 @@ bool USSETranslatorVisitor::smp(
                     inst.opr.dest.num += get_data_type_size(inst.opr.dest.type);
                 }
             }
+#endif
 
             if (sb_mode == 3) {
                 // compute and save bilinear coefficients
+#ifdef __EMSCRIPTEN__
+                const spv::Id uv = m_b.setPrecision(m_b.createBuiltinCall(type_f32_v[2], std_builtins, GLSLstd450Fract, { unnorm }), spv::DecorationRelaxedPrecision);
+#else
                 const spv::Id uv = get_uv_coeffs(m_b, std_builtins, image_sampler, coords);
+#endif
                 // the pixels returned by gather4 are in the following order : (0,1) (1,1) (1,0) (0,0)
                 // so at the end we want (1-u)v uv u(1-v) (1-u)(1-v)
                 // however, looking at the generated shader code in some games, it looks like the coefficients are

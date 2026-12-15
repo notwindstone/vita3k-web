@@ -44,6 +44,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -849,43 +850,37 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
     }
 }
 
-// For uniform buffer resigned in registers
-static void copy_uniform_block_to_register(spv::Builder &builder, spv::Id sa_bank, spv::Id block, spv::Id ite, const int start, const int vec4_count) {
-    int start_in_vec4_granularity = start / 4;
+// Dynamic indexing can force the entire private register bank into memory on Adreno.
+static void copy_uniform_block_to_register(spv::Builder &builder, spv::Id sa_bank, spv::Id block, const uint32_t start, const uint32_t scalar_count) {
+    const unsigned offset = start % 4;
+    for (uint32_t i = 0; i * 4 < scalar_count; ++i) {
+        const uint32_t dst_idx = start / 4 + i;
+        if (dst_idx >= REG_SA_COUNT / 4)
+            break;
 
-    utils::make_for_loop(builder, ite, builder.makeIntConstant(0), builder.makeIntConstant(vec4_count), [&]() {
-        spv::Id to_copy = utils::create_access_chain(builder, spv::StorageClassStorageBuffer, block, { builder.createLoad(ite, spv::NoPrecision) });
-        to_copy = builder.createLoad(to_copy, spv::NoPrecision);
-        const spv::Id ite_loaded = builder.createLoad(ite, spv::NoPrecision);
-        const spv::Id ite_type = builder.getTypeId(ite_loaded);
-        spv::Id dest = utils::create_access_chain(builder, spv::StorageClassPrivate, sa_bank, { builder.createBinOp(spv::OpIAdd, ite_type, ite_loaded, builder.makeIntConstant(start_in_vec4_granularity)) });
-        spv::Id dest_friend = spv::NoResult;
-
-        if (start % 4 == 0) {
+        const uint32_t valid_lanes = std::min<uint32_t>(4u, scalar_count - i * 4);
+        const spv::Id src = utils::create_access_chain(builder, spv::StorageClassStorageBuffer, block, { builder.makeIntConstant(i) });
+        const spv::Id to_copy = builder.createLoad(src, spv::NoPrecision);
+        const spv::Id dest = utils::create_access_chain(builder, spv::StorageClassPrivate, sa_bank, { builder.makeIntConstant(dst_idx) });
+        if (offset == 0 && valid_lanes == 4) {
             builder.createStore(to_copy, dest);
-        } else {
-            dest_friend = utils::create_access_chain(builder, spv::StorageClassPrivate, sa_bank, { builder.createBinOp(spv::OpIAdd, ite_type, ite_loaded, builder.makeIntConstant(start_in_vec4_granularity + 1)) });
-
-            std::vector<spv::IdImmediate> ops_copy_1 = { { true, builder.createLoad(dest, spv::NoPrecision) }, { true, to_copy } };
-            std::vector<spv::IdImmediate> ops_copy_2 = { { true, builder.createLoad(dest_friend, spv::NoPrecision) }, { true, to_copy } };
-
-            for (int i = 0; i < start % 4; i++) {
-                ops_copy_1.push_back({ false, (unsigned)i });
-                ops_copy_2.push_back({ false, (unsigned)(4 + (4 - start % 4) + i) });
-            }
-
-            for (int i = 0; i < (4 - start % 4); i++) {
-                ops_copy_1.push_back({ false, (unsigned)(4 + i) });
-                ops_copy_2.push_back({ false, (unsigned)((start % 4) + i) });
-            }
-
-            to_copy = builder.createOp(spv::OpVectorShuffle, builder.getTypeId(to_copy), ops_copy_1);
-            spv::Id to_copy_2 = builder.createOp(spv::OpVectorShuffle, builder.getTypeId(to_copy), ops_copy_2);
-
-            builder.createStore(to_copy, dest);
-            builder.createStore(to_copy_2, dest_friend);
+            continue;
         }
-    });
+
+        const spv::Id vec4_type = builder.getTypeId(to_copy);
+        std::vector<spv::IdImmediate> first = { { true, builder.createLoad(dest, spv::NoPrecision) }, { true, to_copy } };
+        for (unsigned lane = 0; lane < 4; ++lane)
+            first.push_back({ false, lane >= offset && lane - offset < valid_lanes ? 4 + lane - offset : lane });
+        builder.createStore(builder.createOp(spv::OpVectorShuffle, vec4_type, first), dest);
+
+        if (offset + valid_lanes > 4 && dst_idx + 1 < REG_SA_COUNT / 4) {
+            const spv::Id dest_friend = utils::create_access_chain(builder, spv::StorageClassPrivate, sa_bank, { builder.makeIntConstant(dst_idx + 1) });
+            std::vector<spv::IdImmediate> second = { { true, builder.createLoad(dest_friend, spv::NoPrecision) }, { true, to_copy } };
+            for (unsigned lane = 0; lane < 4; ++lane)
+                second.push_back({ false, lane < offset + valid_lanes - 4 ? 8 + lane - offset : lane });
+            builder.createStore(builder.createOp(spv::OpVectorShuffle, vec4_type, second), dest_friend);
+        }
+    }
 }
 
 static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProgram &program, utils::SpirvUtilFunctions &utils,
@@ -917,8 +912,6 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
     spv_params.outs = b.createVariable(spv::NoPrecision, spv::StorageClassPrivate, o_arr_type, "outs");
 
     SamplerMap samplers;
-
-    spv::Id ite_copy = b.createVariable(spv::NoPrecision, spv::StorageClassFunction, i32_type, "i");
 
     using literal_pair = std::pair<std::uint32_t, spv::Id>;
 
@@ -1143,10 +1136,10 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
                 const uint32_t copy_size = std::min(buffer.reg_block_size, REG_SA_COUNT - buffer.reg_start_offset);
                 usse::utils::buffer_address_access(b, spv_params, utils, features, dest, 0, b.makeIntConstant(0), sizeof(uint32_t), copy_size, host_idx);
             } else {
-                const uint32_t reg_block_size_in_f32v = std::min<uint32_t>(buffer.reg_block_size + 3, REG_SA_COUNT) / 4;
+                const uint32_t copy_size = std::min<uint32_t>({ buffer.reg_block_size, buffer.size, REG_SA_COUNT });
                 const auto spv_buffer = utils::create_access_chain(b, spv::StorageClassStorageBuffer, spv_params.buffer_container,
                     { b.makeIntConstant(spv_params.buffers.at(host_idx).index_in_container) });
-                copy_uniform_block_to_register(b, spv_params.uniforms, spv_buffer, ite_copy, buffer.reg_start_offset, reg_block_size_in_f32v);
+                copy_uniform_block_to_register(b, spv_params.uniforms, spv_buffer, buffer.reg_start_offset, copy_size);
             }
         }
     }
@@ -1868,8 +1861,15 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
 
     spv::SpvBuildLogger spv_logger;
     spv::Builder b(spv_version, 0x1337 << 12, &spv_logger);
+#ifdef __EMSCRIPTEN__
+    if (force_shader_debug) {
+        b.setEmitSpirvDebugInfo();
+        b.setDebugMainSourceFile(shader_hash);
+    }
+#else
     b.setEmitSpirvDebugInfo();
     b.setDebugMainSourceFile(shader_hash);
+#endif
     b.addSourceExtension("gxp");
     if (features.enable_memory_mapping)
         b.setMemoryModel(spv::AddressingModelPhysicalStorageBuffer64, spv::MemoryModelGLSL450);
@@ -1911,10 +1911,7 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
         break;
     }
 
-    std::stringstream disasm_dump;
-
-    // Put disasm storage
-    disasm::disasm_storage = &disasm_dump;
+    std::optional<std::stringstream> disasm_dump;
 
     // Entry point
     spv::Function *spv_func_main = b.makeEntryPoint(entry_point_name.c_str());
@@ -1966,17 +1963,19 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
 
         // Initialize vertex output to 0
         if (program.is_vertex()) {
-            spv::Id i32_type = b.makeIntType(32);
-            spv::Id ite = b.createVariable(spv::NoPrecision, spv::StorageClassFunction, i32_type, "i");
             spv::Id v4 = b.makeVectorType(b.makeFloatType(32), 4);
             spv::Id rezero = b.makeFloatConstant(0.0f);
             spv::Id rezero_v = b.makeCompositeConstant(v4, { rezero, rezero, rezero, rezero });
-            utils::make_for_loop(b, ite, b.makeIntConstant(0), b.makeIntConstant(REG_O_COUNT / 4), [&]() {
-                spv::Id dest = utils::create_access_chain(b, spv::StorageClassPrivate, parameters.outs, { b.createLoad(ite, spv::NoPrecision) });
+            for (int i = 0; i < REG_O_COUNT / 4; ++i) {
+                const spv::Id dest = utils::create_access_chain(b, spv::StorageClassPrivate, parameters.outs, { b.makeIntConstant(i) });
                 b.createStore(rezero_v, dest);
-            });
+            }
         }
 
+        struct RestoreDisasmStorage {
+            std::stringstream *previous;
+            ~RestoreDisasmStorage() { disasm::disasm_storage = previous; }
+        } restore{ std::exchange(disasm::disasm_storage, dumper ? &disasm_dump.emplace() : nullptr) };
         generate_shader_body(b, parameters, program, features, utils, begin_hook_func, end_hook_func, texture_queries, translation_state.render_info_id, spv_func_main, translation_state.interfaces);
     } else {
         generate_update_mask_body(b, translation_state);
@@ -1994,7 +1993,7 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
         LOG_ERROR("SPIR-V Error:\n{}", spirv_log);
 
     if (dumper) {
-        dumper("dsm", disasm_dump.str());
+        dumper("dsm", disasm_dump ? disasm_dump->str() : std::string{});
     }
 
     b.dump(spirv);

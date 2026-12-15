@@ -27,9 +27,6 @@
 #include <util/align.h>
 #include <emscripten.h>
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
-#include <emscripten/threading.h>
-#endif
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
 namespace renderer {
 // Waits until every queued command list has been consumed (scene thread).
 // Never call it while holding GXM_GUARD: the scene thread takes it per list.
@@ -67,10 +64,14 @@ static int web_gxm_wait_capacity() { return browser::coordinator_call("gxm-capac
 static int web_gxm_sync_surface(uint32_t address, uint8_t *dest, uint32_t width, uint32_t height, uint32_t pixel_bytes) {
     return browser::coordinator_call("gxm-read", {address, reinterpret_cast<uintptr_t>(dest), width, height, pixel_bytes});
 }
-static int web_gxm_submit(const uint32_t *words, uint32_t count, const uint8_t *data, uint32_t size) {
-    return browser::coordinator_call("gxm-submit", {reinterpret_cast<uintptr_t>(words), count, reinterpret_cast<uintptr_t>(data), size});
+static int web_gxm_submit(const uint32_t *words, uint32_t count, const uint8_t *data, uint32_t size,
+    uint32_t *wait_us, uint32_t *submit_us) {
+    return browser::coordinator_call("gxm-submit", {reinterpret_cast<uintptr_t>(words), count, reinterpret_cast<uintptr_t>(data), size,
+        reinterpret_cast<uintptr_t>(wait_us), reinterpret_cast<uintptr_t>(submit_us)});
 }
-static int web_gxm_present(uint32_t address) { return browser::coordinator_call("gxm-present", {address}); }
+static int web_gxm_present(uint32_t address, uint32_t *wait_us) {
+    return browser::coordinator_call("gxm-present", {address, reinterpret_cast<uintptr_t>(wait_us)});
+}
 #else
 // Device and GXP compiler: once, at sceGxmInitialize (the calling guest thread
 // may suspend). Benchmark-only VITA3K_NULL_GPU (see host_abi.js) keeps every
@@ -107,7 +108,7 @@ EM_ASYNC_JS(int, web_gxm_register_program, (uint32_t id, const void *gxp, uint32
         return -1;
     }
 });
-EM_JS(int, web_gxm_submit, (const uint32_t *words, uint32_t count, const uint8_t *data, uint32_t size), {
+EM_JS(int, web_gxm_submit_direct, (const uint32_t *words, uint32_t count, const uint8_t *data, uint32_t size), {
     const scene = Module['vita3kGxm'];
     if (!scene) return 0;
     try {
@@ -160,7 +161,7 @@ EM_ASYNC_JS(int, web_gxm_sync_surface, (uint32_t address, uint8_t *dest, uint32_
 // pixels are read back only
 // every Module.VITA3K_FRAME_READBACK frames (0 = never; default every frame
 // when the page attached no canvas, else never).
-EM_JS(int, web_gxm_present, (uint32_t address), {
+EM_JS(int, web_gxm_present_direct, (uint32_t address), {
     const scene = Module['vita3kGxm'];
     if (!scene) return 0;
     const configured = Module['VITA3K_FRAME_READBACK'];
@@ -176,6 +177,15 @@ EM_JS(int, web_gxm_present, (uint32_t address), {
     }
 });
 
+// Only the coordinator writes separate timings. Keep unused Memory64
+// pointers out of the single Worker's JS calls.
+static int web_gxm_submit(const uint32_t *words, uint32_t count, const uint8_t *data, uint32_t size,
+    uint32_t *, uint32_t *) {
+    return web_gxm_submit_direct(words, count, data, size);
+}
+static int web_gxm_present(uint32_t address, uint32_t *) {
+    return web_gxm_present_direct(address);
+}
 #endif
 
 // Benchmark survey (VITA3K_GXM_SURVEY=1 with VITA3K_NULL_GPU=1): a command the
@@ -187,6 +197,8 @@ EM_JS(int, web_gxm_survey_enabled, (), {
 });
 
 namespace {
+std::atomic<bool> gxm_failed{false};
+std::atomic<void (*)()> gxm_failure_callback{nullptr};
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
 std::recursive_mutex gxm_mutex;
 #define GXM_GUARD const std::lock_guard<std::recursive_mutex> gxm_guard(gxm_mutex)
@@ -213,18 +225,22 @@ void set_status(int *status, int value) {
 }
 #else
 #define GXM_GUARD
+void set_status(int *status, int value) { *status = value; }
 #endif
-// Host milliseconds per stage, reported with the run progress.
+// Cumulative diagnostics only. Presentation and the scene thread can update
+// these while the launcher reads them, without synchronizing renderer state.
 struct Timing {
-    double build = 0, decode = 0, submit = 0, sync = 0, queue_wait = 0;
-    unsigned decodes = 0, hashes = 0, clean = 0, untracked = 0, syncs = 0;
+    using Counter = std::atomic<uint64_t>;
+    Counter build_us{}, decode_us{}, submit_us{}, sync_us{}, queue_wait_us{};
+    Counter decodes{}, hashes{}, clean{}, untracked{}, syncs{};
+    Counter vb_bytes{}, converted_vb_bytes{}, ib_bytes{}, tex_bytes{}, uniform_bytes{};
+    Counter read_targets{}, msaa_down_passes{}, transient_depth_passes{}, persistent_depth_passes{};
 };
-// VITA3K_TEXTURE_VERIFY=1: hash every bound texture even when no write was
-// tracked, and report changes the write tracking missed.
-// Internal resolution: surfaces whose render pixels (their size, doubled when
-// downscaled) are at least the display size are rendered at
-// VITA3K_RESOLUTION_SCALE times that in each dimension (default 2: 960x544 ->
-// 1920x1088). Smaller intermediate surfaces (blur and bloom
+static void add_elapsed(Timing::Counter &counter, double started) {
+    counter.fetch_add(uint64_t((emscripten_get_now() - started) * 1000.0 + 0.5), std::memory_order_relaxed);
+}
+// Only guest surfaces at least as large as the display opt into higher
+// internal resolution. Smaller intermediate surfaces (blur and bloom
 // chains) stay at guest resolution: titles sample them with offsets of one
 // guest texel, which upscaled would skip rows (Limbo's blur atlas streaks).
 // gxm_scene.js scales the GPU resources; shaders divide gl_FragCoord by the
@@ -232,17 +248,17 @@ struct Timing {
 uint32_t resolution_scale() {
     static const uint32_t scale = [] {
         const char *value = std::getenv("VITA3K_RESOLUTION_SCALE");
-        const unsigned long parsed = value ? std::strtoul(value, nullptr, 10) : 2;
-        return static_cast<uint32_t>(parsed >= 1 && parsed <= 4 ? parsed : 2);
+        const unsigned long parsed = value ? std::strtoul(value, nullptr, 10) : 1;
+        return static_cast<uint32_t>(parsed >= 1 && parsed <= 4 ? parsed : 1);
     }();
     return scale;
 }
-// `width` x `height`: the surface's render pixels. The GPU texture (render
-// pixels times the scale) stays within WebGPU's default 8192 texel limit.
-uint32_t surface_scale(uint32_t width, uint32_t height) {
+uint32_t surface_scale(uint32_t width, uint32_t height, uint32_t downscale) {
     if (width < 960 || height < 544)
         return 1;
-    return std::max<uint32_t>(1, std::min({resolution_scale(), 8192 / width, 8192 / height}));
+    // The pre-filter render also has to fit WebGPU's default texture limit.
+    constexpr uint32_t max_texture_size = 8192;
+    return std::min(resolution_scale(), max_texture_size / downscale / std::max(width, height));
 }
 // VITA3K_SURFACE_SYNC=1: every scene that drew into a color surface reads the
 // target back into guest memory before its completions are published, for
@@ -258,16 +274,19 @@ bool surface_sync() {
 // VITA3K_GXM_TRACE=N (worker ?gxmTrace=N): after N presented frames, print
 // the next passes, draws, texture binds and presents (a few hundred lines)
 // to see where a frame's pixels come from.
-static uint32_t trace_presents = 0;
-static int trace_budget = [] { const char *v = std::getenv("VITA3K_GXM_TRACE_LINES"); return v ? std::atoi(v) : 600; }();
+static std::atomic<uint32_t> trace_presents{0};
+static std::atomic<int> trace_budget{[] { const char *v = std::getenv("VITA3K_GXM_TRACE_LINES"); return v ? std::atoi(v) : 600; }()};
 static bool gxm_tracing() {
     static const long after = [] {
         const char *value = std::getenv("VITA3K_GXM_TRACE");
         return value ? std::strtol(value, nullptr, 10) : -1L;
     }();
-    return after >= 0 && trace_presents >= static_cast<unsigned long>(after) && trace_budget > 0;
+    return after >= 0 && trace_presents.load(std::memory_order_relaxed) >= static_cast<unsigned long>(after)
+        && trace_budget.load(std::memory_order_relaxed) > 0;
 }
-#define GXM_TRACE(...) do { if (gxm_tracing()) { --trace_budget; std::printf("[gxm-trace] " __VA_ARGS__); } } while (0)
+#define GXM_TRACE(...) do { if (gxm_tracing() && trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0) \
+    std::printf("[gxm-trace] " __VA_ARGS__); } while (0)
+// Hash even clean textures to detect writes the tracker missed.
 bool texture_verify() {
     static const bool enabled = std::getenv("VITA3K_TEXTURE_VERIFY") != nullptr;
     return enabled;
@@ -375,18 +394,17 @@ struct WebContext final : renderer::Context {
     SceGxmDepthStencilSurface depth{};
     bool has_depth_surface = false;
     // The open scene's pixel spaces (renderer/src/state_set.cpp viewport and
-    // region_clip): guest coordinates times `samples` are render pixels (2
-    // with a multisampled render target, whose samples each get a pixel);
-    // render pixels are `downscale` times the surface's pixels (2 with
-    // SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE, box-filtered into memory).
+    // region_clip): guest coordinates times `samples` and surface texels
+    // times `downscale` both give render pixels. MSAA with downscale
+    // resolves directly at guest size, as in the Vulkan backend.
     SurfaceGeometry geometry;
     uint32_t samples = 1, downscale = 1, internal_scale = 1;
     std::array<uint32_t, 4> region_clip{}; // guest x_min, x_max, y_min, y_max
 };
 
 struct WebState final : renderer::State {
-    MemState &mem;
-    explicit WebState(MemState &m) : mem(m) {
+    EmuEnvState &env;
+    explicit WebState(EmuEnvState &env) : env(env) {
         current_backend = renderer::Backend::WebGPU;
         context = nullptr; res_multiplier = 1; disable_surface_sync = !surface_sync();
         should_display = false; stretch_the_display_area = false;
@@ -410,14 +428,65 @@ struct WebState final : renderer::State {
 } // namespace
 
 namespace browser {
+void set_gxm_failure_callback(void (*callback)()) {
+    gxm_failure_callback.store(callback, std::memory_order_release);
+}
+void abort_gxm_waits(EmuEnvState &env) {
+    std::vector<ThreadStatePtr> woken;
+    {
+        const std::lock_guard lock(env.display.mutex);
+        env.display.abort.store(true);
+        woken.reserve(env.display.vblank_wait_infos.size());
+        for (auto &info : env.display.vblank_wait_infos)
+            woken.push_back(std::move(info.target_thread));
+        env.display.vblank_wait_infos.clear();
+        // Initialization and termination publish and reset the renderer
+        // under this lock. The scene may be waiting with gxm_mutex held.
+        if (env.renderer) {
+            {
+                // Pair with the abort check before sceGxmNotificationWait sleeps.
+                const std::lock_guard notification_lock(env.renderer->notification_mutex);
+            }
+            env.renderer->notification_ready.notify_all();
+        }
+    }
+    // wait_vblank takes the thread lock before the display lock.
+    for (const auto &target_wait : woken) {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        const std::lock_guard<std::mutex> thread_guard(target_wait->mutex);
+#endif
+        if (target_wait->status == ThreadStatus::wait)
+            target_wait->update_status(ThreadStatus::run, ThreadStatus::wait);
+    }
+    gxm::invalidate_sync_objects(env.gxm);
+    {
+        const std::lock_guard lock(env.gxm.display_queue.get_mutex());
+        env.gxm.display_queue.abort();
+    }
+}
+void fail_gxm(EmuEnvState &env) {
+    gxm_failed.store(true, std::memory_order_release);
+    abort_gxm_waits(env);
+    if (const auto callback = gxm_failure_callback.load(std::memory_order_acquire))
+        callback();
+}
+void drain_gxm_scenes() {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    renderer::drain_scene_queue();
+#endif
+}
 void gxm_timing_report() {
-    GXM_GUARD;
     const auto &t = timing();
-    std::printf("[gxm] scene_ms=%.0f (decode_ms=%.0f decodes=%u hashes=%u clean=%u untracked=%u js_submit_ms=%.0f) gpu_wait_ms=%.0f",
-        t.build, t.decode, t.decodes, t.hashes, t.clean, t.untracked, t.submit, t.queue_wait);
-    if (surface_sync())
-        std::printf(" surface_syncs=%u surface_sync_ms=%.0f", t.syncs, t.sync);
-    std::printf("\n");
+    const auto count = [](const Timing::Counter &n) -> unsigned long long { return n.load(std::memory_order_relaxed); };
+    const auto ms = [&](const Timing::Counter &us) { return count(us) / 1000.0; };
+    std::printf("[gxm] scene_ms=%.0f (decode_ms=%.0f decodes=%llu hashes=%llu clean=%llu untracked=%llu js_submit_ms=%.0f)"
+        " gpu_wait_ms=%.0f surface_syncs=%llu surface_sync_ms=%.0f read_targets=%llu"
+        " vb_bytes=%llu converted_vb_bytes=%llu ib_bytes=%llu tex_bytes=%llu uniform_bytes=%llu"
+        " msaa_down_passes=%llu transient_depth_passes=%llu persistent_depth_passes=%llu\n",
+        ms(t.build_us), ms(t.decode_us), count(t.decodes), count(t.hashes), count(t.clean), count(t.untracked), ms(t.submit_us),
+        ms(t.queue_wait_us), count(t.syncs), ms(t.sync_us), count(t.read_targets),
+        count(t.vb_bytes), count(t.converted_vb_bytes), count(t.ib_bytes), count(t.tex_bytes), count(t.uniform_bytes),
+        count(t.msaa_down_passes), count(t.transient_depth_passes), count(t.persistent_depth_passes));
 }
 void gxm_survey_report() {
     GXM_GUARD;
@@ -429,11 +498,10 @@ int gxm_initialize(EmuEnvState &env) {
     GXM_GUARD;
     if (env.renderer) return SCE_GXM_ERROR_ALREADY_INITIALIZED;
     if (web_gxm_init() != 0) return SCE_GXM_ERROR_DRIVER;
-    env.renderer = std::make_unique<WebState>(env.mem);
     if (surface_sync())
         std::puts("[vita3k-web] GXM surface sync: on (rendered targets are read back into guest memory)");
     env.gxm.notification_region = Ptr<uint32_t>(alloc(env.mem, 1024 * 1024, "SceGxmNotificationRegion"));
-    if (!env.gxm.notification_region) { env.renderer.reset(); return SCE_GXM_ERROR_DRIVER; }
+    if (!env.gxm.notification_region) return SCE_GXM_ERROR_DRIVER;
     memset(env.gxm.notification_region.get(env.mem), 0, 1024 * 1024);
     // Display-queue thread. The desktop backend runs this as a host std::thread
     // that blocks on the queue's condition variables and drives the guest
@@ -445,12 +513,16 @@ int gxm_initialize(EmuEnvState &env) {
     const ThreadStatePtr display_queue_thread = env.kernel.create_thread(env.mem, "SceGxmDisplayQueue",
         Ptr<void>(0), SCE_KERNEL_HIGHEST_PRIORITY_USER, SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT,
         SCE_KERNEL_STACK_SIZE_USER_DEFAULT, nullptr);
-    if (!display_queue_thread) {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    const std::lock_guard display_guard(env.display.mutex);
+#endif
+    if (!display_queue_thread || env.display.abort.load()) {
         free(env.mem, env.gxm.notification_region.address());
         env.gxm.notification_region.reset();
-        env.renderer.reset();
         return SCE_GXM_ERROR_DRIVER;
     }
+    gxm_failed.store(false, std::memory_order_release);
+    env.renderer = std::make_unique<WebState>(env);
     env.gxm.display_queue_thread = display_queue_thread->id;
     env.gxm.display_queue.reset();
     std::printf("[vita3k-web] SceGxmDisplayQueue thread=%d callback=%08x dataSize=%u maxPending=%u\n",
@@ -459,9 +531,7 @@ int gxm_initialize(EmuEnvState &env) {
     return 0;
 }
 int gxm_terminate(EmuEnvState &env) {
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
-    renderer::drain_scene_queue(); // before the lock, which the scene thread takes
-#endif
+    drain_gxm_scenes(); // before the lock, which the scene thread takes
     GXM_GUARD;
     if (!env.renderer) return SCE_GXM_ERROR_UNINITIALIZED;
     // Every queued entry was drained inline before its AddEntry returned, so
@@ -475,6 +545,9 @@ int gxm_terminate(EmuEnvState &env) {
     gxm::destroy_all_render_targets(env, true);
     free(env.mem, env.gxm.notification_region.address());
     env.gxm.notification_region.reset();
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    const std::lock_guard display_guard(env.display.mutex);
+#endif
     env.renderer.reset();
     return 0;
 }
@@ -485,16 +558,15 @@ SyncWaitResult wishlist(SceGxmSyncObject *sync, uint32_t timestamp, int32_t time
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
     // Host threads: desktop sync.cpp. subject_done signals under the same lock,
     // so the predicate check and the sleep cannot miss it.
-    {
-        std::unique_lock<std::mutex> lock(sync->lock);
-        const auto ready = [&] { return sync->being_deleted || sync->timestamp_current >= timestamp; };
-        if (timeout_micros < 0)
-            sync->cond.wait(lock, ready);
-        else if (!sync->cond.wait_for(lock, std::chrono::microseconds(timeout_micros), ready))
-            return SyncWaitResult::TimedOut;
-    }
-    return sync->being_deleted ? SyncWaitResult::Shutdown : SyncWaitResult::Ready;
-#endif
+    std::unique_lock<std::mutex> lock(sync->lock);
+    const auto shutdown = [&] { return sync->being_deleted || gxm_failed.load(std::memory_order_acquire); };
+    const auto ready = [&] { return shutdown() || sync->timestamp_current >= timestamp; };
+    if (timeout_micros < 0)
+        sync->cond.wait(lock, ready);
+    else if (!sync->cond.wait_for(lock, std::chrono::microseconds(timeout_micros), ready))
+        return SyncWaitResult::TimedOut;
+    return shutdown() ? SyncWaitResult::Shutdown : SyncWaitResult::Ready;
+#else
     const double start = emscripten_get_now();
     unsigned spins = 0;
     while (sync->timestamp_current < timestamp) {
@@ -509,13 +581,10 @@ SyncWaitResult wishlist(SceGxmSyncObject *sync, uint32_t timestamp, int32_t time
             std::printf("[gxm-wait] sync current=%u target=%u not ready\n",
                 sync->timestamp_current.load(), timestamp);
         }
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
-        std::this_thread::sleep_for(std::chrono::milliseconds(1)); // a host thread may block
-#else
         emscripten_sleep(1);
-#endif
     }
     return sync->being_deleted ? SyncWaitResult::Shutdown : SyncWaitResult::Ready;
+#endif
 }
 void subject_done(SceGxmSyncObject *sync, uint32_t timestamp) {
     assert(timestamp <= sync->timestamp_ahead);
@@ -545,10 +614,10 @@ void destroy_command_payload(Command &cmd) {
         CommandHelper h(&cmd);
         delete h.pop<const SceGxmTransferImage *>();
         delete h.pop<const SceGxmTransferImage *>();
+    } else if (cmd.opcode == CommandOpcode::NewFrame) {
+        CommandHelper h(&cmd);
+        delete h.pop<DisplayFrameInfo *>();
     }
-    // NewFrame owns a host DisplayFrameInfo*, released in-handler exactly like
-    // sync.cpp new_frame (copied into display state, then deleted). No guest
-    // pointers or variable payloads cross the other accepted opcodes.
 }
 bool create_context(State &s, std::unique_ptr<Context> &ctx) {
     ctx = std::make_unique<WebContext>();
@@ -562,8 +631,6 @@ void destroy_context(State &s, std::unique_ptr<Context> &ctx) {
 #endif
     destroy_context_during_shutdown(s, ctx);
 }
-// Multisampled targets render one pixel per sample (see WebContext::samples),
-// as the desktop renderers do.
 bool create_render_target(State &, std::unique_ptr<RenderTarget> &rt, const SceGxmRenderTargetParams *p) {
     if (p->multisampleMode > SCE_GXM_MULTISAMPLE_4X || !p->width || !p->height || p->width > 4096 || p->height > 4096) return false;
     rt = std::make_unique<RenderTarget>(); rt->multisample_mode = p->multisampleMode;
@@ -772,6 +839,7 @@ struct Writer {
             for (; last < stream_sites.size() && stream_sites[last].base == stream_sites[first].base; ++last)
                 size = std::max(size, stream_sites[last].size);
             const uint32_t offset = bytes(Ptr<const uint8_t>(stream_sites[first].base).get(mem), size, 4);
+            timing().vb_bytes.fetch_add(size, std::memory_order_relaxed);
             for (; first < last; ++first)
                 words[stream_sites[first].site] = offset;
         }
@@ -876,6 +944,8 @@ struct CachedTexture {
     uint32_t checked_epoch = 0; // 0 = never checked
     Address source = 0;
     uint32_t footprint = 0;
+    Address palette = 0;
+    uint32_t palette_size = 0;
 };
 struct TextureCache {
     std::unordered_map<uint64_t, CachedTexture> entries;
@@ -1122,12 +1192,12 @@ static bool decode_yuv420(MemState &mem, const SceGxmTexture &t, scene::Writer &
     return true;
 }
 static bool decode_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &out, DecodedTexture &decoded,
-    uint64_t known_hash, uint64_t &source_hash, const char *&why) {
+    const CachedTexture &entry, uint64_t &source_hash, const char *&why) {
     const auto type = t.texture_type();
     const auto format = gxm::get_format(t);
     const auto base = gxm::get_base_format(format);
     if (base == SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P2 || base == SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3)
-        return decode_yuv420(mem, t, out, decoded, known_hash, source_hash, why);
+        return decode_yuv420(mem, t, out, decoded, entry.hash, source_hash, why);
     ChannelMap map;
     if (!swizzle_map(base, format & SCE_GXM_TEXTURE_SWIZZLE_MASK, map)) {
         static std::map<uint32_t, std::string> reasons;
@@ -1142,7 +1212,7 @@ static bool decode_texture(MemState &mem, const SceGxmTexture &t, scene::Writer 
         return false;
     }
     const bool swizzled = type == SCE_GXM_TEXTURE_SWIZZLED || type == SCE_GXM_TEXTURE_SWIZZLED_ARBITRARY;
-    const bool paletted = base == SCE_GXM_TEXTURE_BASE_FORMAT_P4 || base == SCE_GXM_TEXTURE_BASE_FORMAT_P8;
+    const bool paletted = entry.palette_size != 0;
     const bool pvrt = gxm::is_pvrt_format(base), bcn = gxm::is_bcn_format(base);
     const uint32_t width = gxm::get_width(t), height = gxm::get_height(t);
     const uint32_t bpp = gxm::bits_per_pixel(base);
@@ -1201,10 +1271,8 @@ static bool decode_texture(MemState &mem, const SceGxmTexture &t, scene::Writer 
         why = "texture memory range";
         return false;
     }
-    const uint32_t palette_entries = base == SCE_GXM_TEXTURE_BASE_FORMAT_P4 ? 16 : 256;
-    const Address palette_address = t.palette_addr << 6;
-    if (paletted && (!palette_address
-            || !is_valid_addr_range(mem, palette_address, uint64_t(palette_address) + palette_entries * 4))) {
+    if (paletted && (!entry.palette
+            || !is_valid_addr_range(mem, entry.palette, uint64_t(entry.palette) + entry.palette_size))) {
         why = "texture palette range";
         return false;
     }
@@ -1214,8 +1282,8 @@ static bool decode_texture(MemState &mem, const SceGxmTexture &t, scene::Writer 
     source_hash = XXH3_64bits(source, footprint);
     // A palette edit changes the texels without touching the indices.
     if (paletted)
-        source_hash ^= XXH3_64bits(Ptr<const uint8_t>(palette_address).get(mem), palette_entries * 4) * 0x9E3779B97F4A7C15ull;
-    if (known_hash && source_hash == known_hash)
+        source_hash ^= XXH3_64bits(Ptr<const uint8_t>(entry.palette).get(mem), entry.palette_size) * 0x9E3779B97F4A7C15ull;
+    if (entry.hash && source_hash == entry.hash)
         return true;
     decoded.width = width;
     decoded.height = height;
@@ -1234,7 +1302,7 @@ static bool decode_texture(MemState &mem, const SceGxmTexture &t, scene::Writer 
         if (paletted) {
             // P4 expands two texels per byte: an odd stride writes one past the row.
             expanded.resize((size_t(stride) * rows + 1) * 4);
-            const auto *palette = Ptr<const uint32_t>(palette_address).get(mem);
+            const auto *palette = Ptr<const uint32_t>(entry.palette).get(mem);
             if (base == SCE_GXM_TEXTURE_BASE_FORMAT_P8)
                 renderer::texture::palette_texture_to_rgba_8(reinterpret_cast<uint32_t *>(expanded.data()), pixels, stride, rows, palette);
             else
@@ -1521,19 +1589,28 @@ static bool bind_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &o
     if (overlaps && !surface_sync())
         note_stale_texture(t);
     auto &cache = texture_cache();
-    // Identity of the guest image: address, format, size, layout and mips
-    // (sampler fields do not change the uploaded texels).
-    const uint32_t identity[7] = {address, uint32_t(gxm::get_format(t)), gxm::get_width(t), gxm::get_height(t),
-        uint32_t(t.texture_type()), t.true_mip_count(), strided ? uint32_t(gxm::get_stride_in_bytes(t)) : 0u};
+    // Two bindings can share the indices but use different palettes.
+    const auto format = gxm::get_format(t);
+    const auto base = gxm::get_base_format(format);
+    const uint32_t palette_size = base == SCE_GXM_TEXTURE_BASE_FORMAT_P4 ? 16 * 4
+        : base == SCE_GXM_TEXTURE_BASE_FORMAT_P8 ? 256 * 4 : 0;
+    const Address palette = palette_size ? Address(t.palette_addr) << 6 : 0;
+    const uint32_t identity[] = {address, uint32_t(format), gxm::get_width(t), gxm::get_height(t),
+        uint32_t(t.texture_type()), t.true_mip_count(), strided ? uint32_t(gxm::get_stride_in_bytes(t)) : 0u,
+        palette, palette_size};
     const uint64_t key = XXH3_64bits(identity, sizeof(identity));
     auto &entry = cache.entries[key];
-    if (!entry.id)
+    if (!entry.id) {
         entry.id = cache.next_id++;
+        entry.palette = palette;
+        entry.palette_size = palette_size;
+    }
     bound.id = entry.id;
     const bool unwritten = entry.checked_epoch
-        && mem_written_epoch(mem, entry.source, entry.footprint) < entry.checked_epoch;
+        && mem_written_epoch(mem, entry.source, entry.footprint) < entry.checked_epoch
+        && (!entry.palette_size || mem_written_epoch(mem, entry.palette, entry.palette_size) < entry.checked_epoch);
     if (unwritten && !texture_verify()) {
-        ++timing().clean;
+        timing().clean.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     return upload_texture(mem, t, out, entry, unwritten, why);
@@ -1547,11 +1624,11 @@ static bool bind_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &o
     DecodedTexture decoded;
     uint64_t hash = 0;
     const double decode_started = emscripten_get_now();
-    const bool decoded_ok = decode_texture(mem, t, scratch, decoded, entry.hash, hash, why);
-    timing().decode += emscripten_get_now() - decode_started;
+    const bool decoded_ok = decode_texture(mem, t, scratch, decoded, entry, hash, why);
+    add_elapsed(timing().decode_us, decode_started);
     if (!decoded_ok)
         return false;
-    ++timing().hashes;
+    timing().hashes.fetch_add(1, std::memory_order_relaxed);
     entry.checked_epoch = cache.epoch;
     entry.source = decoded.source;
     entry.footprint = decoded.footprint;
@@ -1559,10 +1636,10 @@ static bool bind_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &o
         return true;
     if (unwritten) {
         // VITA3K_TEXTURE_VERIFY: the bytes changed without a tracked write.
-        if (++timing().untracked <= 20)
+        if (timing().untracked.fetch_add(1, std::memory_order_relaxed) < 20)
             std::printf("[gxm-verify] untracked write to texture %08x (+%x bytes)\n", entry.source, entry.footprint);
     }
-    ++timing().decodes;
+    timing().decodes.fetch_add(1, std::memory_order_relaxed);
     entry.hash = hash;
     out.word(scene::Texture);
     out.word(entry.id);
@@ -1573,6 +1650,7 @@ static bool bind_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &o
     for (uint32_t level = 0; level < decoded.levels; ++level) {
         const auto [offset, size] = decoded.level_bytes[level];
         out.word(out.bytes(scratch.data.data() + offset, size, 4));
+        timing().tex_bytes.fetch_add(size, std::memory_order_relaxed);
         out.word(size);
     }
     return true;
@@ -1755,10 +1833,14 @@ static void begin_pass(WebContext &ctx, scene::Writer &out) {
     out.word(webgpu_color_format(color.colorFormat));
     out.word(color.width);
     out.word(color.height);
-    // Depth: a guest surface (2) keeps its contents on the GPU across scenes;
-    // without one the tile's on-chip buffer (1) is cleared per scene.
+    // Only memory-backed depth/stencil surfaces with forced load or store need
+    // contents preserved across scenes.
     const auto &depth = ctx.depth;
-    out.word(ctx.has_depth_surface ? 2 : 1);
+    const bool depth_backed = depth.depth_data || depth.stencil_data;
+    const bool persistent = ctx.has_depth_surface && depth_backed && (depth.force_load || depth.force_store);
+    out.word(persistent ? 2 : 1);
+    auto &passes_by_depth = persistent ? timing().persistent_depth_passes : timing().transient_depth_passes;
+    passes_by_depth.fetch_add(1, std::memory_order_relaxed);
     out.word(ctx.has_depth_surface ? static_cast<uint32_t>(depth.get_format()) : 0);
     out.word(ctx.has_depth_surface && depth.force_load ? 1 : 0);
     out.word(ctx.has_depth_surface && depth.force_store ? 1 : 0);
@@ -1928,6 +2010,7 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
         Converted &copy = converted[converted_count];
         copy.size = vertex_count * components * 4;
         float *dest = reinterpret_cast<float *>(out.reserve(copy.size, 4, copy.offset));
+        timing().converted_vb_bytes.fetch_add(copy.size, std::memory_order_relaxed);
         for (uint32_t v = 0; v < vertex_count; ++v) {
             const uint64_t at = uint64_t(v) * stride + attr.offset;
             for (uint32_t c = 0; c < components; ++c) {
@@ -1989,6 +2072,7 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
     } else {
         index_offset = out.bytes(indices.get(mem), size_t(count) * index_size, 4);
     }
+    timing().ib_bytes.fetch_add(size_t(index_count) * index_size, std::memory_order_relaxed);
 
     // Render info blocks (see renderer/src/vulkan/scene.cpp). Render pixels:
     // the surface times its downscale; the shaders see guest coordinates,
@@ -2032,6 +2116,8 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
     const uint32_t fs_info_offset = out.bytes(fs_info, sizeof(fs_info), scene::kUniformAlign);
     const uint32_t vs_uniforms = out.bytes(ctx.uniforms[0].data(), ctx.uniforms[0].size(), scene::kUniformAlign);
     const uint32_t fs_uniforms = out.bytes(ctx.uniforms[1].data(), ctx.uniforms[1].size(), scene::kUniformAlign);
+    timing().uniform_bytes.fetch_add(sizeof(vs_info) + sizeof(fs_info) + ctx.uniforms[0].size() + ctx.uniforms[1].size(),
+        std::memory_order_relaxed);
 
     // Viewport rect (vulkan sync_viewport_real, positive height) and scissor,
     // in render pixels.
@@ -2134,38 +2220,9 @@ static void consume_draw(WebContext &ctx, CommandHelper &h, MemState &mem, scene
 static bool wait_for_gpu_capacity() {
     const double started = emscripten_get_now();
     const int result = web_gxm_wait_capacity();
-    timing().queue_wait += emscripten_get_now() - started;
+    add_elapsed(timing().queue_wait_us, started);
     return result == 0;
 }
-
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
-// Threaded build: a finished scene moves into one of two slots and is posted
-// to the coordinator, which copies it out at once, frees the slot and encodes
-// it afterwards (in order with every other GXM operation). The guest thread
-// builds the next scene meanwhile and waits only for a slot still unread.
-struct PendingScene {
-    std::vector<uint32_t> words;
-    scene::Writer::Bytes data;
-    std::atomic<uint32_t> busy{0}; // 1 until the coordinator has copied it
-};
-static std::array<PendingScene, 2> pending_scenes;
-static unsigned next_pending_scene = 0;
-static bool post_scene(scene::Writer &out) {
-    PendingScene &slot = pending_scenes[next_pending_scene++ % pending_scenes.size()];
-    const double started = emscripten_get_now();
-    while (slot.busy.load(std::memory_order_acquire))
-        emscripten_futex_wait(reinterpret_cast<volatile void *>(&slot.busy), 1, 100.0);
-    timing().submit += emscripten_get_now() - started;
-    std::swap(slot.words, out.words);
-    std::swap(slot.data, out.data);
-    slot.busy.store(1, std::memory_order_release);
-    if (!browser::coordinator_post("gxm-submit-async", {reinterpret_cast<uintptr_t>(slot.words.data()),
-            slot.words.size(), reinterpret_cast<uintptr_t>(slot.data.data()), slot.data.size(),
-            reinterpret_cast<uintptr_t>(&slot.busy)}))
-        slot.busy.store(0, std::memory_order_release);
-    return true;
-}
-#endif
 
 // False when gxm_scene.js rejected the stream (its error is logged).
 static bool submit_scene(scene::Writer &out, MemState &mem) {
@@ -2175,23 +2232,24 @@ static bool submit_scene(scene::Writer &out, MemState &mem) {
     // is lost); the last append, an index list or a stream copy, may end
     // mid-word.
     out.data.extend(align(out.data.size(), 4), 0);
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
-    // A rejected stream is logged by the coordinator; it cannot answer here.
-    const bool posted = out.words.size() <= 1 || post_scene(out);
-    out.reset();
-    return posted;
-#endif
     int result = 0;
     if (out.words.size() > 1) {
         for (;;) {
             const double started = emscripten_get_now();
-            result = web_gxm_submit(out.words.data(), uint32_t(out.words.size()), out.data.data(), uint32_t(out.data.size()));
-            timing().submit += emscripten_get_now() - started;
+            uint32_t wait_us = 0, submit_us = UINT32_MAX;
+            result = web_gxm_submit(out.words.data(), uint32_t(out.words.size()), out.data.data(), uint32_t(out.data.size()),
+                &wait_us, &submit_us);
+            if (submit_us != UINT32_MAX) {
+                timing().submit_us.fetch_add(submit_us, std::memory_order_relaxed);
+                timing().queue_wait_us.fetch_add(wait_us, std::memory_order_relaxed);
+            } else {
+                // Older coordinators and the single Worker time submission here.
+                add_elapsed(timing().submit_us, started);
+            }
             if (result != 1) break;
             // Do not reset the writer or publish notifications until the
-            // complete stream has been accepted. No guest work runs during
-            // this browser wait, so the writer and copied bytes stay owned.
-            if (!wait_for_gpu_capacity()) { result = -1; break; }
+            // complete stream has been accepted, including Protocol 1 retries.
+            if (!wait_for_gpu_capacity() || gxm_failed.load(std::memory_order_acquire)) { result = -1; break; }
         }
     }
     out.reset();
@@ -2222,16 +2280,19 @@ static void write_texels(MemState &mem, scene::Writer &out, Address base, const 
     const uint32_t w = marked.x1 - marked.x0 + 1, h = marked.y1 - marked.y0 + 1;
     const uint8_t *guest = Ptr<const uint8_t>(base).get(mem);
     uint32_t data_offset = 0, mask_offset = 0xffffffffu;
-    uint8_t *texels = out.reserve(size_t(w) * h * g.pixel_bytes, 4, data_offset);
+    const size_t count = size_t(w) * h;
+    uint8_t *texels = out.reserve(count * g.pixel_bytes, 4, data_offset);
     for (uint32_t y = 0; y < h; ++y)
         for (uint32_t x = 0; x < w; ++x)
             std::memcpy(texels + (size_t(y) * w + x) * g.pixel_bytes, guest + g.byte_offset(marked.x0 + x, marked.y0 + y), g.pixel_bytes);
-    if (marked.count != w * h) {
-        uint8_t *mask = out.reserve(size_t(w) * h, 4, mask_offset);
+    const bool masked = marked.count != count;
+    if (masked) {
+        uint8_t *mask = out.reserve(count, 4, mask_offset);
         for (uint32_t y = 0; y < h; ++y)
             for (uint32_t x = 0; x < w; ++x)
                 mask[size_t(y) * w + x] = marks[size_t(marked.y0 + y) * g.width + marked.x0 + x] ? 0xff : 0;
     }
+    timing().tex_bytes.fetch_add(count * (g.pixel_bytes + masked), std::memory_order_relaxed);
     for (const uint32_t value : {uint32_t(scene::WriteTexels), base, marked.x0, marked.y0, w, h, data_offset, mask_offset})
         out.word(value);
 }
@@ -2242,6 +2303,7 @@ static std::vector<uint8_t> read_target(MemState &mem, const SurfaceReadback &r)
     const auto &g = r.geometry;
     require_guest(mem, r.address, g.footprint());
     std::vector<uint8_t> rows(size_t(g.width) * g.pixel_bytes * g.height);
+    timing().read_targets.fetch_add(1, std::memory_order_relaxed);
     if (web_gxm_sync_surface(r.address, rows.data(), g.width, g.height, g.pixel_bytes) != 0)
         unsupported("surface sync failed (see browser log)");
     return rows;
@@ -2264,8 +2326,8 @@ static void sync_surface(MemState &mem, const SurfaceReadback &r) {
     mem_mark_written(mem, r.address, g.footprint());
     // The GPU target and these bytes now agree (texels_in_target).
     rendered_targets()[r.address].rendered_epoch = advance_write_epoch(mem);
-    timing().sync += emscripten_get_now() - started;
-    ++timing().syncs;
+    add_elapsed(timing().sync_us, started);
+    timing().syncs.fetch_add(1, std::memory_order_relaxed);
 }
 
 // --- Transfers ----------------------------------------------------------------
@@ -2401,7 +2463,6 @@ static void prepare_transfer(MemState &mem, scene::Writer &out, const TransferIm
         }
         if (memory_newer.count)
             write_texels(mem, out, read.base, g, memory_newer, kept.data());
-        ++timing().syncs;
     }
     // Marked only now: the page epochs above had to show the guest's writes alone.
     for (const auto &read : reads)
@@ -2560,12 +2621,9 @@ static int transfer_downscale(MemState &mem, const SceGxmTransferImage &source_i
     return 0;
 }
 
-// NewFrame owns a host DisplayFrameInfo*, released here exactly like sync.cpp
-// new_frame (copied into display state, then deleted).
 [[gnu::noinline]] static void new_frame(State &state, DisplayState &display, DisplayFrameInfo *frame) {
     const std::lock_guard<std::mutex> guard(display.display_info_mutex);
     display.next_rendered_frame = *frame;
-    delete frame;
     state.should_display = true;
 }
 [[noreturn, gnu::noinline]] static void unknown_opcode(Command *cmd, MemState &mem) {
@@ -2574,6 +2632,8 @@ static int transfer_downscale(MemState &mem, const SceGxmTransferImage &source_i
     trace_scene(rest, mem);
     unsupported("command opcode not implemented");
 }
+// A waiter treats -1 as CommandErrorCodePending even after a wakeup.
+constexpr int command_failed = static_cast<int>(SCE_GXM_ERROR_DRIVER);
 // Guest-visible results of a command list (notifications, sync signals,
 // command statuses), published in order once its scene stream was accepted
 // and, with surface sync, its rendered surfaces are back in guest memory.
@@ -2583,15 +2643,18 @@ struct Completion {
     uint32_t value;  // notification value or sync timestamp
     int *status;
 };
-// One per submit_command_list call: a surface sync or a sync-object wait
-// suspends the guest thread, and another thread may submit meanwhile.
+// Keep inline lists ordered through sync waits. The display callback can
+// present and signal the sync object without taking gxm_mutex.
 struct Submission {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    std::lock_guard<std::recursive_mutex> lock{gxm_mutex};
+#endif
     std::vector<Completion> completions;
     std::vector<SurfaceReadback> readbacks;
     int result = 0;
 };
 [[gnu::noinline]] static void publish(State &state, MemState &mem, scene::Writer &out, Submission &sub) {
-    if (!submit_scene(out, mem))
+    if (gxm_failed.load(std::memory_order_acquire) || !submit_scene(out, mem))
         unsupported("scene submission failed (see browser log)");
     for (const auto &readback : sub.readbacks)
         sync_surface(mem, readback);
@@ -2599,6 +2662,9 @@ struct Submission {
     bool notified = false;
     {
         std::unique_lock<std::mutex> lock(state.notification_mutex);
+        // Presentation can fail independently, including during readback.
+        if (gxm_failed.load(std::memory_order_acquire))
+            unsupported("GXM failed before publication (see browser log)");
         for (const auto &c : sub.completions) {
             if (c.kind == Completion::Notification) {
                 *Ptr<uint32_t>(c.address).get(mem) = c.value;
@@ -2606,15 +2672,12 @@ struct Submission {
             }
         }
     }
-    for (const auto &c : sub.completions) {
+    for (auto &c : sub.completions) {
         if (c.kind == Completion::SyncSignal)
             subject_done(Ptr<SceGxmSyncObject>(c.address).get(mem), c.value);
         else if (c.kind == Completion::Status) {
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
             set_status(c.status, static_cast<int>(c.value));
-#else
-            *c.status = static_cast<int>(c.value);
-#endif
+            c.status = nullptr; // The waiting caller can now leave its stack frame.
         }
     }
     sub.completions.clear();
@@ -2626,6 +2689,16 @@ static void release_command(Context *ctx, Command *cmd) {
     if (ctx) ctx->free_func(cmd);
     else generic_command_free(cmd);
 }
+static void fail_commands(Context *ctx, Command *cursor) {
+    for (Command *cmd = cursor; cmd; cmd = cmd->next)
+        if (cmd->status)
+            set_status(cmd->status, command_failed);
+    while (cursor) {
+        Command *cmd = cursor;
+        cursor = cmd->next;
+        release_command(ctx, cmd);
+    }
+}
 // Consumes the commands from `cursor` on. It holds no locals with
 // destructors and no try: under Emscripten's JS exceptions either would send
 // every call below through an invoke_* wrapper, whose 64-bit arguments are
@@ -2634,6 +2707,10 @@ static void release_command(Context *ctx, Command *cmd) {
 static void consume_commands(State &state, Context *ctx, Command *&cursor, MemState &mem, scene::Writer &out,
     Submission &sub) {
     while (Command *cmd = cursor) {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        if (gxm_failed.load(std::memory_order_acquire))
+            unsupported("GXM failed while consuming commands (see browser log)");
+#endif
         CommandHelper helper(cmd);
         int code = 0;
         if (sub.result == 0) switch (cmd->opcode) {
@@ -2653,9 +2730,12 @@ static void consume_commands(State &state, Context *ctx, Command *&cursor, MemSt
                 end_pass(out);
                 break;
             }
-            web.samples = target->multisample_mode != SCE_GXM_MULTISAMPLE_NONE ? 2 : 1;
-            web.downscale = color->downscale ? 2 : 1;
-            web.internal_scale = surface_scale(color->width * web.downscale, color->height * web.downscale);
+            const bool msaa = target->multisample_mode != SCE_GXM_MULTISAMPLE_NONE;
+            if (msaa && color->downscale)
+                timing().msaa_down_passes.fetch_add(1, std::memory_order_relaxed);
+            web.samples = msaa && !color->downscale ? 2 : 1;
+            web.downscale = !msaa && color->downscale ? 2 : 1;
+            web.internal_scale = surface_scale(color->width, color->height, web.downscale);
             web.record.color_surface = *color;
             web.has_surface = true;
             web.has_depth_surface = depth && !depth->disabled();
@@ -2701,12 +2781,18 @@ static void consume_commands(State &state, Context *ctx, Command *&cursor, MemSt
             const auto timestamp = helper.pop<uint32_t>();
             if (!sync) unsupported("sync wait without object");
             require_guest(mem, sync.address(), sizeof(SceGxmSyncObject));
-            // A signal earlier in this list must be visible to the wait, and
-            // the shared stream must be sent before the thread may suspend
-            // (another thread's submission would reset it).
+            // A signal earlier in this list must be visible to the wait.
             if ((!sub.completions.empty() || out.words.size() > 1) && !out.pass_open)
                 publish(state, mem, out, sub);
-            if (wishlist(sync.get(mem), timestamp) != SyncWaitResult::Ready)
+            const auto result = wishlist(sync.get(mem), timestamp);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+            // BeginScene waits for the display queue, which stops before the
+            // last scene drains. A real failure still prevents publication.
+            if (result == SyncWaitResult::Shutdown && static_cast<WebState &>(state).env.display.abort.load()
+                && !gxm_failed.load(std::memory_order_acquire))
+                break;
+#endif
+            if (result != SyncWaitResult::Ready)
                 sub.result = -1;
             break;
         }
@@ -2720,8 +2806,7 @@ static void consume_commands(State &state, Context *ctx, Command *&cursor, MemSt
             break;
         }
         case CommandOpcode::Nop:
-            // sceGxmFinish: every scene was submitted synchronously and no
-            // guest-visible result waits on the GPU.
+            // sceGxmFinish orders command lists without a GPU completion fence.
             code = helper.pop<int>();
             break;
         case CommandOpcode::TransferFill: {
@@ -2757,8 +2842,10 @@ static void consume_commands(State &state, Context *ctx, Command *&cursor, MemSt
         default:
             unknown_opcode(cmd, mem);
         }
+        if (sub.result != 0 && !survey_mode())
+            unsupported("GXM command failed (see browser log)");
         if (cmd->status)
-            sub.completions.push_back({Completion::Status, 0, uint32_t(sub.result == 0 ? code : -1), cmd->status});
+            sub.completions.push_back({Completion::Status, 0, uint32_t(sub.result == 0 ? code : command_failed), cmd->status});
         cursor = cmd->next;
         release_command(ctx, cmd);
     }
@@ -2768,52 +2855,42 @@ static void consume_commands(State &state, Context *ctx, Command *&cursor, MemSt
 // when the list was submitted: guest writes after the submission belong to a
 // newer epoch, which the texture checks see even if the list is consumed later.
 static void consume_list(State &state, Context *ctx, Command *first, uint32_t epoch) {
-    GXM_GUARD;
-    const double started = emscripten_get_now();
-    auto &mem = static_cast<WebState &>(state).mem;
-    texture_cache().epoch = epoch;
-    auto &out = scene::writer();
-    out.reset();
     Submission sub;
+    if (gxm_failed.load(std::memory_order_acquire))
+        return fail_commands(ctx, first);
+    auto &web = static_cast<WebState &>(state);
+    auto &mem = web.env.mem;
     Command *cursor = first;
-    std::exception_ptr failure;
-    while (cursor) {
-        try {
-            consume_commands(state, ctx, cursor, mem, out, sub);
-        } catch (const std::exception &error) {
-            // `cursor` is the command that threw.
-            Command *failed = cursor;
-            cursor = failed->next;
-            if (survey_mode()) {
+    try {
+        const double started = emscripten_get_now();
+        texture_cache().epoch = epoch;
+        auto &out = scene::writer();
+        out.reset();
+        while (cursor) {
+            try {
+                consume_commands(state, ctx, cursor, mem, out, sub);
+            } catch (const std::exception &error) {
+                if (!survey_mode()) throw;
                 if (++survey_counts()[error.what()] == 1)
                     std::printf("[gxm-survey] first: %s\n", error.what());
+                Command *failed = cursor;
                 if (failed->status)
-                    sub.completions.push_back({Completion::Status, 0, uint32_t(sub.result == 0 ? 0 : -1), failed->status});
+                    sub.completions.push_back({Completion::Status, 0, uint32_t(sub.result == 0 ? 0 : command_failed), failed->status});
+                cursor = failed->next;
                 release_command(ctx, failed);
-                continue;
-            }
-            // No later notification/status may acknowledge a failed batch.
-            failure = std::current_exception();
-            // A thread waiting for a status in this batch must still wake.
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
-            for (Command *dead = failed; dead; dead = dead->next)
-                if (dead->status && *dead->status == CommandErrorCodePending)
-                    set_status(dead->status, -1);
-#endif
-            release_command(ctx, failed);
-            while (cursor) {
-                Command *next = cursor->next;
-                release_command(ctx, cursor);
-                cursor = next;
             }
         }
-    }
-    if (!failure)
         publish(state, mem, out, sub);
-    timing().build += emscripten_get_now() - started;
-    if (failure) std::rethrow_exception(failure);
-    if (sub.result != 0 && !survey_mode())
-        unsupported("GXM command failed (see browser log)");
+        add_elapsed(timing().build_us, started);
+    } catch (...) {
+        if (!survey_mode())
+            browser::fail_gxm(web.env);
+        for (const auto &c : sub.completions)
+            if (c.status)
+                set_status(c.status, command_failed);
+        fail_commands(ctx, cursor);
+        throw;
+    }
 }
 
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
@@ -2822,6 +2899,7 @@ static void consume_list(State &state, Context *ctx, Command *first, uint32_t ep
 // consumer at most about a frame behind the guest (its uniform rings).
 namespace {
 struct QueuedList {
+    State *state;
     Context *ctx;
     Command *first;
     uint32_t epoch;
@@ -2832,7 +2910,7 @@ struct SceneQueue {
     std::deque<QueuedList> lists;
     bool busy = false;
     bool started = false; // the thread is detached, so not joinable
-    State *state = nullptr;
+    size_t inline_active = 0;
 };
 SceneQueue &scene_queue() {
     static SceneQueue queue;
@@ -2849,11 +2927,11 @@ void scene_thread_main(SceneQueue &queue) {
         lock.unlock();
         queue.room.notify_all();
         try {
-            consume_list(*queue.state, item.ctx, item.first, item.epoch);
+            consume_list(*item.state, item.ctx, item.first, item.epoch);
         } catch (const std::exception &error) {
-            // Nobody waits for this list's result; report it like the inline
-            // path would have through the guest thread.
             std::fprintf(stderr, "[vita3k-web] GXM scene failed: %s\n", error.what());
+        } catch (...) {
+            std::fprintf(stderr, "[vita3k-web] GXM scene failed with an unknown exception\n");
         }
         lock.lock();
         queue.busy = false;
@@ -2866,17 +2944,25 @@ void scene_thread_main(SceneQueue &queue) {
 void drain_scene_queue() {
     auto &queue = scene_queue();
     std::unique_lock<std::mutex> lock(queue.mutex);
-    queue.idle.wait(lock, [&] { return queue.lists.empty() && !queue.busy; });
+    queue.idle.wait(lock, [&] { return queue.lists.empty() && !queue.busy && queue.inline_active == 0; });
 }
 #endif
 
 void submit_command_list(State &state, Context *ctx, CommandList &list) {
     if (!list.first) return;
-    // Writes after this point (the guest's next scene, stream-ordered
-    // transfer fills) belong to a new epoch the next check will see.
-    const uint32_t epoch = mem_next_write_epoch(static_cast<WebState &>(state).mem);
     Command *first = list.first;
     reset_command_list(list);
+    if (gxm_failed.load(std::memory_order_acquire)) {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        // Freeing a context command advances the oldest slot of its ring.
+        // Earlier lists must release their slots first.
+        if (ctx) drain_scene_queue();
+#endif
+        return fail_commands(ctx, first);
+    }
+    // Writes after this point (the guest's next scene, stream-ordered
+    // transfer fills) belong to a new epoch the next check will see.
+    const uint32_t epoch = mem_next_write_epoch(static_cast<WebState &>(state).env.mem);
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
     if (async_scenes()) {
         auto &queue = scene_queue();
@@ -2884,15 +2970,29 @@ void submit_command_list(State &state, Context *ctx, CommandList &list) {
             std::unique_lock<std::mutex> lock(queue.mutex);
             if (!queue.started) {
                 queue.started = true;
-                queue.state = &state;
                 std::thread(scene_thread_main, std::ref(queue)).detach();
             }
             queue.room.wait(lock, [&] { return queue.lists.size() < kMaxQueuedLists; });
-            queue.lists.push_back({ctx, first, epoch});
+            queue.lists.push_back({&state, ctx, first, epoch});
         }
         queue.work.notify_one();
         return;
     }
+    // Track active inline consumers for drain_scene_queue without holding
+    // scene_queue().mutex across consume_list or WaitSyncObject.
+    struct InlineGuard {
+        SceneQueue &queue;
+        explicit InlineGuard(SceneQueue &q) : queue(q) {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            ++queue.inline_active;
+        }
+        ~InlineGuard() {
+            std::lock_guard<std::mutex> lock(queue.mutex);
+            if (--queue.inline_active == 0 && queue.lists.empty() && !queue.busy)
+                queue.idle.notify_all();
+        }
+    };
+    const InlineGuard inline_guard(scene_queue());
 #endif
     consume_list(state, ctx, first, epoch);
 }
@@ -2908,7 +3008,8 @@ int wait_for_status(State &, int *status, int signal, bool equal) {
 #endif
 }
 void finish(State &s, Context *ctx) {
-    send_single_command(s, ctx, CommandOpcode::Nop, true, 1);
+    if (send_single_command(s, ctx, CommandOpcode::Nop, true, 1) < 0)
+        unsupported("GXM finish failed (see browser log)");
 }
 } // namespace renderer
 
@@ -2916,17 +3017,27 @@ namespace browser {
 // Presentation hook (vita_display_bridge.cpp): a frame whose base is a GPU
 // render target is shown from the GPU; otherwise the caller presents guest
 // memory.
-bool gxm_present_gpu_target(Address base) {
-    GXM_GUARD;
+bool gxm_present_gpu_target(EmuEnvState &env, uint32_t base) {
+    // The scene thread can be waiting for this display callback under gxm_mutex.
+    if (gxm_failed.load(std::memory_order_acquire))
+        unsupported("GXM already failed (see browser log)");
     int result;
-    while ((result = web_gxm_present(base)) == 2) {
-        if (!renderer::wait_for_gpu_capacity())
+    uint32_t wait_us = 0;
+    while ((result = web_gxm_present(base, &wait_us)) == 2) {
+        if (!renderer::wait_for_gpu_capacity() || gxm_failed.load(std::memory_order_acquire)) {
+            fail_gxm(env);
             unsupported("GXM presentation queue failed (see browser log)");
+        }
+        wait_us = 0;
     }
-    if (result < 0)
+    if (wait_us)
+        timing().queue_wait_us.fetch_add(wait_us, std::memory_order_relaxed);
+    if (result < 0) {
+        fail_gxm(env);
         unsupported("GXM presentation failed (see browser log)");
+    }
     GXM_TRACE("present %08x %s\n", base, result == 1 ? "gpu" : "guest memory");
-    ++trace_presents;
+    trace_presents.fetch_add(1, std::memory_order_relaxed);
     return result == 1;
 }
 } // namespace browser

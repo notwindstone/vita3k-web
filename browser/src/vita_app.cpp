@@ -34,7 +34,6 @@
 #ifdef VITA3K_WEB_FIBERS
 #include "guest_thread_runtime.h"
 #endif
-#include "gxm_webgpu_bridge.h"
 #ifdef VITA3K_WEB_THREADS
 #include "thread_bridge.h"
 #endif
@@ -57,8 +56,12 @@
 #include <touch/functions.h>
 #include <touch/state.h>
 #include <emscripten/emscripten.h>
+#ifdef VITA3K_WEB_THREADS
+#include <emscripten/threading.h>
+#endif
 
 #include "gles_webgl_bridge.h"
+#include "gxm_webgpu_bridge.h"
 #include "hle_stub_intrinsics.h"
 #include "ime_bridge.h"
 #include "msg_dialog_bridge.h"
@@ -97,25 +100,65 @@ EM_ASYNC_JS(void, web_yield_to_event_loop, (), {
 });
 #endif
 
-// Host input (worker.js 'input'): SCE_CTRL_* button mask and stick axes in
-// [-1, 1] (lx, ly, rx, ry), set between event-loop turns and applied to the
-// guest pad by the run loop.
-static std::uint32_t g_host_buttons = 0;
-static std::array<float, 4> g_host_axes{};
-static std::atomic<bool> g_host_input_changed = false;
-static std::mutex g_host_input_mutex;
-// Front touchscreen fingers (worker.js 'touch'): down/move/up events in
-// coordinates normalized to the game picture, queued between event-loop turns
-// and handed to touch.cpp as SDL finger events by the run loop.
-struct HostTouch { std::int32_t finger, phase; float x, y; };
-static std::vector<HostTouch> g_host_touches;
-
 namespace {
+
+#ifdef VITA3K_WEB_THREADS
+std::atomic<uint32_t> launcher_generation{0};
+std::atomic<bool> gxm_fatal{false};
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+#endif
+
+void wake_launcher() {
+#ifdef VITA3K_WEB_THREADS
+    launcher_generation.fetch_add(1, std::memory_order_release);
+    emscripten_futex_wake(&launcher_generation, 1);
+#endif
+}
+
+struct HostPad { std::uint32_t buttons; std::array<float, 4> axes; };
+struct HostTouch { std::int32_t finger, phase; float x, y; };
+struct HostInput {
+    std::optional<HostPad> pad;
+    std::vector<HostTouch> touches;
+};
+std::atomic<HostInput *> pending_input{nullptr};
+#ifdef VITA3K_WEB_THREADS
+static_assert(decltype(pending_input)::is_always_lock_free);
+#endif
+HostInput input_buffers[2];
+unsigned next_input = 0;
+
+// The coordinator is the sole producer. Reclaim a still-pending batch or
+// alternate buffers if the launcher took it. The launcher finishes one
+// batch before its next exchange, so the other buffer is always writable.
+template <typename Update>
+void publish_input(Update update) {
+    HostInput *input = pending_input.exchange(nullptr, std::memory_order_acq_rel);
+    if (!input) {
+        input = &input_buffers[next_input];
+        next_input ^= 1;
+        input->pad.reset();
+        input->touches.clear();
+    }
+    update(*input);
+    pending_input.store(input, std::memory_order_release);
+    wake_launcher();
+}
 
 const char *app_import_name(uint32_t nid) {
     if (const char *name = browser::gles::import_name(nid)) return name;
     return ::import_name(nid);
 }
+
+#ifdef VITA3K_WEB_THREADS
+void fail_guest_import(EmuEnvState &env, uint32_t nid, const char *message) {
+    std::fprintf(stderr, "[vita3k-web] guest import error (%s): %s\n", app_import_name(nid), message);
+    // An exception outside GXM can also strand guests on GPU notifications.
+    if (!env.display.abort.load())
+        browser::fail_gxm(env);
+    gxm_fatal.store(true, std::memory_order_release);
+}
+#endif
 
 // Staged launch configuration. Plain POD + std::string; set from JS/bench
 // before vita3k_web_run_app(). One app per process, like the desktop flow.
@@ -444,10 +487,6 @@ static int build_aot_at_load(EmuEnvState &env) {
 }
 #endif
 
-// Implementation shared by the exported entry point below, which reports its
-// result through the host exit hook.
-extern "C" void vita3k_web_set_pad(std::uint32_t buttons, float lx, float ly, float rx, float ry);
-
 static int run_app_impl() {
     const auto &config = launch_config();
     if (config.title_id.empty()) {
@@ -499,30 +538,23 @@ static int run_app_impl() {
     // Atomic: in the threaded build every guest thread runs the import callback.
     std::atomic<bool> exited = false;
     std::atomic<int> exit_code = 0;
-    std::atomic<unsigned> imports = 0;
+    std::atomic<bool> strict_failed = false;
     // Wall time charged to the HLE callback (import dispatch + module body).
     // Subtracting it, the JIT phase counters and the wall clock separates
     // "import handling" from "JIT compile" and "JIT dispatch".
     double hle_ms = 0.0;
     std::atomic<unsigned> frames_presented = 0;
-    // The progress report clock and the HLE profile, shared by guest threads.
-#ifdef VITA3K_WEB_THREADS
-    using ReportMutex = std::mutex;
-#else
-    // One guest thread runs at a time; the import callback must stay cheap.
-    struct ReportMutex { void lock() {} void unlock() {} };
-#endif
-    ReportMutex report_mutex;
+    std::mutex diagnostics_mutex;
     std::unordered_map<std::uint32_t, std::pair<unsigned, double>> hle_nids;
-    // Last import (NID, PC) per thread under VITA3K_HLE_PROFILE: where a parked thread waits.
-    std::unordered_map<SceUID, std::pair<std::uint32_t, Address>> last_import;
 #ifdef VITA3K_WEB_THREADS
+    std::atomic<unsigned> trace_sequence = 0;
     // Per guest thread: its last import and where it is in the import callback
     // (0 guest code, 1 import, 2 dialog/IME sync, 3 frame present). The owning
     // thread writes with relaxed stores and diagnostics read them; the map only
-    // changes under report_mutex, the first time a thread imports. Hundreds of
+    // changes under diagnostics_mutex, the first time a thread imports. Hundreds of
     // thousands of imports per second must not share a lock.
     struct ThreadTrace {
+        std::atomic<unsigned> imports{0};
         std::atomic<std::uint32_t> nid{0};
         std::atomic<Address> pc{0};
         std::atomic<int> phase{-1};
@@ -534,7 +566,7 @@ static int run_app_impl() {
         thread_local const void *cached_owner = nullptr;
         if (cached && cached_tid == tid && cached_owner == &traces)
             return *cached;
-        const std::lock_guard<ReportMutex> guard(report_mutex);
+        const std::lock_guard<std::mutex> guard(diagnostics_mutex);
         auto &slot = traces[tid];
         if (!slot)
             slot = std::make_unique<ThreadTrace>();
@@ -543,16 +575,26 @@ static int run_app_impl() {
         cached_owner = &traces;
         return *cached;
     };
-#endif
+    const auto import_count = [&] {
+        const std::lock_guard<std::mutex> guard(diagnostics_mutex);
+        unsigned count = 0;
+        for (const auto &[id, trace] : traces)
+            count += trace->imports.load(std::memory_order_relaxed);
+        return count;
+    };
+#else
+    unsigned imports = 0;
+    const auto import_count = [&] { return imports; };
+    std::unordered_map<SceUID, std::pair<std::uint32_t, Address>> last_import;
     // The last imports of every thread, printed when a guest thread fails.
     struct ImportRecord { unsigned sequence; SceUID tid; std::uint32_t nid; Address pc, lr; };
     std::array<ImportRecord, 128> recent_imports{};
+#endif
     // Wall time the root loop spends asleep (every fiber parked) and in event-loop turns.
     double idle_ms = 0, yield_ms = 0;
     // Per-NID call counts and inclusive wall time (VITA3K_HLE_PROFILE=1): two
     // clock reads and a map update per import, so off by default.
     const bool hle_profile = std::getenv("VITA3K_HLE_PROFILE") != nullptr;
-    auto last_report = std::chrono::steady_clock::now();
     const char *trace_option = std::getenv("VITA3K_TRACE_HLE");
     const bool trace_hle = trace_option && std::strcmp(trace_option, "1") == 0;
     // A call into a system function this build has no HLE body for returns 0
@@ -562,6 +604,10 @@ static int run_app_impl() {
     const char *strict_option = std::getenv("VITA3K_STRICT_IMPORTS");
     const bool strict_imports = strict_option && std::strcmp(strict_option, "1") == 0;
     std::set<std::uint32_t> missing_reported;
+    const auto missing_nids = [&] {
+        const std::lock_guard<std::mutex> guard(env->kernel.mutex);
+        return env->missing_nids;
+    };
 #ifdef VITA3K_USE_WASM_JIT
     // Guest-rate diagnosis. The retail rate is the product of JIT compilation
     // (emit/install) and execution (run_js_calls), so report instructions over
@@ -569,22 +615,43 @@ static int run_app_impl() {
     // and regions, cache hits, invalidations (self-modifying code) and the
     // slow-path memory breakdown in the per-CPU profile.
     const auto jit_started = std::chrono::steady_clock::now();
-    const auto jit_report = [&](const char *tag, bool verbose) {
+    const auto jit_report = [&](const char *tag) {
 #ifdef VITA3K_WEB_THREADS
         // Guest host threads are created and erased concurrently.
         const auto report_threads = [&] {
             const std::lock_guard<std::mutex> threads_guard(env->kernel.mutex);
             return env->kernel.threads;
         }();
+        // Trace records live until Cleanup joins the guest threads.
+        std::unordered_map<SceUID, ThreadTrace *> report_traces;
+        {
+            const std::lock_guard<std::mutex> guard(diagnostics_mutex);
+            for (const auto &[id, active] : report_threads) {
+                if (const auto it = traces.find(id); it != traces.end())
+                    report_traces.emplace(id, it->second.get());
+            }
+        }
 #else
         const auto &report_threads = env->kernel.threads;
 #endif
+        const unsigned total_imports = import_count();
+        double total_hle_ms = 0;
+        std::vector<std::pair<std::uint32_t, std::pair<unsigned, double>>> ranked;
+        if (hle_profile) {
+            const std::lock_guard<std::mutex> guard(diagnostics_mutex);
+            total_hle_ms = hle_ms;
+            ranked.assign(hle_nids.begin(), hle_nids.end());
+        }
         std::uint64_t total = 0, hottest = 0;
+        SceUID hottest_id = -1;
         for (const auto &[id, active] : report_threads) {
             if (!active || !active->cpu || !active->cpu->cpu) continue;
             const auto count = static_cast<WasmJitCPU &>(*active->cpu->cpu).instructions_executed();
             total += count;
-            if (count > hottest) hottest = count;
+            if (count > hottest) {
+                hottest = count;
+                hottest_id = id;
+            }
         }
         const double seconds = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - jit_started).count();
@@ -595,13 +662,10 @@ static int run_app_impl() {
         std::printf("[vita3k-web] jit[%s] elapsed=%.1fs insns=%llu rate_mips=%.2f imports=%u threads=%zu hle_ms=%.1f frames=%u guest_ms=%.0f idle_ms=%.0f yield_ms=%.0f\n",
             tag, seconds, static_cast<unsigned long long>(total),
             seconds > 0.0 ? static_cast<double>(total) / seconds / 1e6 : 0.0,
-            imports.load(), report_threads.size(), hle_ms, frames_presented.load(), guest_ms, idle_ms, yield_ms);
+            total_imports, report_threads.size(), total_hle_ms, frames_presented.load(), guest_ms, idle_ms, yield_ms);
         browser::gxm_timing_report();
-        if (!verbose) return;
         // Which import owns the wall clock, and is it many cheap calls (spin) or
         // few expensive ones (blocking/decompression)? Sorted by total ms.
-        std::vector<std::pair<std::uint32_t, std::pair<unsigned, double>>> ranked(
-            hle_nids.begin(), hle_nids.end());
         std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
             return a.second.second > b.second.second;
         });
@@ -633,27 +697,40 @@ static int run_app_impl() {
                 static_cast<unsigned long long>(jit.regions_formed()),
                 static_cast<unsigned long long>(jit.cache_hits()),
                 static_cast<unsigned long long>(jit.invalidated_blocks()));
-            if (jit.instructions_executed() == hottest)
+            if (id == hottest_id)
                 std::printf("[vita3k-web] jit profile %d: %s\n", id, jit.get_profile().c_str());
         }
         for (const auto &[id, active] : report_threads) {
 #ifdef VITA3K_WEB_THREADS
-            // Caller holds report_mutex, which guards the trace map.
-            const auto trace = traces.find(id);
-            if (!active || trace == traces.end()) continue;
+            const auto trace = report_traces.find(id);
+            if (!active || trace == report_traces.end()) continue;
             const std::uint32_t last_nid = trace->second->nid.load(std::memory_order_relaxed);
             const Address last_pc = trace->second->pc.load(std::memory_order_relaxed);
-            const std::unique_lock<std::mutex> status_guard(active->mutex, std::try_to_lock);
 #else
             const auto last = last_import.find(id);
             if (!active || last == last_import.end()) continue;
             const std::uint32_t last_nid = last->second.first;
             const Address last_pc = last->second.second;
 #endif
+            const ThreadStatus status = active->status;
             std::printf("[vita3k-web] thread=%d %s status=%d last_import=%s PC=%08x\n", id,
-                active->name.c_str(), static_cast<int>(active->status),
+                active->name.c_str(), static_cast<int>(status),
                 app_import_name(last_nid), last_pc);
         }
+#ifdef VITA3K_WEB_THREADS
+        std::fprintf(stderr, "[vita3k-web] threads imports=%u vblank=%llu (tid:name:last HLE PC:status:phase):", total_imports,
+            static_cast<unsigned long long>(env->display.vblank_count.load()));
+        for (const auto &[tid, t] : report_threads) {
+            const auto trace = report_traces.find(tid);
+            const bool traced = trace != report_traces.end();
+            const ThreadStatus status = t->status;
+            std::fprintf(stderr, " %d:%s:%08x:%d:%d", tid, t->name.c_str(),
+                traced ? trace->second->pc.load(std::memory_order_relaxed) : 0, static_cast<int>(status),
+                traced ? trace->second->phase.load(std::memory_order_relaxed) : -1);
+        }
+        std::fprintf(stderr, "\n");
+        std::fprintf(stderr, "[vita3k-web] coordinator waits (5 s):%s\n", browser::coordinator_report().c_str());
+#endif
     };
 #endif
     struct Cleanup {
@@ -662,15 +739,23 @@ static int run_app_impl() {
 #ifdef VITA3K_WEB_FIBERS
         vita3k::web::GuestThreadRuntime &runtime;
 #endif
-        ~Cleanup() {
 #ifdef VITA3K_WEB_THREADS
+        bool stopped = false;
+        void stop_threads() {
+            if (stopped) return;
             // The import callbacks capture this function's stack. Stop and
             // reap every host thread before those captures go out of scope.
+            browser::abort_gxm_waits(env);
             env.kernel.process_exit();
-            env.display.abort = true;
             if (env.display.vblank_thread && env.display.vblank_thread->joinable())
                 env.display.vblank_thread->join();
+            browser::drain_gxm_scenes();
+            browser::set_gxm_failure_callback(nullptr);
+            stopped = true;
+        }
+        ~Cleanup() { stop_threads(); }
 #else
+        ~Cleanup() {
 #ifdef VITA3K_WEB_FIBERS
             // Never release guest memory while a suspended HLE frame refers to it.
             if (!runtime.shutdown()) std::terminate();
@@ -678,22 +763,32 @@ static int run_app_impl() {
             if (thread) { env.kernel.threads.erase(thread->id); thread.reset(); }
             env.kernel.deinit(env.mem);
             deinit_mem(env.mem);
-#endif
         }
+#endif
     } cleanup{*env, thread
 #ifdef VITA3K_WEB_FIBERS
         , runtime
 #endif
     };
+#ifdef VITA3K_WEB_THREADS
+    browser::set_gxm_failure_callback([] {
+        gxm_fatal.store(true, std::memory_order_release);
+        wake_launcher();
+    });
+#endif
     try {
         if (!env->kernel.init(env->mem, [&](CPUState &cpu, uint32_t nid, SceUID tid) {
-                const unsigned import_sequence = ++imports;
 #ifdef VITA3K_WEB_THREADS
+            try {
+                const unsigned import_sequence = trace_hle ? ++trace_sequence : 0;
                 ThreadTrace &trace = trace_for(tid);
+                // One writer per guest thread. Reports only load the counter.
+                trace.imports.store(trace.imports.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                 trace.nid.store(nid, std::memory_order_relaxed);
                 trace.pc.store(read_pc(cpu), std::memory_order_relaxed);
                 trace.phase.store(1, std::memory_order_relaxed);
 #else
+                const unsigned import_sequence = ++imports;
                 recent_imports[import_sequence % recent_imports.size()] = { import_sequence, tid, nid, read_pc(cpu), read_lr(cpu) };
 #endif
                 if (trace_hle) {
@@ -702,31 +797,11 @@ static int run_app_impl() {
                         read_reg(cpu, 0), read_reg(cpu, 1), read_reg(cpu, 2), read_reg(cpu, 3), read_lr(cpu));
                     std::fflush(stderr);
                 }
-                // Boot imports are traced one by one; afterwards progress is
-                // reported on a wall-clock period, not per import (retail
-                // titles make 100k+ imports per second).
-                if (import_sequence < 400 || (import_sequence & 1023) == 0) {
-                    const std::lock_guard<ReportMutex> guard(report_mutex);
-                    bool report = import_sequence < 400;
-                    const auto now = std::chrono::steady_clock::now();
-                    if (!report && now - last_report >= std::chrono::seconds(5)) {
-                        last_report = now;
-                        report = true;
-                    }
-                    if (report) {
-                        std::printf("[vita3k-web] Vita import #%u: %s NID=%08x PC=%08x\n",
-                            import_sequence, app_import_name(nid), nid, read_pc(cpu));
-#ifdef VITA3K_USE_WASM_JIT
-                        jit_report("progress", true);
-#endif
-                    }
-                }
                 bool missing = false;
                 const auto dispatch = [&] {
                     if (browser::gles::call_import(*env, cpu, nid))
                         return;
-                    missing = !has_hle_implementation(nid);
-                    ::call_import(*env, cpu, nid, tid);
+                    missing = !::call_import(*env, cpu, nid, tid);
                 };
                 if (hle_profile) {
 #ifndef VITA3K_WEB_THREADS // the thread trace above records it there
@@ -736,7 +811,7 @@ static int run_app_impl() {
                     dispatch();
                     const double hle_cost = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - hle_started).count();
-                    const std::lock_guard<ReportMutex> guard(report_mutex);
+                    const std::lock_guard<std::mutex> guard(diagnostics_mutex);
                     hle_ms += hle_cost;
                     auto &hle_slot = hle_nids[nid];
                     ++hle_slot.first;
@@ -745,7 +820,7 @@ static int run_app_impl() {
                     dispatch();
                 }
                 if (missing && !strict_imports) {
-                    const std::lock_guard<ReportMutex> guard(report_mutex);
+                    const std::lock_guard<std::mutex> guard(diagnostics_mutex);
                     if (missing_reported.insert(nid).second)
                         std::printf("[vita3k-web] missing function %s (NID=%08x) called on thread %d: it returns 0, as on desktop Vita3K\n",
                             app_import_name(nid), nid, tid);
@@ -775,14 +850,30 @@ static int run_app_impl() {
 #endif
                 // Module-start imports run before the main thread exists.
                 // Stop the importing thread, not a possibly-null main thread.
-                if (strict_imports && !env->missing_nids.empty()) {
-                    const auto active = env->kernel.threads.find(tid);
-                    if (active != env->kernel.threads.end()) active->second->exit_delete(false);
+                if (strict_imports && (missing || strict_failed.load())) {
+                    strict_failed = true;
+                    if (const auto active = env->kernel.get_thread(tid))
+                        active->exit_delete(false);
+                    wake_launcher();
                 }
-            }, false)) return -3;
+#ifdef VITA3K_WEB_THREADS
+            } catch (const std::exception &error) {
+                fail_guest_import(*env, nid, error.what());
+            } catch (...) {
+                fail_guest_import(*env, nid, "unknown exception");
+            }
+            // fail_gxm wakes waiters before its launcher callback runs.
+            if (gxm_fatal.load(std::memory_order_acquire) || env->display.abort.load()) {
+                if (const auto active = env->kernel.get_thread(tid))
+                    active->exit_delete(false);
+                wake_launcher();
+            }
+#endif
+        }, false)) return -3;
         env->kernel.process_exit_callback = [&](int status, std::optional<AppLaunchRequest>) {
-            exited = true;
             exit_code = status;
+            exited = true;
+            wake_launcher();
             const std::lock_guard<std::mutex> guard(env->kernel.mutex);
             for (auto &[id, active] : env->kernel.threads)
                 active->exit_delete(false);
@@ -845,12 +936,21 @@ static int run_app_impl() {
                 if (info.start_entry) {
                     const std::uint32_t result = start_module(*env, module);
                     std::printf("[vita3k-web] module_start %s returned %08x\n", info.module_name, result);
-                    if (strict_imports && !env->missing_nids.empty()) {
-                        for (const auto nid : env->missing_nids)
+#ifdef VITA3K_WEB_THREADS
+                    if (gxm_fatal.load(std::memory_order_acquire)) return -9;
+#endif
+                    if (strict_failed) {
+                        for (const auto nid : missing_nids())
                             std::printf("[vita3k-web] missing NID=%08x (%s)\n", nid, app_import_name(nid));
                         return -8;
                     }
-                    if (exited) return exit_code.load();
+                    if (exited) {
+#ifdef VITA3K_WEB_THREADS
+                        cleanup.stop_threads();
+                        if (gxm_fatal.load(std::memory_order_acquire)) return -9;
+#endif
+                        return exit_code.load();
+                    }
                     if (result == 0xDEADDEAD || static_cast<std::int32_t>(result) < 0)
                         return -10;
                 }
@@ -1001,16 +1101,49 @@ static int run_app_impl() {
         }
         std::uint32_t scripted_buttons = 0;
         std::array<float, 4> scripted_axes{};
+#ifdef VITA3K_WEB_FIBERS
         unsigned frames_yielded = 0;
         double last_yield_ms = emscripten_get_now();
+#endif
+        const auto elapsed_ms = [&] {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - jit_started).count();
+        };
+        constexpr double report_period_ms = 5000;
+        double next_report_ms = elapsed_ms() + report_period_ms;
         do {
+#ifdef VITA3K_WEB_THREADS
+            // Sample before draining input and checking exit. A notification
+            // racing the wait changes the expected value, so it cannot be lost.
+            const uint32_t generation = launcher_generation.load(std::memory_order_acquire);
+#endif
+            const double elapsed = elapsed_ms();
+            if (bench_seconds > 0 && elapsed >= bench_seconds * 1000) {
+                bench_expired = true;
+                break;
+            }
+            if (aot_until > 0 && elapsed >= aot_until * 1000) {
+                WasmJitCPU::disable_aot();
+                std::printf("[vita3k-web] AOT disabled after %.0fs (VITA3K_AOT_UNTIL)\n", aot_until);
+                aot_until = 0;
+            }
+            const HostInput *host = pending_input.exchange(nullptr, std::memory_order_acq_rel);
+            std::optional<HostPad> pad = host ? host->pad : std::nullopt;
+            const bool report_due = elapsed >= next_report_ms;
+            if (report_due)
+                next_report_ms = elapsed + report_period_ms;
+            double deadline_ms = next_report_ms;
             if (!input_script.empty()) {
-                const double now_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - jit_started).count();
                 std::uint32_t buttons = 0;
                 std::array<float, 4> axes{};
                 for (const auto &input : input_script) {
-                    if (now_ms < input.at_ms || now_ms >= input.at_ms + input.hold_ms)
+                    if (elapsed < input.at_ms) {
+                        deadline_ms = std::min(deadline_ms, input.at_ms);
                         continue;
+                    }
+                    const double release_ms = input.at_ms + input.hold_ms;
+                    if (elapsed >= release_ms)
+                        continue;
+                    deadline_ms = std::min(deadline_ms, release_ms);
                     buttons |= input.buttons;
                     for (int axis = 0; axis < 4; ++axis)
                         if (input.axes[axis] != 0)
@@ -1019,69 +1152,39 @@ static int run_app_impl() {
                 if (buttons != scripted_buttons || axes != scripted_axes) {
                     scripted_buttons = buttons;
                     scripted_axes = axes;
-                    vita3k_web_set_pad(buttons, axes[0], axes[1], axes[2], axes[3]);
+                    pad = HostPad{ buttons, axes };
                 }
             }
-            if (bench_seconds > 0 && std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() - jit_started).count() >= bench_seconds) {
-                bench_expired = true;
-                break;
+            if (pad) {
+                const std::lock_guard<std::mutex> guard(env->ctrl.mutex);
+                auto &state = env->ctrl.keyboard_state;
+                state.buttons = state.buttons_ext = pad->buttons;
+                std::copy(pad->axes.begin(), pad->axes.end(), state.axes);
             }
-            if (g_host_input_changed) {
-                std::vector<HostTouch> touches;
-                {
-                    const std::lock_guard<std::mutex> input_guard(g_host_input_mutex);
-                    g_host_input_changed = false;
-                    touches.swap(g_host_touches);
-                    const std::lock_guard<std::mutex> guard(env->ctrl.mutex);
-                    auto &pad = env->ctrl.keyboard_state;
-                    pad.buttons = pad.buttons_ext = g_host_buttons;
-                    std::copy(g_host_axes.begin(), g_host_axes.end(), pad.axes);
-                }
-                if (!touches.empty()) {
-                    // advance_vblank samples the fingers under the same lock.
-                    const std::lock_guard<std::mutex> guard(env->display.mutex);
-                    for (const auto &touch : touches) {
-                        SDL_TouchFingerEvent finger{};
-                        finger.type = touch.phase == 0 ? SDL_EVENT_FINGER_DOWN
-                            : touch.phase == 1        ? SDL_EVENT_FINGER_MOTION
-                                                      : SDL_EVENT_FINGER_UP;
-                        finger.fingerID = static_cast<SDL_FingerID>(touch.finger) + 1;
-                        finger.x = std::clamp(touch.x, 0.0f, 0.9999f);
-                        finger.y = std::clamp(touch.y, 0.0f, 0.9999f);
-                        handle_touch_event(env->touch, finger);
-                    }
+            if (host && !host->touches.empty()) {
+                // advance_vblank samples the fingers under the same lock.
+                const std::lock_guard<std::mutex> guard(env->display.mutex);
+                for (const auto &touch : host->touches) {
+                    SDL_TouchFingerEvent finger{};
+                    finger.type = touch.phase == 0 ? SDL_EVENT_FINGER_DOWN
+                        : touch.phase == 1        ? SDL_EVENT_FINGER_MOTION
+                                                  : SDL_EVENT_FINGER_UP;
+                    finger.fingerID = static_cast<SDL_FingerID>(touch.finger) + 1;
+                    finger.x = std::clamp(touch.x, 0.0f, 0.9999f);
+                    finger.y = std::clamp(touch.y, 0.0f, 0.9999f);
+                    handle_touch_event(env->touch, finger);
                 }
             }
-            if (aot_until > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - jit_started).count() >= aot_until) {
-                WasmJitCPU::disable_aot();
-                std::printf("[vita3k-web] AOT disabled after %.0fs (VITA3K_AOT_UNTIL)\n", aot_until);
-                aot_until = 0;
-            }
+            if (report_due)
+                jit_report("progress");
 #ifdef VITA3K_WEB_THREADS
-            // Guest threads run on their own host threads; this thread only
-            // feeds input and watches for the end of the run. Every 5 s it
-            // names where each guest thread is (a stall shows as a fixed PC).
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            if (const double now_ms = emscripten_get_now(); now_ms - last_yield_ms >= 5000.0) {
-                last_yield_ms = now_ms;
-                const std::lock_guard<ReportMutex> report_guard(report_mutex);
-                const std::lock_guard<std::mutex> threads_guard(env->kernel.mutex);
-                std::fprintf(stderr, "[vita3k-web] threads imports=%u vblank=%llu (tid:name:last HLE PC:status:phase):", imports.load(),
-                    static_cast<unsigned long long>(env->display.vblank_count.load()));
-                for (const auto &[tid, t] : env->kernel.threads) {
-                    // Never wait here: a stuck thread may hold its own lock.
-                    const std::unique_lock<std::mutex> thread_guard(t->mutex, std::try_to_lock);
-                    const auto trace = traces.find(tid);
-                    const bool traced = trace != traces.end();
-                    std::fprintf(stderr, " %d:%s:%08x:%d:%d", tid, t->name.c_str(),
-                        traced ? trace->second->pc.load(std::memory_order_relaxed) : 0, static_cast<int>(t->status),
-                        traced ? trace->second->phase.load(std::memory_order_relaxed) : -1);
-                }
-                std::fprintf(stderr, "\n");
-                std::fprintf(stderr, "[vita3k-web] coordinator waits (5 s):%s\n", browser::coordinator_report().c_str());
-            }
-            continue;
+            if (bench_seconds > 0)
+                deadline_ms = std::min(deadline_ms, bench_seconds * 1000);
+            if (aot_until > 0)
+                deadline_ms = std::min(deadline_ms, aot_until * 1000);
+            const double wait_ms = deadline_ms - elapsed_ms();
+            if (wait_ms > 0 && !exited && !strict_failed && !gxm_fatal.load(std::memory_order_acquire))
+                emscripten_futex_wait(&launcher_generation, generation, wait_ms);
 #else
             progress = runtime.resume(256);
             dispatched += progress.dispatches;
@@ -1119,10 +1222,14 @@ static int run_app_impl() {
         // With VITA3K_STRICT_IMPORTS a missing import ends the run (a
         // return-zero stub is not an implementation). The opt-in GLES adapter
         // handles its APIs explicitly before this point.
-        } while (!exited && !(strict_imports && !env->missing_nids.empty()) && !progress.failed
+        } while (!exited && !strict_failed && !progress.failed
+#ifdef VITA3K_WEB_THREADS
+            && !gxm_fatal.load(std::memory_order_acquire)
+#endif
             && !progress.idle);
         std::printf("[vita3k-web] Guest scheduler: dispatches=%zu runnable=%zu waiting=%zu dormant=%zu failed=%zu idle=%d\n",
             dispatched, progress.runnable, progress.waiting, progress.dormant, progress.failed, progress.idle);
+#ifdef VITA3K_WEB_FIBERS
         if (progress.failed) {
             std::vector<ImportRecord> ordered(recent_imports.begin(), recent_imports.end());
             std::sort(ordered.begin(), ordered.end(), [](const auto &a, const auto &b) { return a.sequence < b.sequence; });
@@ -1130,26 +1237,36 @@ static int run_app_impl() {
                 if (r.sequence)
                     std::printf("[vita3k-web] recent import #%u tid=%d %s PC=%08x LR=%08x\n", r.sequence, r.tid, app_import_name(r.nid), r.pc, r.lr);
         }
+#endif
 #else
         thread->run_loop(true);
 #endif
 #ifdef VITA3K_USE_WASM_JIT
-        {
-            const std::lock_guard<ReportMutex> guard(report_mutex);
-            jit_report("final", true);
-        }
-        browser::gxm_survey_report();
+        jit_report("final");
         if (bench_expired)
             std::printf("[vita3k-web] benchmark deadline reached after %.1fs\n", bench_seconds);
         if (const char *seeds = std::getenv("VITA3K_AOT_SEEDS_OUT"))
             std::printf("[vita3k-web] AOT seeds -> %s: %s\n", seeds,
                 WasmJitCPU::dump_aot_seeds(seeds) ? "ok" : "FAILED");
 #endif
+#ifdef VITA3K_WEB_THREADS
+        // The CPU's live PC is only safe to read once its Worker has stopped.
+        cleanup.stop_threads();
+#endif
+#ifdef VITA3K_USE_WASM_JIT
+        browser::gxm_survey_report();
+#endif
+        const auto missing = missing_nids();
         std::printf("[vita3k-web] Vita result: process_exit=%d code=%d imports=%u missing_nids=%zu PC=%08x\n",
-            exited.load(), exit_code.load(), imports.load(), env->missing_nids.size(), read_pc(*thread->cpu));
-        for (const auto nid : env->missing_nids)
+            exited.load(), exit_code.load(), import_count(), missing.size(), read_pc(*thread->cpu));
+        for (const auto nid : missing)
             std::printf("[vita3k-web] missing NID=%08x (%s)\n", nid, app_import_name(nid));
-        return exited && !(strict_imports && !env->missing_nids.empty()) ? exit_code.load() : -8;
+#ifdef VITA3K_WEB_THREADS
+        if (gxm_fatal.load(std::memory_order_acquire)) return -9;
+#elif defined(VITA3K_WEB_FIBERS)
+        if (progress.failed) return -9;
+#endif
+        return exited && !strict_failed ? exit_code.load() : -8;
     } catch (const std::exception &error) {
         std::fprintf(stderr, "[vita3k-web] Vita app runtime error: %s\n", error.what());
         return -9;
@@ -1158,23 +1275,21 @@ static int run_app_impl() {
 
 extern "C" EMSCRIPTEN_KEEPALIVE
 void vita3k_web_set_pad(std::uint32_t buttons, float lx, float ly, float rx, float ry) {
-    const std::lock_guard<std::mutex> guard(g_host_input_mutex);
-    g_host_buttons = buttons;
-    g_host_axes = { lx, ly, rx, ry };
-    g_host_input_changed = true;
+    publish_input([&](HostInput &input) { input.pad = HostPad{ buttons, { lx, ly, rx, ry } }; });
 }
 
 // One front-touchscreen finger event: phase 0 down, 1 move, 2 up (or
 // cancel); x and y in [0, 1] across the game picture.
 extern "C" EMSCRIPTEN_KEEPALIVE
 void vita3k_web_touch(std::int32_t finger, std::int32_t phase, float x, float y) {
-    const std::lock_guard<std::mutex> guard(g_host_input_mutex);
-    g_host_touches.push_back({ finger, phase, x, y });
-    g_host_input_changed = true;
+    publish_input([&](HostInput &input) { input.touches.push_back({ finger, phase, x, y }); });
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE
 int vita3k_web_run_app() {
+#ifdef VITA3K_WEB_THREADS
+    gxm_fatal.store(false, std::memory_order_release);
+#endif
     // The retail path suspends inside its run loop (ASYNCIFY), so the JS call
     // site does not receive this return value: report the outcome through the
     // same host hook the homebrew path uses (vita3kWebOnExit -> worker.js

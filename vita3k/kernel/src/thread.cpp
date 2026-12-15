@@ -132,18 +132,19 @@ void ThreadState::raise_waiting_threads() {
         // linked here if this thread ends before the waiter resumes.
         if (t->status != ThreadStatus::wait)
             continue;
-        t->status = ThreadStatus::run;
-        t->status_cond.notify_all();
-        // Enqueue only: a waiter parked on the fiber host has no condition
-        // variable to observe.
-        if (kernel.execution_host)
-            kernel.execution_host->notify(*t);
+        t->update_status(ThreadStatus::run);
     }
     waiting_threads.clear();
 }
 
 int ThreadState::start(SceSize arglen, const Ptr<void> argp, bool run_entry_callback) {
-    std::unique_lock<std::mutex> thread_lock(mutex);
+    const std::lock_guard<std::mutex> thread_lock(mutex);
+    return start_locked(arglen, argp, run_entry_callback);
+}
+
+int ThreadState::start_locked(SceSize arglen, const Ptr<void> argp, bool run_entry_callback) {
+    if (is_delete_requested())
+        return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     if (status != ThreadStatus::dormant)
         return SCE_KERNEL_ERROR_RUNNING;
 
@@ -179,7 +180,7 @@ int ThreadState::start(SceSize arglen, const Ptr<void> argp, bool run_entry_call
 void ThreadState::exit(SceInt32 status) {
     std::lock_guard<std::mutex> guard(mutex);
     run_end_callback = true;
-    exit_requested = true;
+    request(exit_requested);
     returned_value = static_cast<uint32_t>(status);
 }
 
@@ -187,7 +188,7 @@ void ThreadState::exit_delete(bool exit) {
     std::lock_guard<std::mutex> lock(mutex);
 
     run_end_callback = exit;
-    delete_requested = true;
+    request(delete_requested);
 
     if (status == ThreadStatus::run) {
         stop(*cpu);
@@ -245,12 +246,9 @@ void ThreadState::run_loop(bool cooperative) {
         status = ThreadStatus::run;
         // An exit request must not suppress the end handler's nested run_loop.
         // Browser deletion notifications stay latched in the execution host.
-        const bool saved_exit = exit_requested;
-        const bool saved_delete = delete_requested;
-        if (kernel.execution_host) {
-            exit_requested = false;
-            delete_requested = false;
-        }
+        const uint32_t saved_requests = status.control_flags.load(std::memory_order_relaxed) & (exit_requested | delete_requested);
+        if (kernel.execution_host)
+            clear_request(exit_requested | delete_requested);
 
         lock.unlock();
         for (const auto &handler : handlers) {
@@ -260,30 +258,26 @@ void ThreadState::run_loop(bool cooperative) {
         }
         lock.lock();
 
-        if (kernel.execution_host) {
-            exit_requested = exit_requested || saved_exit;
-            delete_requested = delete_requested || saved_delete;
-        }
+        if (kernel.execution_host)
+            request(saved_requests);
         status = old_status;
         returned_value = old_returned_value;
     };
 
     while (true) {
         // Check if this call-level is done (normal exit, guest return, or delete).
-        if (exit_requested || guest_returned || delete_requested) {
+        if (requested(exit_requested | delete_requested) || guest_returned) {
             // Top-level fires the end callback and parks dormant
             if (top_level && status != ThreadStatus::dormant) {
                 run_thread_end_callback();
                 update_status(ThreadStatus::dormant);
             }
             // Return from nested levels to the top level (or completely if deleted)
-            if (!top_level || delete_requested)
+            if (!top_level || requested(delete_requested))
                 break;
-            if (cooperative) {
-                exit_requested = false;
+            clear_request(exit_requested);
+            if (cooperative)
                 break;
-            }
-            exit_requested = false;
             guest_returned = false;
             // Status is now dormant: we'll park until the next start() or exit_delete().
         }
@@ -299,7 +293,7 @@ void ThreadState::run_loop(bool cooperative) {
             if (cooperative)
                 break;
             status_cond.wait(lock, [&] {
-                return status == ThreadStatus::run || delete_requested;
+                return status == ThreadStatus::run || requested(delete_requested);
             });
             continue;
         }
@@ -323,17 +317,17 @@ void ThreadState::run_loop(bool cooperative) {
             continue;
         }
 
-        // Active JIT loop. Lock held on entry and exit; unlocked only around run/step.
-        while (!delete_requested && !exit_requested && !guest_returned && status == ThreadStatus::run) {
-            const bool do_step = single_stepping;
-            if (do_step)
-                single_stepping = false;
+        if (requested(delete_requested | exit_requested) || status != ThreadStatus::run)
+            continue;
+        const bool do_step = requested(single_stepping);
+        if (do_step)
+            clear_request(single_stepping);
 
-            lock.unlock();
-
-            // Single step or run
-            const int res = kernel.execution_host ? kernel.execution_host->run_cpu(*this, do_step)
-                                                  : (do_step ? step(*cpu) : run(*cpu));
+        lock.unlock();
+        int res;
+        bool breakpoint;
+        do {
+            res = do_step ? step(*cpu) : run(*cpu);
 
             // handle svc call if this was what stopped the cpu
             if (cpu->svc_called) {
@@ -346,29 +340,25 @@ void ThreadState::run_loop(bool cooperative) {
             if (cpu->abort_pending.exchange(false))
                 dispatch_abort(*cpu);
 
-            lock.lock();
+            breakpoint = hit_breakpoint(*cpu);
+        } while (!cooperative && res == 0 && !do_step && !breakpoint
+            && status.control_flags.load(std::memory_order_acquire) == 0);
+        lock.lock();
 
-            if (do_step || suspend_requested || hit_breakpoint(*cpu)) {
-                suspend_requested = false;
-                update_status(ThreadStatus::suspend);
-            }
+        if (do_step || requested(suspend_requested) || breakpoint) {
+            clear_request(suspend_requested);
+            update_status(ThreadStatus::suspend);
+        }
 
-            // Guest function for this run_loop returned (or errored).
-            if (res != 0) {
-                if (res < 0) {
-                    report_cpu_error();
-                    returned_value = 0xDEADDEAD;
-                } else {
-                    // Halt-sentinel (res = 1): guest function returned cleanly.
-                    returned_value = read_reg(*cpu, 0);
-                }
-                guest_returned = true;
+        if (res != 0) {
+            if (res < 0) {
+                report_cpu_error();
+                returned_value = 0xDEADDEAD;
+            } else {
+                // Halt-sentinel (res = 1): guest function returned cleanly.
+                returned_value = read_reg(*cpu, 0);
             }
-            if (kernel.execution_host && !guest_returned && !exit_requested && !delete_requested) {
-                lock.unlock();
-                kernel.execution_host->checkpoint(*this);
-                lock.lock();
-            }
+            guest_returned = true;
         }
     }
 }
@@ -388,10 +378,10 @@ void ThreadState::report_cpu_error() {
 // round trip through JS; an HLE exception still unwinds to the host's fiber.
 bool ThreadState::run_host_active_loop() {
     bool guest_returned = false;
-    while (!delete_requested && !exit_requested && !guest_returned && status == ThreadStatus::run) {
-        const bool do_step = single_stepping;
+    while (!requested(delete_requested | exit_requested) && !guest_returned && status == ThreadStatus::run) {
+        const bool do_step = requested(single_stepping);
         if (do_step)
-            single_stepping = false;
+            clear_request(single_stepping);
         const int res = kernel.execution_host->run_cpu(*this, do_step);
         if (cpu->svc_called) {
             const uint32_t nid = *Ptr<uint32_t>(read_pc(*cpu) + 4).get(mem);
@@ -400,8 +390,8 @@ bool ThreadState::run_host_active_loop() {
         }
         if (cpu->abort_pending.exchange(false))
             dispatch_abort(*cpu);
-        if (do_step || suspend_requested || hit_breakpoint(*cpu)) {
-            suspend_requested = false;
+        if (do_step || requested(suspend_requested) || hit_breakpoint(*cpu)) {
+            clear_request(suspend_requested);
             update_status(ThreadStatus::suspend);
         }
         if (res != 0) {
@@ -413,7 +403,7 @@ bool ThreadState::run_host_active_loop() {
             }
             guest_returned = true;
         }
-        if (!guest_returned && !exit_requested && !delete_requested)
+        if (!guest_returned && !requested(exit_requested | delete_requested))
             kernel.execution_host->checkpoint(*this);
     }
     return guest_returned;
@@ -501,18 +491,15 @@ void ThreadState::dispatch_abort(CPUState &cpu) {
 uint32_t ThreadState::run_guest_function(Address callback_address, SceSize args, const Ptr<void> argp) {
     if (kernel.execution_host)
         return kernel.execution_host->run_guest_function(*this, callback_address, args, argp);
-    // save the previous entry point, just in case
+
+    std::unique_lock<std::mutex> lock(mutex);
     const auto old_entry_point = entry_point;
     entry_point = callback_address;
-
-    start(args, argp);
-    {
-        std::unique_lock<std::mutex> lock(mutex);
+    const int started = start_locked(args, argp, false);
+    if (started >= 0)
         status_cond.wait(lock, [&]() { return status == ThreadStatus::dormant; });
-    }
-
     entry_point = old_entry_point;
-    return returned_value;
+    return started < 0 ? static_cast<uint32_t>(started) : returned_value;
 }
 
 ThreadState::ThreadState(SceUID id, KernelState &kernel, MemState &mem)
@@ -555,10 +542,9 @@ void ThreadState::update_status(ThreadStatus status, std::optional<ThreadStatus>
         assert(expected.value() == this->status);
 
     // Don't apply the requested wait transition if being removed to not block deletion
-    if (status == ThreadStatus::wait && delete_requested)
+    if (!this->status.set_status(status))
         return;
 
-    this->status = status;
     status_cond.notify_all();
     if (kernel.execution_host)
         kernel.execution_host->notify(*this);
@@ -576,7 +562,7 @@ void ThreadState::suspend() {
     assert(status == ThreadStatus::run);
     {
         const std::lock_guard<std::mutex> lock(mutex);
-        suspend_requested = true;
+        request(suspend_requested);
     }
     stop(*cpu);
 }
@@ -585,7 +571,10 @@ void ThreadState::resume(bool step) {
     assert(status == ThreadStatus::suspend || status == ThreadStatus::dormant);
     {
         const std::lock_guard<std::mutex> lock(mutex);
-        single_stepping = step;
+        if (step)
+            request(single_stepping);
+        else
+            clear_request(single_stepping);
         update_status(ThreadStatus::run);
     }
 }

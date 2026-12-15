@@ -64,9 +64,7 @@ globalThis.vita3kGlesReady = (bridge) => {
 globalThis.vita3kWebOnGxmDevice = (info) => {
   post({ type: 'vita-gxm-device', device: info ?? null });
 };
-// GPU back-pressure (browser/web/gxm_scene.js): the renderer is dropping
-// scenes because the GPU queue is saturated — the page can suggest a lower
-// render scale instead of letting the driver wedge the whole display.
+// The renderer waits for capacity when the GPU queue is saturated.
 globalThis.vita3kWebOnGxmThrottle = (detail) => {
   post({ type: 'vita-gxm-throttle', throttle: detail ?? null });
 };
@@ -87,9 +85,18 @@ const transition = (state) => {
   post({ type: 'lifecycle', state });
 };
 
+const workerParams = new URL(self.location.href).searchParams;
+function logRuntime(aot) {
+  const scale = Number.parseInt(workerParams.get('scale'), 10);
+  const raw = workerParams.get('maxInFlight');
+  const limit = Number(raw);
+  const maxInFlight = raw?.trim() && Number.isSafeInteger(limit) && limit >= 0 ? limit : 6;
+  post({ type: 'log', message: `[vita3k-web] threaded=${threaded} scale=${scale >= 1 && scale <= 4 ? scale : 1}` +
+    ` aot=${aot} nullGpu=${!!module.vita3kNullGpu} maxInFlight=${maxInFlight}` });
+}
+
 try {
   transition('loading');
-  const workerParams = new URL(self.location.href).searchParams;
   const jit = workerParams.get('backend') === 'jit';
   let moduleName = jit ? 'vita3k_web_jit' : 'vita3k_web';
   // Memory-model selection: Memory64 is the preferred configuration, wasm32
@@ -166,6 +173,7 @@ try {
         VITA3K_WASMJIT_REGION_CACHE: workerParams.get('regionCache') || undefined,
         // GPU-presented frames read back to the page every N frames (0 = never).
         VITA3K_FRAME_READBACK: workerParams.get('readback') ?? undefined,
+        VITA3K_NULL_GPU: workerParams.get('nullGpu') ?? undefined,
         // Per-NID HLE wall time in the progress report (vita_app.cpp).
         VITA3K_HLE_PROFILE: workerParams.get('hleProfile') === '1' ? '1' : undefined,
         // Opt-in PVR user-library adapter (Balatro/LÖVE GLES2, not a raw GPU driver).
@@ -185,7 +193,7 @@ try {
         // ?strictImports=1: a call into a system function this build lacks
         // ends the run; otherwise it returns 0, as on desktop (vita_app.cpp).
         VITA3K_STRICT_IMPORTS: workerParams.get('strictImports') === '1' ? '1' : undefined,
-        // Internal render resolution multiplier (gxm_webgpu_bridge.cpp); unset = 2.
+        // Internal render resolution multiplier (gxm_webgpu_bridge.cpp).
         VITA3K_RESOLUTION_SCALE: workerParams.get('scale') ?? undefined,
         // Check cached textures and vertex streams against guest memory and
         // report changes the write tracking missed (gxm_webgpu_bridge.cpp).
@@ -262,8 +270,10 @@ async function readStagedFile(response, onProgress) {
   // archives (Persona 4 Golden's data.cpk is 1.8 GiB) would not fit below the
   // runtime heap's 4 GiB bound. They become lazy nodes read on demand.
   const LAZY_STAGE_BYTES = 8 << 20;
-  const LAZY_CHUNK = 4 << 20;
-  const LAZY_CACHE_CHUNKS = 96; // per file, least recently used evicted
+  const LAZY_CHUNK = 1 << 20;
+  const LAZY_CACHE_BYTES = 64 << 20;
+  const lazyChunks = new Map();
+  let lazyBytes = 0, nextLazyFile = 0;
   const lazyStats = { chunks: 0, ms: 0 };
   // A MEMFS file node whose reads fetch LAZY_CHUNK-aligned byte ranges of
   // `url` with synchronous XHR (allowed in workers; the emulator's file reads
@@ -272,12 +282,13 @@ async function readStagedFile(response, onProgress) {
   const stageLazyFile = (fs, target, url, size) => {
     const slash = target.lastIndexOf('/');
     const node = fs.createFile(target.slice(0, slash) || '/', target.slice(slash + 1), {}, true, false);
-    const chunks = new Map();
+    const fileId = nextLazyFile++;
     const chunk = (index) => {
-      let bytes = chunks.get(index);
+      const key = `${fileId}:${index}`;
+      let bytes = lazyChunks.get(key);
       if (bytes) {
-        chunks.delete(index);
-        chunks.set(index, bytes);
+        lazyChunks.delete(key);
+        lazyChunks.set(key, bytes);
         return bytes;
       }
       const from = index * LAZY_CHUNK;
@@ -296,8 +307,13 @@ async function readStagedFile(response, onProgress) {
         post({ type: 'log', message: `[vita3k-web] lazy reads: ${lazyStats.chunks} chunks of ${LAZY_CHUNK >> 20} MiB, ${Math.round(lazyStats.ms)} ms` });
       if (bytes.byteLength !== to - from + 1)
         throw new Error(`lazy read of ${url} [${from}, ${to}] returned ${bytes.byteLength} bytes`);
-      chunks.set(index, bytes);
-      if (chunks.size > LAZY_CACHE_CHUNKS) chunks.delete(chunks.keys().next().value);
+      while (lazyBytes + bytes.byteLength > LAZY_CACHE_BYTES) {
+        const [oldest, evicted] = lazyChunks.entries().next().value;
+        lazyChunks.delete(oldest);
+        lazyBytes -= evicted.byteLength;
+      }
+      lazyChunks.set(key, bytes);
+      lazyBytes += bytes.byteLength;
       return bytes;
     };
     Object.defineProperty(node, 'usedBytes', { get: () => size });
@@ -360,6 +376,7 @@ self.onmessage = async ({ data }) => {
     break;
   case 'run-vita':
   case 'run-guest': {
+    logRuntime('off');
     const vita = data.type === 'run-vita';
     const resultType = vita ? 'vita-exit' : 'guest-exit';
     try {
@@ -526,36 +543,33 @@ self.onmessage = async ({ data }) => {
       // Optional ahead-of-time module for this title (AOT.md). Compiled here,
       // off the guest's critical path; the runtime verifies it against the
       // loaded code and falls back to the lazy JIT when it does not match.
-      // buildAot=only skips the download entirely (slow link? just build it
-      // on-device via VITA3K_AOT_BUILD_AT_LOAD instead of fetching 100+ MB).
-      if (new URL(self.location.href).searchParams.get('buildAot') === 'only' && data.aotUrl) {
-        post({ type: 'log', message: '[vita3k-web] buildAot=only: skipping AOT download, building on this device' });
-        data.aotUrl = null;
-      }
       // The threaded runtime imports shared memory: only its own image links.
-      if (typeof module._vita3k_web_start_app === 'function') {
-        if (data.aotUrl && !data.aotMtUrl)
-          post({ type: 'log', message: '[vita3k-web] no threaded AOT image for this title; using the lazy JIT' });
-        data.aotUrl = data.aotMtUrl ?? null;
-      }
-      if (data.aotUrl) {
+      const candidate = threaded ? data.aotMtUrl : data.aotUrl;
+      const buildOnly = workerParams.get('buildAot') === 'only';
+      const aotUrl = buildOnly ? null : candidate;
+      if (buildOnly && candidate)
+        post({ type: 'log', message: '[vita3k-web] buildAot=only: skipping AOT download, building on this device' });
+      else if (!buildOnly && threaded && data.aotUrl && !candidate)
+        post({ type: 'log', message: `[vita3k-web] no threaded AOT image for this title; ${module.VITA3K_AOT_BUILD_AT_LOAD === '1' ? 'building AOT on this device' : 'using the lazy JIT'}` });
+      logRuntime(aotUrl ? 'download' : module.VITA3K_AOT_BUILD_AT_LOAD === '1' ? 'build-at-load' : 'off');
+      if (aotUrl) {
         const started = performance.now();
         // Buffer with progress instead of compileStreaming: the download
         // (tens of MB on a phone link) is the slow, reportable part, while
         // compile() itself exposes no progress events.
-        const { payload, total } = await fetchBytesWithProgress(data.aotUrl,
-          (received, expected) => post({ type: 'stage-progress', phase: 'aot', path: data.aotUrl,
+        const { payload, total } = await fetchBytesWithProgress(aotUrl,
+          (received, expected) => post({ type: 'stage-progress', phase: 'aot', path: aotUrl,
             pathBytes: received, pathSize: expected || undefined }));
-        post({ type: 'stage-progress', phase: 'aot', path: data.aotUrl,
+        post({ type: 'stage-progress', phase: 'aot', path: aotUrl,
           pathBytes: payload.byteLength, pathSize: payload.byteLength });
         const compiledAt = performance.now();
-        post({ type: 'stage-progress', phase: 'aot-compiling', path: data.aotUrl,
+        post({ type: 'stage-progress', phase: 'aot-compiling', path: aotUrl,
           pathBytes: payload.byteLength, pathSize: total || payload.byteLength });
         module['vita3kAotModule'] = await WebAssembly.compile(payload);
         const compileMs = Math.round(performance.now() - compiledAt);
         post({ type: 'log', message: `[vita3k-web] AOT module compiled in ` +
           `${compileMs} ms (downloaded ${Math.round((compiledAt - started) / 100) / 10}s)` });
-        post({ type: 'aot-compiled', path: data.aotUrl,
+        post({ type: 'aot-compiled', path: aotUrl,
           bytes: payload.byteLength, downloadMs: Math.round(compiledAt - started), compileMs });
       }
       module._vita3k_web_set_trace?.(data.trace ? 1 : 0);
