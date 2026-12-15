@@ -62,19 +62,26 @@ against the build-time hash and refuses the module on any mismatch.
 
 ## Module ABI
 
-Metadata version 8 uses `JitState::dirty_pages_base` and batches four NEON
+Metadata version 9 adds the direct Wasm import `env.lwmutex_fast` to threaded
+images. Its signature is `(host, i32, i32, i32) -> i32`. The table pointer in
+`JitState` selects acceleration at run time, so one threaded image serves both
+settings. Every recognized hot stub depends on all 12 bytes, including its
+return word and NID. Rebuild v8 images before loading them.
+
+The runtime uses `JitState::dirty_pages_base` and batches four NEON
 reciprocal or reciprocal-square-root lanes per `env.fp64` call. Inline stores
 mark a byte per touched page with `i32.atomic.store8` in threaded images or
 `i32.store8` in unshared images. The host drains the map at epoch boundaries
-as described in [REGION_ABI.md](REGION_ABI.md). Rebuild older images because
-the runtime rejects their metadata version.
+as described in [REGION_ABI.md](REGION_ABI.md).
 
 Imports: `env.memory` (the building runtime's linear memory: Memory64 from the
 web64 build, 32-bit from web32; the metadata records the width and
 `load_aot` refuses an image for the other one), `env.mem_read`,
-`env.mem_write`, `env.fp64` (as for regions) and the immutable global `env.aot_lut` (host pointer to the lookup
-table). Functions: 3 `entry`, 4 region fault helper, 5 `lookup`, 6 `transfer`,
-then one region-shaped `run(state, budget)` per AOT function, in table order.
+`env.mem_write`, `env.fp64`, the threaded helper above when sharing memory,
+and the immutable global `env.aot_lut` (host pointer to the lookup table).
+Defined function indices start at the function import count. In order these
+are `entry`, the region fault helper, `lookup`, `transfer` and one region-shaped
+`run(state, budget)` per AOT function in table order.
 
 * Lookup table: one u32 per halfword of each code range;
   `aot_lut_entry(slot, block index, thumb)` or 0. Only member blocks in the

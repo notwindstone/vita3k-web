@@ -257,12 +257,29 @@ bool shift(Op op) {
 // overwrite local 6 with the successor's constant block index before
 // branching, so they skip the reload and the search entirely.
 constexpr uint32_t kLightDispatchSentinel = 0xffffffffu;
-// Function index space counts IMPORTED functions first: mem_read=0,
-// mem_write=1, fp64=2, run=3, and the outlined fault function=4.
-constexpr uint32_t kFaultFuncIndex = 4;
-// AOT modules place the PC -> table-slot lookup right after the fault function.
-constexpr uint32_t kAotLookupFuncIndex = 5;
-constexpr uint32_t kAotTransferFuncIndex = 6;
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+constexpr bool shared_memory = true;
+#else
+constexpr bool shared_memory = false;
+#endif
+constexpr uint8_t kLwMutexFastIndex = 3; // after mem_read, mem_write, fp64
+constexpr uint8_t kImportCount = kLwMutexFastIndex + shared_memory;
+constexpr uint32_t kFaultFuncIndex = kImportCount + 1;
+constexpr uint32_t kAotLookupFuncIndex = kFaultFuncIndex + 1;
+constexpr uint32_t kAotTransferFuncIndex = kAotLookupFuncIndex + 1;
+
+void append_helper_imports(Bytes &imports, Bytes &types) {
+    imports.insert(imports.end(), {
+        3, 'e', 'n', 'v', 8, 'm', 'e', 'm', '_', 'r', 'e', 'a', 'd', 0, 1,
+        3, 'e', 'n', 'v', 9, 'm', 'e', 'm', '_', 'w', 'r', 'i', 't', 'e', 0, 1,
+        3, 'e', 'n', 'v', 4, 'f', 'p', '6', '4', 0, 1});
+    if constexpr (shared_memory) {
+        const auto type = types.front()++;
+        types.insert(types.end(), {0x60, 4, host_type, 0x7f, 0x7f, 0x7f, 1, 0x7f});
+        imports.insert(imports.end(), {
+            3, 'e', 'n', 'v', 12, 'l', 'w', 'm', 'u', 't', 'e', 'x', '_', 'f', 'a', 's', 't', 0, type});
+    }
+}
 // member_index() result for a location that is not a region member.
 constexpr uint32_t kNoMember = 0xffffffffu;
 constexpr uint32_t kDirtyPagesBase = 11;
@@ -641,16 +658,14 @@ public:
         functions.insert(functions.end(), body.begin(), body.end());
 
         Bytes module{0, 'a', 's', 'm', 1, 0, 0, 0};
-        section(module, 1, {2, 0x60, 1, host_type, 1, 0x7f,
-            0x60, 3, host_type, 0x7f, 0x7f, 1, 0x7f}); // block and checked helpers
-        auto imports = memory_imports(4);
-        imports.insert(imports.end(), {
-            3, 'e', 'n', 'v', 8, 'm', 'e', 'm', '_', 'r', 'e', 'a', 'd', 0, 1,
-            3, 'e', 'n', 'v', 9, 'm', 'e', 'm', '_', 'w', 'r', 'i', 't', 'e', 0, 1,
-            3, 'e', 'n', 'v', 4, 'f', 'p', '6', '4', 0, 1});
+        Bytes types{2, 0x60, 1, host_type, 1, 0x7f,
+            0x60, 3, host_type, 0x7f, 0x7f, 1, 0x7f};
+        auto imports = memory_imports(1 + kImportCount);
+        append_helper_imports(imports, types);
+        section(module, 1, types);
         section(module, 2, imports);
         section(module, 3, {1, 0}); // one function, type 0
-        section(module, 7, {1, 5, 'b', 'l', 'o', 'c', 'k', 0, 3});
+        section(module, 7, {1, 5, 'b', 'l', 'o', 'c', 'k', 0, kImportCount});
         section(module, 10, functions);
         return module;
     }
@@ -808,6 +823,22 @@ private:
         if (region) { result(); set(reg_base); }
         else { get(0); result(); store(offsetof(JitState, regs)); }
         store_constant(offsetof(JitState, exclusive_size), 0);
+        end_if();
+    }
+
+    void threaded_mutex() {
+        svc_inline_success_local = next_local;
+        get(0);
+        for (unsigned r : {0u, 1u}) {
+            if (region) get(reg_base + r);
+            else load(offsetof(JitState, regs) + r * 4);
+        }
+        imm(hot_nid != kInlineMutexLockNid);
+        op(Call); uleb(code, kLwMutexFastIndex);
+        op(Tee); uleb(code, svc_inline_success_local);
+        begin_if();
+        if (region) { imm(0); set(reg_base); }
+        else store_constant(offsetof(JitState, regs), 0);
         end_if();
     }
 
@@ -6003,6 +6034,8 @@ private:
                     return false;
                 if (hot_nid == kGetTlsAddrNid)
                     inline_tls_addr();
+                else if constexpr (shared_memory)
+                    threaded_mutex();
                 else
                     inline_mutex();
             }
@@ -6354,12 +6387,6 @@ void append_types(Bytes &types, const RegionState &state) {
     }
 }
 
-void append_helper_imports(Bytes &imports) {
-    imports.insert(imports.end(), {
-        3, 'e', 'n', 'v', 8, 'm', 'e', 'm', '_', 'r', 'e', 'a', 'd', 0, 1,
-        3, 'e', 'n', 'v', 9, 'm', 'e', 'm', '_', 'w', 'r', 'i', 't', 'e', 0, 1,
-        3, 'e', 'n', 'v', 4, 'f', 'p', '6', '4', 0, 1});
-}
 } // namespace
 
 std::vector<uint8_t> emit_region(
@@ -6380,14 +6407,12 @@ std::vector<uint8_t> emit_region(
     Bytes module{0, 'a', 's', 'm', 1, 0, 0, 0};
     Bytes types{3};
     append_types(types, state);
+    auto imports = memory_imports(1 + kImportCount);
+    append_helper_imports(imports, types);
     section(module, 1, types);
-    auto imports = memory_imports(4);
-    append_helper_imports(imports);
     section(module, 2, imports);
     section(module, 3, {2, 0, 2}); // run (type 0), fault (type 2)
-    // Function index space counts IMPORTED functions first: mem_read=0,
-    // mem_write=1, fp64=2, our run=3, fault=4.
-    section(module, 7, {1, 3, 'r', 'u', 'n', 0, 3});
+    section(module, 7, {1, 3, 'r', 'u', 'n', 0, kImportCount});
     section(module, 10, functions);
     if (module.size() > kMaxModule)
         return {};
@@ -6416,7 +6441,6 @@ std::vector<uint8_t> assemble_aot_module(
     if (!count || ranges.empty())
         return {};
     constexpr uint32_t kFirstRegion = kAotTransferFuncIndex + 1;
-    static_assert(kFaultFuncIndex == 4 && kAotLookupFuncIndex == 5 && kAotTransferFuncIndex == 6);
     if (count > kAotMaxFunctions)
         return {};
 
@@ -6500,9 +6524,9 @@ std::vector<uint8_t> assemble_aot_module(
     Bytes types{4};
     append_types(types, state);
     types.insert(types.end(), {0x60, 1, 0x7f, 1, 0x7f}); // type 3: lookup
+    auto imports = memory_imports(2 + kImportCount);
+    append_helper_imports(imports, types);
     section(module, 1, types);
-    auto imports = memory_imports(5);
-    append_helper_imports(imports);
     imports.insert(imports.end(), {3, 'e', 'n', 'v', 7, 'a', 'o', 't', '_', 'l', 'u', 't',
         3, host_type, 0});
     section(module, 2, imports);
@@ -6515,7 +6539,7 @@ std::vector<uint8_t> assemble_aot_module(
     Bytes table{1, 0x70, 1};
     uleb(table, count); uleb(table, count);
     section(module, 4, table);
-    section(module, 7, {1, 5, 'e', 'n', 't', 'r', 'y', 0, 3});
+    section(module, 7, {1, 5, 'e', 'n', 't', 'r', 'y', 0, kImportCount});
     Bytes elements{1, 0};
     b_imm(elements, 0); b_op(elements, End);
     uleb(elements, count);

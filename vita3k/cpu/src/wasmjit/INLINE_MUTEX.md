@@ -8,23 +8,46 @@ The Wasm JIT recognizes the canonical ARM import stubs for:
 | `sceKernelUnlockLwMutex` | `91fa6614` |
 | `sceKernelUnlockLwMutex2` | `120afc8c` |
 
-A successful uncontended operation executes entirely in generated Wasm. It
+A successful uncontended operation executes entirely in Wasm. It
 returns zero in R0, clears the software exclusive reservation just as the HLE
 boundary does, and continues through the real `MOV PC,LR` instruction (including
 ARM/Thumb interworking). The warmed region dispatcher can keep chaining without
 a JS call, SVC exit, import lookup or fiber switch **for that operation**.
 Ordinary instruction accounting and finite scheduler slices still apply.
 
-This is **not** an atomic-CAS implementation. The current browser runtime runs
-one guest fiber at a time on one host thread, using unshared linear memory.
-Plain loads/stores are sufficient within a non-yielding generated phase. This
-protocol must not be reused by a parallel/shared-memory CPU backend unchanged.
-
-## Eligibility and fallback
-
 Only the exact little-endian ARM stub `EF000000 E1A0F00E <NID>` is recognized.
-Both single-block and region caches track all 12 bytes, including the NID and
+Single-block, region and AOT caches track all 12 bytes, including the NID and
 return instruction, so changing either invalidates a recognized stub.
+
+## Threaded Workers
+
+The generated code passes the live R0 and R1 values to `env.lwmutex_fast`.
+The helper checks the thread ID and count, then reads only the UID from an
+aligned workarea whose first 20 bytes fit on a readable, non-code page.
+It never writes guest memory. A successful compare-exchange commits the new
+owner and count. A failed check or lost race takes the original SVC with
+unchanged arguments.
+
+The kernel owns a fixed table of 2,048 cache-line-sized slots. A collision
+leaves the second mutex on HLE. Each slot has a 64-bit atomic state containing
+a 20-bit owner ID, 16-bit count, slow bit, revoked bit and 26-bit generation.
+Closing a handle revokes fast access before removing the UID. The slow bit
+still identifies which side owns the state. Registration advances the generation
+so a stale compare-exchange cannot modify a replacement mutex. A slot that
+exhausts its generations stays slow.
+
+With the slow bit clear, the atomic word owns the current state. Under the
+mutex lock, the first `MtLwMutexHleGuard` sets the bit and imports that state,
+including the ID of an owner that has exited. HLE keeps the bit set across
+parked waits, condition-variable relocks and nested operations. The last
+guard publishes a representable live state only when the wait queue is empty.
+
+## Cooperative Worker
+
+One guest fiber runs at a time with unshared memory. The generated code can
+use plain loads and stores throughout a non-yielding phase.
+
+### Eligibility and fallback
 
 Before changing anything, the emitted probe checks:
 
@@ -45,7 +68,7 @@ path with unchanged arguments. This patch does not replace waiter queues,
 timeouts, cancellation, priority selection, or direct unlock-to-waiter handoff.
 It does not add fast paths for heavyweight mutexes or try-lock imports.
 
-## Coherent host/kernel state
+### Coherent host/kernel state
 
 The shared layout is in `vita3k/cpu/include/cpu/inline_mutex.h`:
 
@@ -87,14 +110,13 @@ null. Browser attachment allocates it; retirement clears borrowed CPU pointers
 and shutdown frees it after guest records are retired. Mutexes created before
 attachment, and registrations that collided, remain on the safe HLE path.
 
-### JIT ABI additions
+## JIT ABI
 
 `JitState` appends `guest_thread_id`, host-address-sized `mutex_table`, and
 `mutex_fast_take`, `mutex_fast_release`, `mutex_fast_fallback` counters. The
 wasm32 layout is 456 bytes; emitted accesses always use `offsetof`, including
 Memory64's wider host pointers. Synthetic R0/R1 reads and the R0 write are
-included in the region register-use/spill masks. No new generated Wasm function
-imports are required.
+included in the region register-use/spill masks.
 
 The CPU profile reports accumulated per-CPU `mutex_take`, `mutex_release`, and
 `mutex_fallback`. These count generated probes, not nanoseconds. Other existing
@@ -103,10 +125,11 @@ memory-profile counters are process-global.
 ## Switch and tests
 
 Enabled by default. Set `Module.VITA3K_JIT_INLINE_MUTEX = '0'` before creating
-the module (or `VITA3K_JIT_INLINE_MUTEX=0` for a Node executable) to disable both
-stub recognition and kernel table/bookkeeping. Only the exact string `0`
-disables it. Configuration is cached for the module lifetime: start a fresh
-Worker to change it.
+the module (or `VITA3K_JIT_INLINE_MUTEX=0` for a Node executable) to disable
+the table. The cooperative Worker also skips stub recognition. Threaded
+Workers keep the same generated code and OPFS variant for both settings.
+Threaded HLE tracing and profiling also leave the table unset so lock and
+unlock calls reach HLE. Start a fresh Worker to change the selection.
 
 The retail page forwards `?inlineMutex=0`; the headless Limbo harness accepts
 `LIMBO_INLINE_MUTEX=0`. The ready diagnostic names the selection. See
@@ -114,6 +137,10 @@ The retail page forwards `?inlineMutex=0`; the headless Limbo harness accepts
 
 Asset-free regression tests:
 
+- `browser/tests/threaded_jit_test.cpp` exercises lazy and AOT loops with
+  finite budgets and four concurrent Workers, and queries a dead owner's ID.
+- `vita3k/kernel/tests/mt_lwmutex_tests.h` covers contention, handoff, timeout,
+  relock, deletion, slot reuse and recursion at the fast count limit.
 - `vita3k/cpu/tests/wasmjit_inline_mutex_tests.inc`: real translated stub probes
   across single-block and eight region state/base policies, all three NIDs,
   register/flag/exclusive preservation, guard failures, counts, and dirty

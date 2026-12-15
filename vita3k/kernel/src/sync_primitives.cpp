@@ -27,6 +27,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <optional>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 static constexpr bool LOG_SYNC_PRIMITIVES = false;
@@ -184,6 +187,12 @@ static int close_handle(KernelState &kernel, const char *export_name, std::map<S
     if (how != HandleClose::Any && opened == (how == HandleClose::Delete) && kernel.process_sdk_version >= 0x03100000)
         return RET_ERROR(unknown_id);
     object = it->second;
+    if constexpr (std::is_same_v<T, Mutex>) {
+        // Revoke before the UID disappears. Leave the slow bit to the
+        // guard that imports owner/count under Mutex::mutex.
+        if (object->mt_fast_slot)
+            object->mt_fast_slot->state.fetch_or(vita3k::wasmjit::kMtLwMutexRevokedBit, std::memory_order_acq_rel);
+    }
     objects.erase(it);
     last = --object->handles == 0;
     return SCE_KERNEL_OK;
@@ -944,7 +953,31 @@ void clear_inline_mutex(KernelState &kernel, const Mutex &mutex) noexcept {
         *entry = {}; // Clear both lifetime tags and enabled before map erasure.
 }
 
+// Registration and releasing a detached slot are serialized by kernel.mutex.
+void register_mt_lwmutex(vita3k::wasmjit::MtLwMutexTable &table, Mutex &mutex) noexcept {
+    using namespace vita3k::wasmjit;
+    static_assert(kInlineMutexRecursive == SCE_KERNEL_MUTEX_ATTR_RECURSIVE);
+    static_assert(offsetof(SceKernelLwMutexWork, uid) == 16);
+    const auto address = mutex.workarea.address();
+    auto &slot = table.entries[mt_lwmutex_index(address)];
+    if (slot.uid.load(std::memory_order_relaxed) || mutex.uid <= 0)
+        return;
+    const auto generation = (slot.state.load(std::memory_order_relaxed) & kMtGenerationMask) + kMtGenerationStep;
+    if (!generation) // Never recycle a generation an outstanding CAS might still hold.
+        return;
+    slot.workarea.store(address, std::memory_order_relaxed);
+    slot.attr.store(mutex.attr, std::memory_order_relaxed);
+    slot.uid.store(mutex.uid, std::memory_order_relaxed);
+    mutex.mt_fast_slot = &slot;
+    const bool eligible = mutex.mt_fast_eligible();
+    if (eligible)
+        mutex.owner.reset();
+    slot.state.store(eligible ? mt_pack(generation, mutex.owner_id, mutex.lock_count) : generation | kMtLwMutexSlowBit,
+        std::memory_order_release);
+}
+
 class InlineMutexAccessGuard {
+    MtLwMutexHleGuard mt_access;
     KernelState &kernel;
     Mutex &mutex;
     const bool active;
@@ -954,7 +987,8 @@ public:
     // handle_cooperative_wait releases it meanwhile; this guard stays on the
     // parked fiber, so a second HLE operation cannot prematurely re-enable it.
     InlineMutexAccessGuard(KernelState &kernel, Mutex &mutex) noexcept
-        : kernel(kernel)
+        : mt_access(mutex)
+        , kernel(kernel)
         , mutex(mutex)
         , active(kernel.execution_host && kernel.inline_mutex_table) {
         if (!active)
@@ -1023,6 +1057,7 @@ void mutex_inline_commit(KernelState &kernel, const ThreadStatePtr &running_thre
 
         mutex.lock_count = static_cast<int>(entry.count);
         mutex.owner = free ? ThreadStatePtr{} : running_thread;
+        mutex.owner_id = free ? 0 : running_thread->id;
         table->dirty_head = entry.next_dirty;
         entry.dirty = 0;
         entry.next_dirty = 0;
@@ -1038,6 +1073,7 @@ static void set_mutex_owner(Mutex &mutex, ThreadStatePtr owner) {
         if (owner)
             owner->add_ceiling(mutex.ceiling_priority);
     }
+    mutex.owner_id = owner ? owner->id : 0;
     mutex.owner = std::move(owner);
 }
 
@@ -1085,7 +1121,13 @@ SceUID mutex_create(SceUID *uid_out, KernelState &kernel, MemState &mem, const c
             export_name, uid, thread_id, mutex_name, attr, init_count);
     }
 
-    if (uid_out) {
+    if (weight == SyncWeight::Light && kernel.mt_lwmutex_table && !(workarea.address() & 3)) {
+        auto *guest_uid = &workarea.get(mem)->uid;
+        std::atomic_ref(*guest_uid).store(uid, std::memory_order_relaxed);
+        if (uid_out && uid_out != guest_uid)
+            *uid_out = uid;
+        register_mt_lwmutex(*kernel.mt_lwmutex_table, *mutex);
+    } else if (uid_out) {
         *uid_out = uid;
     }
 
@@ -1137,7 +1179,7 @@ inline static int mutex_lock_impl(KernelState &kernel, MemState &mem, const char
 
         if (weight == SyncWeight::Light) {
             mutex->workarea.get(mem)->lockCount = mutex->lock_count;
-            if (mutex->owner == thread) {
+            if (mutex->owner_id == thread_id) {
                 mutex->workarea.get(mem)->owner = thread_id;
             }
         }
@@ -1147,13 +1189,13 @@ inline static int mutex_lock_impl(KernelState &kernel, MemState &mem, const char
 
     // Owned by ourselves: recursive take (or a recursion error on a
     // non-recursive mutex). Also completes inline, same as above.
-    if (mutex->owner == thread) {
+    if (mutex->owner_id == thread_id) {
         if (is_recursive) {
             if (mutex->lock_count > std::numeric_limits<int>::max() - lock_count)
                 return RET_ERROR(weight == SyncWeight::Light ? SCE_KERNEL_ERROR_LW_MUTEX_LOCK_OVF : SCE_KERNEL_ERROR_MUTEX_LOCK_OVF);
             mutex->lock_count += lock_count;
             if (weight == SyncWeight::Light)
-                mutex->workarea.get(mem)->lockCount += lock_count;
+                mutex->workarea.get(mem)->lockCount = mutex->lock_count;
 
             return SCE_KERNEL_OK;
         }
@@ -1199,7 +1241,7 @@ inline static int mutex_lock_impl(KernelState &kernel, MemState &mem, const char
     // Unlock may hand ownership to this waiter after it was deleted but
     // before it resumed; a dying thread must not keep the mutex.
     if (kernel.execution_host && wait_result == KernelExecutionHost::WaitResult::cancelled) {
-        if (mutex->owner == thread)
+        if (mutex->owner_id == thread_id)
             mutex_release_locked(kernel, *mutex, lock_count);
         res = SCE_KERNEL_ERROR_WAIT_CANCEL;
     }
@@ -1208,7 +1250,7 @@ inline static int mutex_lock_impl(KernelState &kernel, MemState &mem, const char
     if (weight == SyncWeight::Light && !mutex->deleted) {
         auto *work = mutex->workarea.get(mem);
         work->lockCount = mutex->lock_count;
-        if (mutex->owner == thread)
+        if (mutex->owner_id == thread_id)
             work->owner = thread_id;
         else if (kernel.execution_host) // the release above may have handed it on
             work->owner = mutex->owner ? static_cast<uint32_t>(mutex->owner->id) : static_cast<uint32_t>(-1);
@@ -1280,7 +1322,7 @@ inline static int mutex_unlock_impl(KernelState &kernel, const char *export_name
     const bool light = weight == SyncWeight::Light;
     if (mutex_count_is_illegal(*mutex, unlock_count))
         return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_COUNT);
-    if (!current_thread || current_thread != mutex->owner)
+    if (!current_thread || current_thread->id != mutex->owner_id)
         return RET_ERROR(light ? SCE_KERNEL_ERROR_LW_MUTEX_NOT_OWNED : SCE_KERNEL_ERROR_MUTEX_NOT_OWNED);
     if (unlock_count > mutex->lock_count)
         return RET_ERROR(light ? SCE_KERNEL_ERROR_LW_MUTEX_UNLOCK_UDF : SCE_KERNEL_ERROR_MUTEX_UNLOCK_UDF);
@@ -1337,6 +1379,7 @@ int mutex_close(KernelState &kernel, const char *export_name, SceUID thread_id, 
     {
         // Closed first: condvar_create cannot associate a new condition now.
         const std::lock_guard<std::mutex> mutex_lock(mutex->mutex);
+        const MtLwMutexHleGuard mt_access(*mutex);
         mutex->deleted = true;
         // The owner no longer holds the ceiling; an ownership change still
         // under way (a waiter the mutex was handed to) must not drop it again.
@@ -1358,12 +1401,16 @@ int mutex_close(KernelState &kernel, const char *export_name, SceUID thread_id, 
         wake_waiters_with_error(*condvar->waiting_threads, cond_error);
         condvar->associated_mutex.reset();
     }
+    vita3k::wasmjit::MtLwMutexSlot *slot;
     {
         const std::lock_guard<std::mutex> mutex_lock(mutex->mutex);
         wake_waiters_with_error(*mutex->waiting_threads, SCE_KERNEL_ERROR_WAIT_DELETE);
+        slot = std::exchange(mutex->mt_fast_slot, nullptr);
     }
     if (weight == SyncWeight::Light) {
         const std::lock_guard<std::mutex> kernel_guard(kernel.mutex);
+        if (slot)
+            slot->uid.store(0, std::memory_order_release);
         clear_inline_mutex(kernel, *mutex);
     }
     return SCE_KERNEL_OK;
@@ -1877,6 +1924,22 @@ int condvar_wait(KernelState &kernel, MemState &mem, const char *export_name, Sc
     MutexPtr mutex = condvar->associated_mutex;
     if (!mutex)
         return unknown_mutex_id(export_name, weight);
+    // Keep the slot slow across the gap between unlock and relock, even
+    // while the condition queue (rather than the mutex queue) owns the wait.
+    struct CondMutexAccess {
+        Mutex &mutex;
+        std::optional<MtLwMutexHleGuard> guard;
+        ~CondMutexAccess() {
+            if (guard) {
+                const std::lock_guard lock(mutex.mutex);
+                guard.reset();
+            }
+        }
+    } access{*mutex, {}};
+    if (light && kernel.mt_lwmutex_table) {
+        const std::lock_guard lock(mutex->mutex);
+        access.guard.emplace(*mutex);
+    }
     if (auto error = mutex_unlock_impl(kernel, export_name, thread, 1, mutex, weight))
         return error;
     if (kernel.execution_host && light) {

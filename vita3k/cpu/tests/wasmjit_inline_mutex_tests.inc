@@ -6,6 +6,7 @@ using Reason = ExitReason;
 constexpr uint32_t work = data + page + 0x100;
 constexpr uint32_t tid = 17, uid = 91;
 
+#ifndef __EMSCRIPTEN_SHARED_MEMORY__
 void mirror(MemState &mem, const InlineMutexEntry &entry) {
     const uint32_t words[8]{entry.owner, 0x12345678, entry.count, entry.attr,
         entry.uid, 0x87654321, 0xabcdef01, 0xfedcba98};
@@ -265,8 +266,106 @@ void backend(MemState &mem) {
 }
 void run(MemState &mem) {
     emitted_matrix(mem);
-#ifndef __EMSCRIPTEN_SHARED_MEMORY__
-    backend(mem); // The shared build never takes the fast paths (inline_mutex_enabled).
-#endif
+    backend(mem);
 }
+#else
+void run(MemState &mem) {
+    auto table = std::make_unique<MtLwMutexTable>();
+    auto &entry = table->entries[mt_lwmutex_index(work)];
+    entry.workarea = work;
+    entry.uid = uid;
+    constexpr uint32_t crossing = data + page - 4;
+    auto &cross_entry = table->entries[mt_lwmutex_index(crossing)];
+    cross_entry.workarea = crossing;
+    cross_entry.uid = uid;
+    CHECK(mem_write(mem, crossing + 16, &uid, sizeof(uid)));
+    const uint32_t words[]{77, 0, 123, 0, uid};
+    CHECK(mem_write(mem, work, words, sizeof(words)));
+    const uint32_t svc = 0xef000000;
+    CHECK(mem_write(mem, code, &svc, sizeof(svc)));
+    auto ir = translate_block(mem, code, 0x10, 1, 0);
+    for (unsigned mode = 0; mode < 9; ++mode) {
+        const bool region = mode != 0;
+        const unsigned policy = mode - 1;
+        const RegionStateOptions options{bool(policy & 1), bool(policy & 2), bool(policy & 4)};
+        for (auto nid : {kInlineMutexLockNid, kInlineMutexUnlockNid, kInlineMutexUnlock2Nid}) {
+            const bool locking = nid == kInlineMutexLockNid;
+            const auto bytes = region
+                ? emit_region({&ir}, {{code, PSR_DISPATCH_MASK, 0x10 & PSR_DISPATCH_MASK, 1, {}, nid}}, options)
+                : emit_block(ir, nid);
+            const int slot = region
+                ? vita3k_jit_install_region(bytes.data(), bytes.size(), checked_memory_read, checked_memory_write)
+                : vita3k_jit_install(bytes.data(), bytes.size(), checked_memory_read, checked_memory_write);
+            CHECK(slot >= 0);
+            const auto check = [&](bool fast, uint32_t request, uint32_t count, uint32_t owner,
+                                   uint32_t attr, auto alter) {
+                entry.attr = attr;
+                entry.state = mt_pack(kMtGenerationStep, owner, count);
+                auto s = vector_tests::initial(2);
+                s.memory_cookie = reinterpret_cast<uintptr_t>(&mem);
+                s.mutex_table = reinterpret_cast<uintptr_t>(table.get());
+                s.guest_thread_id = tid;
+                s.regs[0] = work;
+                s.regs[1] = request;
+                s.exclusive_size = 4;
+                alter(s);
+                const auto before = s;
+                const auto old = entry.state.load();
+                const auto reason = static_cast<Reason>(region
+                    ? vita3k_jit_run(slot, reinterpret_cast<uintptr_t>(&s), 1)
+                    : vita3k_jit_call(slot, reinterpret_cast<uintptr_t>(&s)));
+                CHECK(reason == (fast ? (region ? Reason::Miss : Reason::Continue) : Reason::Svc));
+                CHECK(s.regs[15] == code + 4 && s.executed == 1 && s.cpsr == before.cpsr);
+                CHECK(s.regs[0] == (fast ? 0 : before.regs[0]));
+                for (unsigned r = 1; r < 15; ++r) CHECK(s.regs[r] == before.regs[r]);
+                CHECK(s.mutex_fast_take == unsigned(fast && locking));
+                CHECK(s.mutex_fast_release == unsigned(fast && !locking));
+                CHECK(s.mutex_fast_fallback == unsigned(!fast));
+                CHECK(s.exclusive_size == (fast ? 0 : 4));
+                const auto next = locking ? count + request : count - request;
+                CHECK(entry.state == (fast ? mt_pack(old, next ? tid : 0, next) : old));
+                CHECK(!std::memcmp(mem_guest_to_host(mem, work), words, sizeof(words)));
+            };
+            const auto same = [](auto &) {};
+            const uint32_t count = locking ? 0 : 1, owner = locking ? 0 : tid;
+            check(true, 1, count, owner, 0, same);
+            check(true, 2, 3, tid, kInlineMutexRecursive, same);
+            check(false, 2, count, owner, 0, same);
+            check(false, 1, 1, tid + 1, 0, same);
+            check(false, locking ? 1 : 2, locking ? UINT16_MAX : 1, tid, kInlineMutexRecursive, same);
+            for (auto request : {0u, 65536u, UINT32_MAX})
+                check(false, request, count, owner, kInlineMutexRecursive, same);
+            const auto decline = [&](auto change) { check(false, 1, count, owner, 0, change); };
+            decline([](auto &s) { s.mutex_table = 0; });
+            decline([](auto &s) { s.guest_thread_id = 0; });
+            decline([](auto &s) { s.guest_thread_id = kMtOwnerMask + 1; });
+            for (auto bad : {0u, work + 1, 0x83000000u})
+                decline([&](auto &s) { s.regs[0] = bad; });
+            const auto cross_state = mt_pack(kMtGenerationStep, owner, count);
+            cross_entry.state = cross_state;
+            decline([](auto &s) { s.regs[0] = crossing; });
+            CHECK(cross_entry.state == cross_state);
+            decline([&](auto &) { entry.state |= kMtLwMutexSlowBit; });
+            decline([&](auto &) { entry.state |= kMtLwMutexRevokedBit; });
+            ++entry.uid;
+            decline(same);
+            --entry.uid;
+            entry.workarea += 32;
+            decline(same);
+            entry.workarea = work;
+            ++g_code_pages[work >> 12];
+            decline(same);
+            --g_code_pages[work >> 12];
+            CHECK(mem_set_permissions(mem, data + page, page, MemPerm::WriteOnly));
+            decline(same);
+            CHECK(mem_set_permissions(mem, data + page, page, MemPerm::ReadOnly));
+            check(true, 1, count, owner, 0, same);
+            CHECK(mem_set_permissions(mem, data + page, page, MemPerm::ReadWrite));
+            if (region) vita3k_jit_release_region(slot);
+            else vita3k_jit_release(slot);
+        }
+    }
+    std::puts("Threaded mutex: emitted CAS and decline matrix passed (9 state policies, 3 NIDs)");
+}
+#endif
 } // namespace inline_mutex_tests

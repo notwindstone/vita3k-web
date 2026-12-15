@@ -893,7 +893,9 @@ static int run_app_impl() {
 #elif defined(VITA3K_WEB_THREADS)
         // Host threads (desktop kernel paths), each with its own Wasm JIT CPU;
         // the core number keeps every live thread on its own dispatch slice.
-        env->kernel.make_cpu = [](SceUID id, std::size_t core, MemState &mem) -> CPUStatePtr {
+        if (!trace_hle && !hle_profile && WasmJitCPU::inline_mutex_fast_paths_enabled())
+            env->kernel.mt_lwmutex_table = std::make_unique<vita3k::wasmjit::MtLwMutexTable>();
+        env->kernel.make_cpu = [table = env->kernel.mt_lwmutex_table.get()](SceUID id, std::size_t core, MemState &mem) -> CPUStatePtr {
             CPUStatePtr cpu(new CPUState(), [](CPUState *p) { delete p; });
             cpu->mem = &mem;
             cpu->thread_id = id;
@@ -901,7 +903,9 @@ static int run_app_impl() {
             cpu->svc = 0;
             if (!init(cpu->disasm))
                 return {};
-            cpu->cpu = std::make_unique<WasmJitCPU>(cpu.get(), core);
+            auto jit = std::make_unique<WasmJitCPU>(cpu.get(), core);
+            jit->set_inline_mutex_table(table);
+            cpu->cpu = std::move(jit);
             return cpu;
         };
 #endif

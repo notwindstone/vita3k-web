@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // HLE stub intrinsics: a few GXM functions only read one field of a structure
-// the HLE itself laid out, yet titles call them thousands of times per frame
-// (Persona 4 Golden's field: ~4,000 calls per frame to the four below). Each
+// the HLE itself laid out, yet titles call them thousands of times per frame. Each
 // HLE call leaves the JIT and re-enters it, so their stubs are replaced with
 // the equivalent ARM code, which the JIT compiles into the caller's region.
 // VITA3K_HLE_INTRINSICS=0 keeps the plain HLE stubs (for A/B measurements).
@@ -24,6 +23,7 @@ constexpr uint32_t and_r0_15 = 0xe200000fu; // and r0, r0, #15
 constexpr uint32_t lsr_r0_4 = 0xe1a00220u; // mov r0, r0, lsr #4
 constexpr uint32_t bx_lr = 0xe12fff1eu;
 
+constexpr uint32_t kTextureGetType = 0xf65d4917;
 constexpr uint32_t kGetArraySize = 0xdba8d061; // sceGxmProgramParameterGetArraySize
 constexpr uint32_t kGetComponentCount = 0xbd2998d1; // sceGxmProgramParameterGetComponentCount
 constexpr uint32_t kVertexDefaultUniformBuffer = 0xbe5a68ef; // sceGxmPrecomputedVertexStateGetDefaultUniformBuffer
@@ -61,8 +61,20 @@ void install_hle_stub_intrinsics(KernelState &kernel) {
     uint32_t count_byte = 0;
     bool count_high = false;
     const bool count_known = component_count_location(count_byte, count_high);
-    kernel.patch_hle_stub = [count_known, count_byte, count_high](uint32_t nid, uint32_t *stub) {
+    SceGxmTexture texture{};
+    texture.type = 7;
+    uint32_t word;
+    std::memcpy(&word, reinterpret_cast<const uint8_t *>(&texture) + 4, sizeof(word));
+    const bool type_known = word == 0xe0000000;
+    kernel.patch_hle_stub = [type_known, count_known, count_byte, count_high](uint32_t nid, uint32_t *stub) {
         switch (nid) {
+        case kTextureGetType:
+            if (!type_known)
+                return;
+            stub[0] = ldr_r0_r0(4);
+            stub[1] = 0xe200020e; // and r0, r0, #0xe0000000 (0x0e ROR 4)
+            stub[2] = bx_lr;
+            break;
         case kGetArraySize:
             stub[0] = ldr_r0_r0(offsetof(SceGxmProgramParameter, array_size));
             stub[1] = bx_lr;

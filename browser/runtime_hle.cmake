@@ -79,6 +79,7 @@ set(_hle_exports
     sceImeSetCaret
     sceKernelCreateLwMutex sceKernelDeleteLwMutex sceKernelLockLwMutex
     sceKernelTryLockLwMutex sceKernelUnlockLwMutex
+    sceKernelGetLwMutexInfo sceKernelGetLwMutexInfoById _sceKernelGetLwMutexInfoById
     sceKernelCreateMutex sceKernelDeleteMutex sceKernelLockMutex sceKernelUnlockMutex
     sceKernelGetTLSAddr sceKernelGetThreadTLSAddr sceKernelGetThreadId
     sceKernelGetThreadInfo sceKernelGetProcessId

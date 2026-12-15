@@ -273,7 +273,7 @@ try {
   }
   transition('ready');
   post({ type: 'ready', diagnostics: { module: moduleName, backend: jit ? 'jit' : 'interpreter',
-    memoryRequested: memoryParam, memoryFallback, threaded, inlineMutex: jit && !threaded && inlineMutex,
+    memoryRequested: memoryParam, memoryFallback, threaded, inlineMutex: jit && inlineMutex && !(threaded && workerParams.get('hleProfile') === '1'),
     memoryModel: module['vita3kMemoryModel'], hostPointerBits: module['vita3kHostPointerBits'], wasm: true, worker: true } });
 } catch (error) {
   lifecycle = 'error';

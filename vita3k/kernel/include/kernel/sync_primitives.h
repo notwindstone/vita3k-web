@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cpu/inline_mutex.h>
 #include <kernel/thread/thread_data_queue.h>
 #include <kernel/types.h>
 #include <util/byte_ring_buffer.h>
@@ -144,6 +145,9 @@ struct Mutex : SyncPrimitive {
     int init_count;
     int lock_count;
     ThreadStatePtr owner;
+    SceUID owner_id = 0;
+    vita3k::wasmjit::MtLwMutexSlot *mt_fast_slot = nullptr;
+    unsigned mt_hle_depth = 0;
     WaitingThreadQueuePtr waiting_threads;
     Ptr<SceKernelLwMutexWork> workarea;
     // With SCE_KERNEL_MUTEX_ATTR_CEILING: the priority the owner runs at least;
@@ -152,6 +156,50 @@ struct Mutex : SyncPrimitive {
     // Overlapping cooperative HLE operations, including parked continuations.
     // Inline access is disabled until every operation has completed.
     unsigned inline_access_depth = 0;
+
+    bool mt_fast_eligible() const noexcept {
+        return waiting_threads && waiting_threads->empty()
+            && uint32_t(lock_count) <= UINT16_MAX && uint32_t(owner_id) <= vita3k::wasmjit::kMtOwnerMask
+            && ((lock_count == 0) == (owner_id == 0));
+    }
+};
+
+// Enter and leave under Mutex::mutex. A parked HLE call keeps its depth
+// while another thread acquires the lock to wake it or hand off ownership.
+class MtLwMutexHleGuard {
+    Mutex &mutex;
+    const bool active;
+
+public:
+    explicit MtLwMutexHleGuard(Mutex &m) noexcept
+        : mutex(m)
+        , active(m.mt_fast_slot != nullptr) {
+        using namespace vita3k::wasmjit;
+        if (!active || mutex.mt_hle_depth++ != 0)
+            return;
+        const auto old = mutex.mt_fast_slot->state.fetch_or(kMtLwMutexSlowBit, std::memory_order_acq_rel);
+        if (!(old & kMtLwMutexSlowBit)) {
+            mutex.owner_id = mt_owner(old);
+            mutex.lock_count = mt_count(old);
+        }
+    }
+
+    MtLwMutexHleGuard(const MtLwMutexHleGuard &) = delete;
+    ~MtLwMutexHleGuard() {
+        using namespace vita3k::wasmjit;
+        if (!active || --mutex.mt_hle_depth || mutex.deleted || !mutex.mt_fast_slot
+            || !mutex.mt_fast_eligible())
+            return;
+        auto &state = mutex.mt_fast_slot->state;
+        auto old = state.load(std::memory_order_acquire);
+        if (old & kMtLwMutexRevokedBit)
+            return;
+        // Only close_handle can change the slow word concurrently. If it
+        // revokes the slot, leave ownership with HLE until deletion.
+        if (state.compare_exchange_strong(old, mt_pack(old, mutex.owner_id, mutex.lock_count),
+                std::memory_order_release, std::memory_order_relaxed))
+            mutex.owner.reset(); // A fast unlock cannot drop the thread reference.
+    }
 };
 
 typedef std::shared_ptr<Mutex> MutexPtr;

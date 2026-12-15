@@ -10,6 +10,9 @@
 #include "guest_thread_semaphore_fixture.h"
 #include "gxm_webgpu_bridge.h"
 #include "gxm_webgpu_program.h"
+#include "hle_stub_intrinsics.h"
+#include <gxm/types.h>
+#include <module/module.h>
 #include <renderer/functions.h>
 #include <renderer/gxm_types.h>
 #include <dlmalloc.h>
@@ -33,6 +36,158 @@ static CPUStatePtr make_cpu(SceUID id, std::size_t core, MemState &mem) {
     REQUIRE(init(cpu->disasm));
     cpu->cpu = std::make_unique<WasmJitCPU>(cpu.get(), core);
     return cpu;
+}
+
+DECL_EXPORT(int, sceKernelLockLwMutex, Ptr<SceKernelLwMutexWork> workarea, int count, unsigned int *timeout);
+DECL_EXPORT(SceInt32, _sceKernelGetLwMutexInfoById, SceUID id, Ptr<SceKernelLwMutexInfo> info, const SceSize *size);
+
+static void texture_type(EmuEnvState &env, Address code, Address data) {
+    browser::install_hle_stub_intrinsics(env.kernel);
+    uint32_t stub[]{0xef000000, 0xe1a0f00e, 0xf65d4917, 0xef000042};
+    env.kernel.patch_hle_stub(stub[2], stub);
+    REQUIRE(mem_write(env.mem, code, stub, sizeof(stub)));
+    auto cpu = make_cpu(1, 0, env.mem);
+    auto *texture = Ptr<SceGxmTexture>(data).get(env.mem);
+    std::memset(texture, 0xff, sizeof(*texture));
+    for (uint32_t type = 0; type < 8; ++type) {
+        texture->type = type;
+        write_pc(*cpu, code);
+        write_lr(*cpu, code + 12);
+        write_reg(*cpu, 0, data);
+        REQUIRE(run(*cpu) == 0 && cpu->svc_called && cpu->svc == 0x42);
+        REQUIRE(read_reg(*cpu, 0) == (type << 29));
+    }
+    std::puts("sceGxmTextureGetType: all 8 types with non-type bits set passed");
+}
+
+EM_JS(void, supply_aot, (const uint8_t *bytes, uint32_t length), {
+    Module['vita3kAotModule'] = new WebAssembly.Module(Module['vita3kHostBytes'](bytes, length).slice());
+});
+
+static void mutex_loops(EmuEnvState &env, Address code, Address data) {
+    auto &kernel = env.kernel;
+    auto &mem = env.mem;
+    kernel.mt_lwmutex_table = std::make_unique<vita3k::wasmjit::MtLwMutexTable>();
+    constexpr auto light = SyncWeight::Light;
+    const auto work = data + 64, take = code + 0x80, release = code + 0xa0;
+    const uint32_t lock_stub[]{0xef000000, 0xe1a0f00e, 0x46e7be7b};
+    const uint32_t unlock_stub[]{0xef000000, 0xe1a0f00e, 0x120afc8c};
+    REQUIRE(mem_write(mem, take, lock_stub, sizeof(lock_stub)));
+    REQUIRE(mem_write(mem, release, unlock_stub, sizeof(unlock_stub)));
+    guest_thread_fixture::Arm p(code);
+    p.emit(0xe1a00006); // mov r0,r6 (workarea)
+    p.emit(0xe3a01001);
+    p.call(take);
+    p.load(3, 0);
+    p.emit(0xe2833001);
+    p.store(3, 0);
+    p.emit(0xe1a00006);
+    p.emit(0xe3a01001);
+    p.call(release);
+    p.emit(0xe2555001);
+    p.emit(0x1a000000 | (((code - (p.pc() + 8)) >> 2) & 0xffffff));
+    p.emit(0xef000042);
+    p.finish(mem);
+    std::array<SceUID, 4> ids;
+    for (auto &id : ids) {
+        id = kernel.get_next_uid();
+        auto thread = std::make_shared<ThreadState>(id, kernel, mem);
+        thread->status = ThreadStatus::run;
+        thread->priority = 0x60;
+        kernel.threads.emplace(id, thread);
+    }
+    SceUID uid;
+    REQUIRE(mutex_create(&uid, kernel, mem, "test", "guest", ids[0], 0, 0,
+        Ptr<SceKernelLwMutexWork>(work), light) == 0);
+    std::vector<uint8_t> image;
+    for (bool aot : {false, true}) {
+        if (aot) {
+            WasmJitCPU::AotBuildSpec spec;
+            spec.code.push_back({code, release + 12 - code});
+            for (auto pc : {code, take, release})
+                spec.function_roots.push_back(WasmJitCPU::aot_location(pc));
+            std::string report;
+            REQUIRE(WasmJitCPU::build_aot(mem, spec, image, report));
+            supply_aot(image.data(), image.size());
+            REQUIRE(WasmJitCPU::load_aot(mem, report) == 1);
+        }
+        const auto execute = [&](unsigned i, unsigned iterations, bool uncontended) {
+            const auto tid = ids[i];
+            auto cpu = make_cpu(tid, i, mem);
+            auto &jit = static_cast<WasmJitCPU &>(*cpu->cpu);
+            jit.set_inline_mutex_table(kernel.mt_lwmutex_table.get());
+            jit.set_pc(code);
+            jit.set_cpsr(0x10);
+            jit.set_reg(4, data);
+            jit.set_reg(5, iterations);
+            jit.set_reg(6, work);
+            unsigned yields = 0;
+            for (;;) {
+                const auto before = jit.instructions_executed();
+                const auto reason = jit.run_slice(65536);
+                // AOT polls on transfers and back edges. Its final forward
+                // path here fits in one 15-instruction loop iteration.
+                const auto ticks = jit.instructions_executed() - before;
+                REQUIRE(ticks <= 65536 + (aot ? 14 : 0));
+                if (reason == WasmJitCPU::slice_yield) {
+                    REQUIRE(ticks >= 65536 - 14);
+                    ++yields;
+                    continue;
+                }
+                REQUIRE(reason == 0 && cpu->svc_called);
+                if (cpu->svc == 0x42)
+                    break;
+                REQUIRE(!uncontended && cpu->svc == 0 && jit.get_reg(0) == work && jit.get_reg(1) == 1);
+                const auto pc = jit.get_pc();
+                REQUIRE(pc == take + 4 || pc == release + 4);
+                const auto result = pc == take + 4
+                    ? mutex_lock(kernel, mem, "test", tid, uid, 1, nullptr, light)
+                    : mutex_unlock(kernel, "test", tid, uid, 1, light);
+                REQUIRE(result == 0);
+                jit.set_reg(0, 0);
+            }
+            REQUIRE(jit.instructions_executed() == 15ull * iterations + 1);
+            REQUIRE((jit.regions_formed() == 0) == aot);
+            if (uncontended) {
+                REQUIRE(yields > 0);
+                const auto profile = jit.get_profile();
+                REQUIRE(profile.find("mutex_take=10000 mutex_release=10000 mutex_fallback=0 ") != std::string::npos);
+                REQUIRE(profile.find("svc_exits=1 ") != std::string::npos);
+            }
+        };
+        auto *counter = Ptr<uint32_t>(data).get(mem);
+        *counter = 0;
+        execute(0, 10000, true);
+        REQUIRE(*counter == 10000);
+        *counter = 0;
+        std::barrier ready(4);
+        std::array<std::thread, 4> workers;
+        for (unsigned i = 0; i < workers.size(); ++i)
+            workers[i] = std::thread([&, i] {
+                if (aot)
+                    supply_aot(image.data(), image.size());
+                ready.arrive_and_wait();
+                execute(i, 2000, false);
+            });
+        for (auto &worker : workers)
+            worker.join();
+        REQUIRE(*counter == 8000);
+        std::printf("%s LwMutex: 10000 pairs without mutex SVCs, 8000 protected increments across 4 workers passed\n", aot ? "AOT" : "lazy");
+    }
+    auto &slot = kernel.mt_lwmutex_table->entries[vita3k::wasmjit::mt_lwmutex_index(work)];
+    const Ptr<SceKernelLwMutexWork> unaligned(data + 257);
+    REQUIRE(mem_write(mem, unaligned.address() + offsetof(SceKernelLwMutexWork, uid), &uid, sizeof(uid)));
+    REQUIRE(export_sceKernelLockLwMutex(env, ids[0], "test", unaligned, 0, nullptr) == SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+    REQUIRE(slot.try_change(work, uid, ids[0], 1, false));
+    kernel.threads.erase(ids[0]);
+    const Ptr<SceKernelLwMutexInfo> info(data + 128);
+    const SceSize size = sizeof(SceKernelLwMutexInfo);
+    info.get(mem)->size = size;
+    REQUIRE(export__sceKernelGetLwMutexInfoById(env, ids[1], "test", uid, info, &size) == 0);
+    REQUIRE(info.get(mem)->currentCount == 1 && info.get(mem)->currentOwnerId == ids[0]);
+    REQUIRE(mutex_close(kernel, "test", ids[1], uid, light, HandleClose::Delete) == 0);
+    for (auto id : ids)
+        kernel.threads.erase(id);
 }
 
 static void concurrent_write_epochs(MemState &mem, Address code) {
@@ -220,6 +375,8 @@ int main() {
     }
     REQUIRE(callbacks == 16);
     busy_scene_release(*env, data);
+    texture_type(*env, code + 0x500, data);
+    mutex_loops(*env, code + 0x600, data);
     env->kernel.deinit(env->mem);
     deinit_mem(env->mem);
     std::puts("module return, nested callback, restart and Worker reuse passed");

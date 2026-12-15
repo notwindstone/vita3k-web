@@ -144,8 +144,9 @@ need a service-worker shim.
   write a single `i32/i64.atomic.rmw.cmpxchg` against the reserved value (the
   same value-based semantics as Dynarmic's native monitor). Barriers (`DMB`,
   `DSB`) lower to `atomic.fence`.
-* **Inline mutex fast paths** (`INLINE_MUTEX.md`): disabled in the threaded
-  build at first; later rewritten on atomics.
+* **Inline mutex fast paths** use a direct Wasm call and one atomic
+  compare-exchange. See [the ownership protocol](../vita3k/cpu/src/wasmjit/INLINE_MUTEX.md)
+  for handoff to HLE during waits and deletion.
 * **Lazy JIT**: region modules are instantiated into a per-Worker table, so each
   Worker keeps its own region cache and compiles what it runs. Code-page
   tracking (`g_code_pages`) and write epochs move to shared memory with atomic
@@ -291,7 +292,7 @@ the single-Worker build.
 1. **Threaded target** (done): `vita3k_web_jit_mt` built beside the current
    target; the coordinator split in `worker.js`; opt-in selection with fallback.
 2. **CPU correctness** (done): atomic `STREX` and `LDREX`, fences, inline mutex
-   fast paths off, per-Worker region caches, per-core dispatch epochs, shared
+   fast paths with atomic ownership, per-Worker region caches, per-core dispatch epochs, shared
    code-page epochs, per-Worker AOT instances. `vita3k_threaded_jit_tests`: four
    host threads run guest `LDREX`/`STREX` loops to exactly 400,000 increments;
    module return, nested callbacks, restart and Worker reuse.
@@ -304,7 +305,7 @@ the single-Worker build.
    through shared state.
 6. **Performance** (mostly done): `-fwasm-exceptions` (no `invoke_*`
    wrappers remain); lock-free per-import bookkeeping; scenes posted to the
-   coordinator without waiting; four hot GXM getters as guest code
+   coordinator without waiting; hot GXM getters as guest code
    (hle_stub_intrinsics.cpp); desktop's display host thread; a scene thread
    that consumes GXM command lists like desktop's renderer thread
    (`?asyncScene=0` consumes them inline). Profiled with

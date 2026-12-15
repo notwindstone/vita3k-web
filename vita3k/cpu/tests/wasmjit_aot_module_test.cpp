@@ -88,6 +88,10 @@ constexpr uint32_t kUnsignedProgram[] = {kVectorProgram[1], 0xef000000}; // vcvt
 constexpr uint32_t kStore = kUnsigned + sizeof(kUnsignedProgram);
 constexpr uint32_t kStoreProgram[] = {0xe5832000, 0xef000000}; // str r2,[r3]; svc #0
 
+constexpr uint32_t kStubs = kVector + 0x100;
+constexpr uint32_t kPartialStubs = kStubs + 32;
+constexpr uint32_t kStub[] = {0xef000000, 0xe1a0f00e, vita3k::wasmjit::kGetTlsAddrNid};
+
 struct Fixture {
     MemState mem{};
     Fixture() {
@@ -104,6 +108,8 @@ struct Fixture {
         CHECK(mem_write(mem, kVector, kVectorProgram, sizeof(kVectorProgram)));
         CHECK(mem_write(mem, kUnsigned, kUnsignedProgram, sizeof(kUnsignedProgram)));
         CHECK(mem_write(mem, kStore, kStoreProgram, sizeof(kStoreProgram)));
+        for (auto pc : {kStubs, kStubs + 16, kPartialStubs, kPartialStubs + 16})
+            CHECK(mem_write(mem, pc, kStub, sizeof(kStub)));
         CHECK(mem_set_permissions(mem, kVector, 0x1000, MemPerm::ReadExecute));
     }
     ~Fixture() { deinit_mem(mem); }
@@ -218,6 +224,13 @@ void build_and_load() {
     spec.function_roots.push_back(WasmJitCPU::aot_location(kVector));
     spec.function_roots.push_back(WasmJitCPU::aot_location(kUnsigned));
     spec.function_roots.push_back(WasmJitCPU::aot_location(kStore));
+    // The first complete stub straddles two adjacent verified ranges.
+    spec.code.push_back({kStubs, 8});
+    spec.code.push_back({kStubs + 8, 8 + sizeof(kStub)});
+    spec.code.push_back({kPartialStubs, 8});
+    spec.code.push_back({kPartialStubs + 16, 4});
+    for (auto pc : {kStubs, kStubs + 16, kPartialStubs, kPartialStubs + 16})
+        spec.function_roots.push_back(WasmJitCPU::aot_location(pc));
     std::vector<uint8_t> image;
     std::string report;
     // The C ablation (alone, or in F/G) drops the backward-edge budget checks
@@ -235,13 +248,13 @@ void build_and_load() {
     std::vector<uint8_t> other = image;
     const uint8_t magic[] = { 'V', 'A', 'O', 'T' };
     const auto header = std::search(other.begin(), other.end(), std::begin(magic), std::end(magic));
-    CHECK(other.end() - header >= 12 && header[4] == 8 && header[8] == aot_memory_bits);
+    CHECK(other.end() - header >= 12 && header[4] == 9 && header[8] == aot_memory_bits);
     header[8] = aot_memory_bits == 64 ? 32 : 64;
     aot_test_supply(other.data(), other.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
     CHECK(report.find("this runtime uses wasm") != std::string::npos);
     header[8] = aot_memory_bits;
-    header[4] = 7;
+    header[4] = 8;
     aot_test_supply(other.data(), other.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
     CHECK(report == "AOT metadata has the wrong magic/version");
@@ -266,8 +279,27 @@ void build_and_load() {
         CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
         CHECK(report == "AOT entry references out-of-range function");
     }
+    // An unverified NID or return word can change before load without
+    // invalidating the image. Neither stub may use the old TLS intrinsic.
+    CHECK(mem_set_permissions(fixture.mem, kVector, 4096, MemPerm::ReadWriteExecute));
+    const uint32_t nop = 0xe1a00000;
+    CHECK(mem_write(fixture.mem, kPartialStubs + 8, &nop, sizeof(nop)));
+    CHECK(mem_write(fixture.mem, kPartialStubs + 16 + 4, &nop, sizeof(nop)));
+    CHECK(mem_set_permissions(fixture.mem, kVector, 4096, MemPerm::ReadExecute));
     aot_test_supply(image.data(), image.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == 1);
+    for (auto pc : {kPartialStubs, kPartialStubs + 16}) {
+        CPUState parent{};
+        parent.mem = &fixture.mem;
+        WasmJitCPU cpu(&parent, 0);
+        cpu.set_cpsr(0x10);
+        cpu.set_pc(pc);
+        cpu.set_tpidruro(0x81123800);
+        cpu.set_reg(0, 5);
+        run_to_svc(cpu, parent, 0);
+        CHECK(parent.svc == 0 && cpu.get_pc() == pc + 4 && cpu.get_reg(0) == 5);
+        CHECK(cpu.regions_formed() == 0 && cpu.instructions_executed() == 1);
+    }
     std::printf("%s\n", report.c_str());
 }
 
@@ -359,7 +391,28 @@ void rewrite_retires_aot(uint32_t at, const std::array<uint8_t, 2> &code, bool b
     check_same(oracle, capture(cpu, fixture.mem, cpu.instructions_executed()));
     CHECK(cpu.regions_formed() > 0); // the retired function ran lazily
 }
+void stub_invalidation_retires_aot() {
+    Fixture fixture;
+    CHECK(mem_set_permissions(fixture.mem, kVector, 4096, MemPerm::ReadWriteExecute));
+    for (uint32_t offset : {4u, 8u}) {
+        const auto pc = offset == 4 ? kStubs : kStubs + 16;
+        const uint32_t nop = 0xe1a00000;
+        const uint64_t retired = g_aot_invalidated;
+        CHECK(mem_write(fixture.mem, pc + offset, &nop, sizeof(nop)));
+        WasmJitCPU::retire_aot(pc + offset, sizeof(nop));
+        CHECK(g_aot_invalidated > retired);
+        CPUState parent{};
+        parent.mem = &fixture.mem;
+        WasmJitCPU cpu(&parent, 0);
+        cpu.set_cpsr(0x10);
+        cpu.set_pc(pc);
+        cpu.set_reg(0, 5);
+        CHECK(cpu.run() == 0 && parent.svc_called && cpu.get_reg(0) == 5);
+        CHECK(cpu.regions_formed() > 0);
+    }
+}
 void invalidation_retires_aot() {
+    stub_invalidation_retires_aot();
     // square: muls r0,r0 -> adds r0,r0,r0 (doubled, not squared)
     rewrite_retires_aot(kCode + 0x36, {0x00, 0x18}, false);
     // tail: adds r0,#3 -> adds r0,#4, as a title patch applied at launch

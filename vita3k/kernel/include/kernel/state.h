@@ -237,6 +237,7 @@ struct KernelState {
     // no-observer phase; run_cpu drains dirty slots into kernel Mutex objects
     // before any HLE/scheduling/thread deletion can observe them.
     std::unique_ptr<vita3k::wasmjit::InlineMutexTable> inline_mutex_table;
+    std::unique_ptr<vita3k::wasmjit::MtLwMutexTable> mt_lwmutex_table;
 
     // Optional single-host-thread module entry runner. Desktop leaves this
     // unset and uses create_thread/run_guest_function. The browser supplies

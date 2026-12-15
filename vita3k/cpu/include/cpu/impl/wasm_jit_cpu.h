@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-namespace vita3k::wasmjit { struct InlineMutexTable; }
+namespace vita3k::wasmjit { struct InlineMutexTable; struct MtLwMutexTable; }
 struct MemState;
 
 class WasmJitCPU final : public CPUInterface {
@@ -50,10 +50,14 @@ public:
     // Region modules (many blocks, in-Wasm dispatch) vs single-block modules.
     // Default: region mode (M14c production path).
     void set_region_mode(bool value);
+    static bool inline_mutex_fast_paths_enabled();
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    void set_inline_mutex_table(vita3k::wasmjit::MtLwMutexTable *table) noexcept;
+#else
     // Cooperative runtime only: borrowed host table (nullptr disables).
     // The caller must commit dirty entries before any HLE/scheduler observer.
-    static bool inline_mutex_fast_paths_enabled();
     void set_inline_mutex_table(vita3k::wasmjit::InlineMutexTable *table) noexcept;
+#endif
     // Diagnostic: false keeps this CPU on the lazy JIT even where the loaded
     // AOT module has code (VITA3K_AOT_EXCLUDE_THREADS).
     void set_aot_enabled(bool enabled);
@@ -141,7 +145,7 @@ public:
     // fp64 helper operations generated code calls (fp64.h), and when the
     // emitted semantics of already-lowered IR change (an old image would
     // keep the old results).
-    static constexpr uint32_t aot_version = 8;
+    static constexpr uint32_t aot_version = 9;
     // Translates and emits the module from the currently loaded guest code.
     static bool build_aot(MemState &mem, const AotBuildSpec &spec, std::vector<uint8_t> &out, std::string &report);
     // Loads the module the host supplied (Module.vita3kAotModule or the Node

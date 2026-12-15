@@ -16,6 +16,8 @@
 
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); std::exit(1); } } while (0)
 
+#include "../../vita3k/kernel/tests/mt_lwmutex_tests.h"
+
 namespace {
 using namespace std::chrono_literals;
 
@@ -68,6 +70,8 @@ int main() {
     REQUIRE(env->kernel.init(env->mem, [](CPUState &, uint32_t, SceUID) {}, false));
     REQUIRE(!env->kernel.execution_host);
     auto &kernel = env->kernel;
+    kernel.mt_lwmutex_table = std::make_unique<vita3k::wasmjit::MtLwMutexTable>();
+    mt_lwmutex_tests::run(kernel, env->mem);
     const auto waiter_thread = make_thread(*env);
     const auto deleter = make_thread(*env);
 

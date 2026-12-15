@@ -129,10 +129,10 @@ EM_JS(int, vita3k_jit_inline_mutex_option, (), {
 });
 bool inline_mutex_enabled() noexcept {
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
-    // The fast paths update guest mutexes with plain loads and stores, correct
-    // only while one guest thread runs at a time (THREADS.md: off until they
-    // are rewritten on atomics).
-    return false;
+    // The main Worker forwards options to libc before creating guest CPUs.
+    // Pthread Workers have separate JS Module objects.
+    const auto *value = std::getenv("VITA3K_JIT_INLINE_MUTEX");
+    return !value || std::strcmp(value, "0") != 0;
 #else
     static const bool enabled = vita3k_jit_inline_mutex_option() != 0;
     return enabled;
@@ -150,7 +150,11 @@ uint32_t hot_stub_nid(const MemState &mem, uint32_t pc, uint32_t cpsr) noexcept 
         return 0;
     if (words[2] == vita3k::wasmjit::kGetTlsAddrNid)
         return words[2];
-    return inline_mutex_enabled() && vita3k::wasmjit::is_inline_mutex_nid(words[2]) ? words[2] : 0;
+#ifndef __EMSCRIPTEN_SHARED_MEMORY__
+    if (!inline_mutex_enabled())
+        return 0;
+#endif
+    return vita3k::wasmjit::is_inline_mutex_nid(words[2]) ? words[2] : 0;
 }
 
 uint32_t counter_delta(uint32_t before, uint32_t after) noexcept {
@@ -188,6 +192,42 @@ struct Region {
 
 // Wide reference counts: multiple CPUs and cached entries can share pages.
 std::array<SharedCounter<uint32_t>, 1 << 20> g_code_pages{};
+using MutexFunction = uint32_t (*)(JitState *, uint32_t, uint32_t, uint32_t) noexcept;
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+// RegionState keeps live registers, flags and ticks in Wasm locals. This
+// helper only observes its arguments and non-architectural JIT fields.
+uint32_t mt_lwmutex_fast(JitState *state, uint32_t address, uint32_t request, uint32_t unlock) noexcept {
+    using namespace vita3k::wasmjit;
+    static_assert(vita3k::memory::direct_memory64 && std::atomic<uint64_t>::is_always_lock_free);
+    const auto decline = [&]() noexcept {
+        ++state->mutex_fast_fallback;
+        return 0u;
+    };
+    auto *table = reinterpret_cast<MtLwMutexTable *>(state->mutex_table);
+    const auto tid = state->guest_thread_id;
+    constexpr uint32_t uid_offset = 16, page_size = MemState::guest_page_size;
+    if (!table || !tid || tid > kMtOwnerMask || !request || request > UINT16_MAX
+        || !address || (address & 3) || address % page_size > page_size - uid_offset - sizeof(uint32_t))
+        return decline();
+    const auto *mem = reinterpret_cast<const MemState *>(state->memory_cookie);
+    const auto page = address / page_size;
+    if (!mem || !mem->direct_host_memory || !mem->page_permissions
+        || !(__atomic_load_n(reinterpret_cast<const uint8_t *>(&mem->page_permissions[page]), __ATOMIC_RELAXED)
+            & static_cast<uint8_t>(MemPerm::ReadOnly))
+        || g_code_pages[page].load(std::memory_order_relaxed))
+        return decline();
+    const auto *uid = reinterpret_cast<const uint32_t *>(vita3k::memory::direct_pointer(address + uid_offset));
+    const auto guest_uid = __atomic_load_n(uid, __ATOMIC_RELAXED);
+    if (!guest_uid || !table->entries[mt_lwmutex_index(address)].try_change(address, guest_uid, tid, request, unlock))
+        return decline();
+    state->exclusive_size = 0;
+    ++(unlock ? state->mutex_fast_release : state->mutex_fast_take);
+    return 1;
+}
+#else
+constexpr MutexFunction mt_lwmutex_fast = nullptr;
+#endif
+
 // Per-page write generation, and a global generation that changes whenever any
 // page a cached region could cover is written through a TRACKED path. These
 // exist only to make the region-cache sweep affordable:
@@ -945,11 +985,20 @@ private:
         report = why;
         return false;
     }
-    bool in_code(uint32_t pc) const {
-        for (const auto &range : ranges)
-            if (pc - range.base < range.size)
+    bool in_code_span(uint32_t pc, uint32_t bytes) const {
+        const uint64_t end = uint64_t(pc) + bytes;
+        uint64_t cursor = pc;
+        for (const auto &range : ranges) {
+            if (range.base > cursor)
+                break;
+            cursor = std::max(cursor, uint64_t(range.base) + range.size);
+            if (cursor >= end)
                 return true;
+        }
         return false;
+    }
+    bool in_code(uint32_t pc) const {
+        return in_code_span(pc, 1);
     }
     bool owned(const Dynarmic::A32::LocationDescriptor &location) const {
         return covered.contains(location.UniqueHash());
@@ -982,7 +1031,10 @@ private:
             if (!vita3k::wasmjit::validate_region_block(ir, block.store_continuations, &last_rejection, validate_options))
                 return std::nullopt;
             block.pc = pc;
-            block.hot_nid = hot_stub_nid(mem, pc, location.CPSR().Value());
+            // load_aot verifies only the supplied code ranges, including
+            // any return instruction and literal we specialize here.
+            if (in_code_span(pc, 12))
+                block.hot_nid = hot_stub_nid(mem, pc, location.CPSR().Value());
             block.psr_mask = PSR_DISPATCH_MASK;
             block.psr_value = location.CPSR().Value() & PSR_DISPATCH_MASK;
             block.ticks = static_cast<uint32_t>(ticks);
@@ -1042,8 +1094,10 @@ private:
             result->calls = true;
             result->returns.emplace_back(Dynarmic::IR::LocationDescriptor{inst.GetArg(0).GetU64()});
         }
-        if (result->block.hot_nid)
+        if (result->block.hot_nid) {
             result->fallthrough.emplace(ir->EndLocation());
+            result->end_pc = result->block.pc + 12;
+        }
         if (ir->GetCondition() != Dynarmic::IR::Cond::AL && ir->HasConditionFailedLocation())
             result->condition_failed.emplace(ir->ConditionFailedLocation());
         auto *pointer = result.get();
@@ -1417,7 +1471,7 @@ private:
 // generated region, dispatch and checked memory helpers stay in Wasm.
 // Imported helper pointers arrive as table indices.
 EM_JS(int, vita3k_jit_install_impl, (const uint8_t *bytes, unsigned length,
-    MemoryFunction read_memory, MemoryFunction write_memory, MemoryFunction arithmetic), {
+    MemoryFunction read_memory, MemoryFunction write_memory, MemoryFunction arithmetic, MutexFunction mutex_fast), {
     let slot = -1;
     const freeSlots = Module['vita3kJitFreeSlots'] || (Module['vita3kJitFreeSlots'] = []);
     try {
@@ -1428,6 +1482,7 @@ EM_JS(int, vita3k_jit_install_impl, (const uint8_t *bytes, unsigned length,
             memory: wasmMemory,
             mem_read: Module['vita3kNativeFunction'](read_memory),
             mem_write: Module['vita3kNativeFunction'](write_memory),
+            lwmutex_fast: mutex_fast ? Module['vita3kNativeFunction'](mutex_fast) : undefined,
             fp64: Module['vita3kNativeFunction'](arithmetic)
         }});
         // This is Emscripten's native function table, whose indexing ABI is
@@ -1444,7 +1499,7 @@ EM_JS(int, vita3k_jit_install_impl, (const uint8_t *bytes, unsigned length,
 });
 int vita3k_jit_install(const uint8_t *bytes, unsigned length,
     MemoryFunction read_memory, MemoryFunction write_memory) {
-    return vita3k_jit_install_impl(bytes, length, read_memory, write_memory, fp64_helper);
+    return vita3k_jit_install_impl(bytes, length, read_memory, write_memory, fp64_helper, mt_lwmutex_fast);
 }
 EM_JS(uint32_t, vita3k_jit_call, (int slot, uintptr_t state), {
     const fn = Module['vita3kNativeFunction'](slot);
@@ -1466,7 +1521,7 @@ EM_JS(void, vita3k_jit_table_ensure, (), {
         Module['vita3kJitTable'] = new WebAssembly.Table({initial: 8192, element: 'anyfunc'});
 });
 EM_JS(int, vita3k_jit_install_region_impl, (const uint8_t *bytes, unsigned length,
-    MemoryFunction read_memory, MemoryFunction write_memory, MemoryFunction arithmetic), {
+    MemoryFunction read_memory, MemoryFunction write_memory, MemoryFunction arithmetic, MutexFunction mutex_fast), {
     const regions = Module['vita3kJitRegions'] || (Module['vita3kJitRegions'] = new Map());
     let slot = -1;
     const freeSlots = Module['vita3kJitFreeRegionSlots'] || (Module['vita3kJitFreeRegionSlots'] = []);
@@ -1478,6 +1533,7 @@ EM_JS(int, vita3k_jit_install_region_impl, (const uint8_t *bytes, unsigned lengt
             memory: wasmMemory,
             mem_read: Module['vita3kNativeFunction'](read_memory),
             mem_write: Module['vita3kNativeFunction'](write_memory),
+            lwmutex_fast: mutex_fast ? Module['vita3kNativeFunction'](mutex_fast) : undefined,
             fp64: Module['vita3kNativeFunction'](arithmetic)
         }});
         const run = instance.exports.run;
@@ -1501,7 +1557,7 @@ EM_JS(int, vita3k_jit_install_region_impl, (const uint8_t *bytes, unsigned lengt
 });
 int vita3k_jit_install_region(const uint8_t *bytes, unsigned length,
     MemoryFunction read_memory, MemoryFunction write_memory) {
-    return vita3k_jit_install_region_impl(bytes, length, read_memory, write_memory, fp64_helper);
+    return vita3k_jit_install_region_impl(bytes, length, read_memory, write_memory, fp64_helper, mt_lwmutex_fast);
 }
 // The multi-region dispatcher module is built once per process; it imports
 // the shared region table and the same linear memory as the regions.
@@ -1571,13 +1627,14 @@ EM_JS(void, vita3k_aot_metadata_copy, (uint8_t *dest), {
 // Returns the native function-table slot of the module's entry, so the host
 // calls it directly (wasm call_indirect, no JS) as an AotEntry pointer.
 EM_JS(int, vita3k_aot_instantiate, (const uint32_t *lut, MemoryFunction read_memory,
-    MemoryFunction write_memory, MemoryFunction arithmetic), {
+    MemoryFunction write_memory, MemoryFunction arithmetic, MutexFunction mutex_fast), {
     try {
         if (Module['vita3kAotEntrySlot'] !== undefined) return Module['vita3kAotEntrySlot'];
         const instance = new WebAssembly.Instance(Module['vita3kAotModule'], {env: {
             memory: wasmMemory,
             mem_read: Module['vita3kNativeFunction'](read_memory),
             mem_write: Module['vita3kNativeFunction'](write_memory),
+            lwmutex_fast: mutex_fast ? Module['vita3kNativeFunction'](mutex_fast) : undefined,
             fp64: Module['vita3kNativeFunction'](arithmetic),
             aot_lut: Module['vita3kHostPointer'](lut)
         }});
@@ -2033,7 +2090,7 @@ struct WasmJitCPU::Impl {
 
     int execute_regions(uint64_t remaining_budget) {
         if (g_aot_loaded && !g_aot_entry) {
-            const int slot = vita3k_aot_instantiate(g_aot.lut.data(), checked_memory_read, checked_memory_write, fp64_helper);
+            const int slot = vita3k_aot_instantiate(g_aot.lut.data(), checked_memory_read, checked_memory_write, fp64_helper, mt_lwmutex_fast);
             if (slot < 0) return fail("AOT instance unavailable on guest Worker");
             g_aot_entry = reinterpret_cast<AotEntry>(static_cast<uintptr_t>(slot));
         }
@@ -2718,7 +2775,7 @@ int WasmJitCPU::load_aot(MemState &mem, std::string &report) {
     }
     runtime.retired_pages.resize(size_t(1) << 20);
     g_aot = std::move(runtime);
-    const int entry_slot = vita3k_aot_instantiate(g_aot.lut.data(), checked_memory_read, checked_memory_write, fp64_helper);
+    const int entry_slot = vita3k_aot_instantiate(g_aot.lut.data(), checked_memory_read, checked_memory_write, fp64_helper, mt_lwmutex_fast);
     if (entry_slot < 0) {
         g_aot = AotRuntime{};
         report = "AOT module instantiation failed";
@@ -2949,7 +3006,11 @@ std::size_t WasmJitCPU::processor_id() const { return impl->core; }
 void WasmJitCPU::set_instruction_budget(uint64_t v) { impl->budget = v; }
 void WasmJitCPU::set_region_mode(bool v) { impl->region_mode = v; }
 bool WasmJitCPU::inline_mutex_fast_paths_enabled() { return inline_mutex_enabled(); }
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+void WasmJitCPU::set_inline_mutex_table(vita3k::wasmjit::MtLwMutexTable *table) noexcept {
+#else
 void WasmJitCPU::set_inline_mutex_table(vita3k::wasmjit::InlineMutexTable *table) noexcept {
+#endif
     impl->state.mutex_table = inline_mutex_enabled() ? reinterpret_cast<uintptr_t>(table) : 0;
 }
 const std::string &WasmJitCPU::get_last_error() const { return impl->error; }

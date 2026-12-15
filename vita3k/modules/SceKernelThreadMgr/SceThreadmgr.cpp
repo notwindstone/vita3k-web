@@ -474,11 +474,12 @@ EXPORT(SceInt32, _sceKernelGetLwMutexInfoById, SceUID lightweight_mutex_id, Ptr<
     TRACY_FUNC(_sceKernelGetLwMutexInfoById, lightweight_mutex_id, pInfo, pSize);
     return info_syscall(export_name, pInfo.get(emuenv.mem), pSize, [&](SceKernelLwMutexInfo *info) {
         return fill_info(emuenv.kernel, export_name, emuenv.kernel.lwmutexes, lightweight_mutex_id, SCE_KERNEL_ERROR_UNKNOWN_LW_MUTEX_ID,
-            &SceKernelLwMutexInfo::uid, 0, info, [](SceKernelLwMutexInfo &record, const Mutex &mutex) {
+            &SceKernelLwMutexInfo::uid, 0, info, [](SceKernelLwMutexInfo &record, Mutex &mutex) {
+                const MtLwMutexHleGuard access(mutex);
                 record.pWork = mutex.workarea;
                 record.initCount = mutex.init_count;
                 record.currentCount = mutex.lock_count;
-                record.currentOwnerId = mutex.owner ? mutex.owner->id : 0;
+                record.currentOwnerId = mutex.owner_id;
                 record.numWaitThreads = static_cast<SceUInt32>(mutex.waiting_threads->size());
             });
     });
@@ -496,7 +497,7 @@ EXPORT(SceInt32, _sceKernelGetMutexInfo, SceUID mutexId, Ptr<SceKernelMutexInfo>
             &SceKernelMutexInfo::mutexId, OPENED_HANDLE_ATTR, info, [](SceKernelMutexInfo &record, const Mutex &mutex) {
                 record.initCount = mutex.init_count;
                 record.currentCount = mutex.lock_count;
-                record.currentOwnerId = mutex.owner ? mutex.owner->id : 0;
+                record.currentOwnerId = mutex.owner_id;
                 record.numWaitThreads = static_cast<SceUInt32>(mutex.waiting_threads->size());
                 if (mutex.attr & SCE_KERNEL_MUTEX_ATTR_CEILING)
                     record.ceilingPriority = mutex.ceiling_priority;

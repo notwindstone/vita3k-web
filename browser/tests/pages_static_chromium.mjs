@@ -17,7 +17,8 @@
 // zRIF from PAGES_ZRIF (the string, or a file holding it). PAGES_PROFILE=<dir> uses an on-disk browser
 // profile: storage of a default context lives in memory (large games).
 // PAGES_AOT_CACHE=1 checks cold, warm, stale and corrupt images on the same
-// origin. Firmware is optional in this mode for self-contained games.
+// origin. Firmware is optional in this mode for self-contained games. The
+// threaded switch check needs a game that uses LwMutex during boot (Limbo).
 // After the first boot the page reloads and boots again from storage;
 // PAGES_RELOAD_PLAYER=<player.js> replaces the site's player before that
 // reload (a site update between two visits).
@@ -82,6 +83,9 @@ try {
               const line = String(data.message ?? data.text ?? '');
               console.log(line);
               if (/AOT|patches for|threaded=|adapter:/.test(line)) probe.log.push(line);
+              const counters = /jit profile \d+: .*mutex_take=(\d+) mutex_release=(\d+)/.exec(line);
+              if (counters && probe.frames)
+                probe.mutex = { take: Number(counters[1]), release: Number(counters[2]) };
               if (line.includes('caching AOT to browser storage')) probe.framesAtWriteStart ??= probe.frames;
             }
             if (data.type === 'ready') probe.runtime = data.diagnostics;
@@ -139,7 +143,7 @@ try {
     console.log('saves:', await page.evaluate(() => /Restored \d+ save file\(s\)/.exec(document.body.innerText)?.[0]));
   }
 
-  const boot = async (label, builds = false) => {
+  const boot = async (label, builds = false, expectFastMutex) => {
     await page.locator('#run').click();
     let frames = 0;
     while (Date.now() < deadline) {
@@ -153,6 +157,7 @@ try {
     assert.ok(frames >= wantFrames, `${label}: only ${frames} frames presented\n${await logTail(page)}`);
     if (checkAot) {
       if (builds) await page.waitForFunction(() => window.bootProbe.log.some(line => line.includes('AOT cached to browser storage')));
+      if (expectFastMutex !== undefined) await page.waitForFunction(() => window.bootProbe.mutex);
       const probe = await page.evaluate(() => window.bootProbe);
       const log = probe.log.join('\n');
       console.log(label, JSON.stringify(probe));
@@ -169,6 +174,13 @@ try {
         assert.match(log, /AOT loaded from browser storage/);
         assert.equal(probe.compiled.source, 'storage');
         assert.equal(probe.compiled.downloadMs, 0);
+        if (probe.runtime.threaded) assert.equal(probe.compiled.path, 'mt.aot.wasm');
+      }
+      if (expectFastMutex !== undefined) {
+        assert.equal(probe.runtime.threaded, true);
+        assert.equal(probe.runtime.inlineMutex, expectFastMutex);
+        if (expectFastMutex) assert.ok(probe.mutex.take > 0 && probe.mutex.release > 0, label);
+        else assert.deepEqual(probe.mutex, { take: 0, release: 0 }, label);
       }
       if (new URL(page.url()).searchParams.get('threads') === '1') assert.equal(probe.runtime.threaded, true);
       if (label === 'stale') assert.match(log, /AOT REJECTED: .*magic\/version/);
@@ -221,19 +233,33 @@ try {
       await page.reload();
       await boot(`healed ${defect}`);
     }
-    if (!await page.evaluate(() => window.bootProbe.runtime.threaded)) {
+    {
+      const threaded = await page.evaluate(() => window.bootProbe.runtime.threaded);
       const original = page.url();
       const alternate = new URL(original);
       alternate.searchParams.set('inlineMutex', alternate.searchParams.get('inlineMutex') === '0' ? '1' : '0');
+      const enabled = alternate.searchParams.get('inlineMutex') === '1';
+      if (threaded) alternate.searchParams.delete('hleProfile');
       await page.locator('#stop').click();
       await page.goto(alternate.href);
-      await boot('switched inlineMutex', true);
+      await boot('switched inlineMutex', !threaded, threaded ? enabled : undefined);
+      if (!threaded) assert.equal(await page.evaluate(() => window.bootProbe.runtime.inlineMutex), enabled);
       await page.locator('#stop').click();
       await page.reload();
       await boot('reloaded inlineMutex');
+      if (threaded) {
+        const profiled = new URL(original);
+        profiled.searchParams.set('inlineMutex', '1');
+        profiled.searchParams.set('hleProfile', '1');
+        await page.locator('#stop').click();
+        await page.goto(profiled.href);
+        await boot('profiled inlineMutex', false, false);
+      }
       await page.locator('#stop').click();
-      await page.goto(original);
-      await boot('original inlineMutex');
+      const restored = new URL(original);
+      if (threaded) restored.searchParams.delete('hleProfile');
+      await page.goto(restored.href);
+      await boot('original inlineMutex', false, threaded ? !enabled : undefined);
     }
   }
   assert.deepEqual(errors, []);
