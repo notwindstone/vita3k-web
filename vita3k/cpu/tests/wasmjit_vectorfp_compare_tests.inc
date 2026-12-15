@@ -244,7 +244,7 @@ void guards() {
             auto block = blank();
             const auto control = dynamic ? append(block, Op::A32GetCFlag) : Value{true};
             write_q(block, append(block, operation, {read_q(block), read_q(block, 1), control}), 2);
-            for (Mode mode : modes) CHECK(emit(block, mode).empty());
+            for (Mode mode : modes) CHECK(emit(block, mode).empty() == dynamic);
         }
         auto block = comparison(operation);
         for (Mode mode : modes) {
@@ -285,7 +285,7 @@ void guards() {
     }
     for (Op operation : {Op::FPVectorEqual16, Op::FPVectorEqual64, Op::FPVectorGreater64, Op::FPVectorGreaterEqual64}) {
         auto block = comparison(operation);
-        for (Mode mode : modes) CHECK(emit(block, mode).empty());
+        for (Mode mode : modes) CHECK(!emit(block, mode).empty());
     }
     std::puts("vector FP compare: immediate, live-trap and standard-FPSCR mode guards passed");
 }

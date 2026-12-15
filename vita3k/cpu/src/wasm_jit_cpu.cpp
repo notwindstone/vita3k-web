@@ -744,10 +744,12 @@ EMSCRIPTEN_KEEPALIVE uint32_t checked_memory_write(JitState *state, uint32_t add
     }
     return 0;
 }
-// Native Wasm helper: only memory_value (legacy operations) or fp_arguments
-// (extended operations) is read/written. Flags are returned, not stored, so
-// no promoted architectural state is observed.
+// Helpers use only memory_value and fp_arguments for scratch. Returning
+// flags keeps promoted architectural state private to generated code.
 uint32_t fp64_helper(JitState *state, uint32_t operation, uint32_t fpscr) noexcept {
+    if (operation & vita3k::wasmjit::vector_estimate_marker)
+        return vita3k::wasmjit::fp_vector_estimate(operation ^ vita3k::wasmjit::vector_estimate_marker,
+            state->memory_value, state->fp_arguments);
     if (operation & vita3k::wasmjit::extended_fp_marker) {
         const auto operand = [&](unsigned i) { return uint64_t(state->fp_arguments[i * 2]) | (uint64_t(state->fp_arguments[i * 2 + 1]) << 32); };
         const auto result = vita3k::wasmjit::fp_extended_arithmetic(operation, operand(0), operand(1), operand(2), fpscr);
@@ -2215,8 +2217,7 @@ struct WasmJitCPU::Impl {
                 ? reinterpret_cast<uintptr_t>(mem_state->page_table.get()) : 0;
             state.page_perms_base = reinterpret_cast<uintptr_t>(mem_state->page_permissions.get());
             state.code_pages_base = reinterpret_cast<uintptr_t>(g_code_pages.data());
-            state.write_epochs_base = reinterpret_cast<uintptr_t>(mem_state->write_epochs.get());
-            state.write_epoch = __atomic_load_n(&mem_state->write_epoch, __ATOMIC_RELAXED);
+            state.dirty_pages_base = reinterpret_cast<uintptr_t>(mem_state->dirty_pages.get());
             state.smc_dirty = 0;
             state.smc_page = 0;
             // stop() owns an atomic request. Mirror it at entry and return
@@ -2286,6 +2287,8 @@ struct WasmJitCPU::Impl {
                     clear_regions_for_page(state.smc_page);
                 state.smc_dirty = 0;
             }
+            if (reason == static_cast<uint32_t>(vita3k::wasmjit::DispatchReason::RegionOverrun))
+                return fail("generated region overran its budget");
             switch (static_cast<ExitReason>(reason)) {
             case ExitReason::Svc:
                 parent->svc = state.svc;
@@ -2331,8 +2334,6 @@ struct WasmJitCPU::Impl {
                 // through the normal formation path there.
                 ++host_miss;
                 continue;
-            case static_cast<ExitReason>(vita3k::wasmjit::DispatchReason::RegionOverrun):
-                return fail("generated region overran its budget");
             case ExitReason::Budget:
                 ++budget_exits;
                 // True exhaustion (budget fully consumed) is an error, exactly
@@ -2462,8 +2463,7 @@ struct WasmJitCPU::Impl {
                 ? reinterpret_cast<uintptr_t>(mem_state->page_table.get()) : 0;
             state.page_perms_base = reinterpret_cast<uintptr_t>(mem_state->page_permissions.get());
             state.code_pages_base = reinterpret_cast<uintptr_t>(g_code_pages.data());
-            state.write_epochs_base = reinterpret_cast<uintptr_t>(mem_state->write_epochs.get());
-            state.write_epoch = __atomic_load_n(&mem_state->write_epoch, __ATOMIC_RELAXED);
+            state.dirty_pages_base = reinterpret_cast<uintptr_t>(mem_state->dirty_pages.get());
             // Fast-path tallies are per-call scratch (REGION_ABI.md): zero
             // them before the snapshot so the fault rollback below cannot
             // resurrect stale counts.

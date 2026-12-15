@@ -307,7 +307,7 @@ void ir_lanes() {
     std::printf("recip ir lanes: %zu cases x 4 ops x (block+region) passed\n", cases.size());
 }
 
-// Only an immediate fpcr_controlled=false is supported. A runtime U1
+// Both standard and controlled operations require a constant control. A runtime U1
 // (even one whose live value would be false) must not bypass the shape guard.
 void immediate_guards() {
     for (Op op : {Op::FPVectorRecipEstimate32, Op::FPVectorRecipStepFused32,
@@ -327,11 +327,11 @@ void immediate_guards() {
                     ? vita3k::wasmjit::emit_region({&block}, {{at.PC(), PSR_DISPATCH_MASK,
                         at.CPSR().Value() & PSR_DISPATCH_MASK, 1}})
                     : vita3k::wasmjit::emit_block(block);
-                CHECK(bytes.empty() == (shape != 0));
+                CHECK(bytes.empty() == (shape == 2));
             }
         }
     }
-    std::puts("recip immediate guards: controlled=true and non-immediate U1 reject in block/region modes");
+    std::puts("recip immediate guards: both constants emit, dynamic U1 rejects in block/region modes");
 }
 
 // The estimate runs under the standard FPSCR value regardless of the live

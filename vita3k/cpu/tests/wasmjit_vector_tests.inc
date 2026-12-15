@@ -745,7 +745,8 @@ void guest_narrow_reverse(MemState &mem) {
             else put(mem, jit, {0xf465074f, 0xef000000});
             auto context = jit.save_context();
             context.cpu_registers[5] = data;
-            std::fill(context.fpu_registers.begin(), context.fpu_registers.end(), 0x5a5a5a5a);
+            constexpr float canary = std::bit_cast<float>(0x5a5a5a5au);
+            context.fpu_registers.fill(canary);
             context.cpsr = 0x10 | (thumb ? 0x20 : 0);
             jit.load_context(context);
             CHECK(jit.run() == 0 && parent.svc_called);
@@ -754,7 +755,7 @@ void guest_narrow_reverse(MemState &mem) {
             std::memcpy(&d16, &result.fpu_registers[32], sizeof(d16));
             CHECK(d16 == pattern);
             CHECK(result.cpu_registers[5] == data);
-            CHECK(result.fpu_registers[31] == 0x5a5a5a5a && result.fpu_registers[34] == 0x5a5a5a5a);
+            CHECK(result.fpu_registers[31] == canary && result.fpu_registers[34] == canary);
         }
     }
     std::puts("Vector narrow/reverse/VLD1.16 guest: ARM/Thumb single+region passed");

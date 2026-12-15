@@ -27,6 +27,60 @@ static CPUStatePtr make_cpu(SceUID id, std::size_t core, MemState &mem) {
     return cpu;
 }
 
+static void concurrent_write_epochs(MemState &mem, Address code) {
+    constexpr unsigned page_size = 4096, rounds = 128;
+    const auto data = alloc(mem, 2 * page_size, "epoch stores");
+    REQUIRE(data);
+    const auto page = data / page_size;
+    guest_thread_fixture::Arm p(code);
+    p.store(0, 0); // str r0,[r4]
+    p.emit(0xef000000);
+    p.finish(mem);
+    auto cpu = make_cpu(1, 0, mem);
+    const auto store = [&](Address addr) {
+        write_pc(*cpu, code);
+        write_reg(*cpu, 4, addr);
+        REQUIRE(run(*cpu) == 0 && cpu->svc_called);
+    };
+
+    auto epoch = mem_next_write_epoch(mem);
+    std::barrier boundary(3);
+    const auto drain = [&] {
+        for (unsigned i = 0; i < rounds; ++i) {
+            boundary.arrive_and_wait();
+            const auto next = mem_next_write_epoch(mem);
+            REQUIRE(next == epoch + 1 || next == epoch + 2);
+            REQUIRE(mem_written_since(mem, data, 4, epoch));
+            boundary.arrive_and_wait();
+        }
+    };
+    std::thread first(drain), second(drain);
+    for (unsigned i = 0; i < rounds; ++i) {
+        store(data);
+        const auto previous = mem.write_epochs[page + 1];
+        boundary.arrive_and_wait();
+        store(data + page_size);
+        boundary.arrive_and_wait();
+        REQUIRE(mem.write_epoch == epoch + 2);
+        REQUIRE(!mem.dirty_pages[page] && mem.write_epochs[page] == epoch);
+        REQUIRE(mem.write_epochs[page + 1] >= previous);
+        REQUIRE(mem_written_epoch(mem, data + page_size, 4) >= epoch);
+        epoch += 2;
+        store(data);
+        REQUIRE(mem.dirty_pages[page] == 1 && mem.write_epochs[page] == epoch - 2);
+        REQUIRE(mem_written_epoch(mem, data, 4) == epoch);
+        // Start each race with a clean page so a late mark from the
+        // previous round cannot satisfy the next round's check.
+        epoch = mem_next_write_epoch(mem);
+        REQUIRE(mem.write_epochs[page] == epoch - 1);
+        REQUIRE(!mem.dirty_pages[page + 1] && mem.write_epochs[page + 1] < epoch);
+    }
+    first.join();
+    second.join();
+    free(mem, data);
+    std::puts("Guest stores before, during and after competing epoch drains passed");
+}
+
 int main() {
     auto env = std::make_unique<EmuEnvState>();
     REQUIRE(init(env->mem, true));
@@ -64,6 +118,8 @@ int main() {
     for (auto &worker : workers) worker.join();
     REQUIRE(*Ptr<uint32_t>(data).get(env->mem) == count * iterations);
     std::puts("4 guest LDREX/STREX loops: exact 400000 increments");
+
+    concurrent_write_epochs(env->mem, code + 0x100);
 
     const auto entry = code + 0x200, callback = code + 0x300, stub = code + 0x400;
     guest_thread_fixture::Arm module(entry);

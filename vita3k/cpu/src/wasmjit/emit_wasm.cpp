@@ -212,13 +212,6 @@ void b_shared_load32(Bytes &c) {
     b_op(c, Load);
 #endif
 }
-void b_shared_store32(Bytes &c) {
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
-    b_op(c, 0xfe); uleb(c, 0x17); // i32.atomic.store
-#else
-    b_op(c, Store);
-#endif
-}
 void b_imm(Bytes &c, uint32_t n) { constant(c, n); }
 void b_get(Bytes &c, uint32_t index) { b_op(c, Get); uleb(c, index); }
 void b_set(Bytes &c, uint32_t index) { b_op(c, Set); uleb(c, index); }
@@ -272,7 +265,8 @@ constexpr uint32_t kAotLookupFuncIndex = 5;
 constexpr uint32_t kAotTransferFuncIndex = 6;
 // member_index() result for a location that is not a region member.
 constexpr uint32_t kNoMember = 0xffffffffu;
-constexpr uint32_t kRegionRegBase = 11;
+constexpr uint32_t kDirtyPagesBase = 11;
+constexpr uint32_t kRegionRegBase = kDirtyPagesBase + 1;
 constexpr uint32_t kCachedRegCount = 15;
 constexpr uint32_t kRegionSsaBase = kRegionRegBase + kCachedRegCount;
 
@@ -455,16 +449,11 @@ constexpr uint32_t kAblateHoistSmc = 16u;
 } // namespace
 // Exported override + flag reader live in wasmjit scope (header-declared).
 // Anonymous-namespace constants above stay visible here (same TU).
-HostAddress scratch_write_epochs() {
+HostAddress scratch_dirty_pages() {
 #ifdef __EMSCRIPTEN__
-    // Generated code shares this linear memory, so a host pointer is the
-    // Wasm address of the table.
-    static std::array<uint32_t, 1u << 20> table{};
-    return reinterpret_cast<HostAddress>(table.data());
+    static uint8_t table[1u << 20]{};
+    return reinterpret_cast<HostAddress>(table);
 #else
-    // Native builds only generate modules; they run in another address
-    // space (the Node fixture runner), where no host pointer means anything.
-    // That runner owns the table and the state must name it explicitly.
     return 0;
 #endif
 }
@@ -567,7 +556,7 @@ public:
 
     // Region layout (REGION_ABI.md): run(state=0, budget=1) with locals
     // 2=executed_call, 3=pc, 4=CheckBit, 5=i64 scratch, 6=dispatch index,
-    // 7=dispatch count, 8..10=hoisted memory bases, 11..25=registers
+    // 7=dispatch count, 8..11=hoisted memory bases, 12..26=registers
     // retained across bodies; RegionState reserves candidate locals above
     // these only when enabled, followed by per-block SSA words.
     Emitter(const Dynarmic::IR::Block &block, unsigned index,
@@ -718,10 +707,8 @@ private:
     void store_constant(uint32_t offset, uint32_t n) { get(0); imm(n); store(offset); }
     void mask(uint32_t bits) { imm(bits); op(And); }
     void analyze_register_cache() {
-        // The cache is a region-mode optimization: its locals (11..25) are
-        // reserved by the region constructor above the SSA range. In
-        // single-block mode SSA words start at 3 and would collide, so the
-        // cache stays disabled there (get/set touch state.regs directly).
+        // Single blocks access state.regs directly. Only regions can reuse
+        // cached registers across guest block boundaries.
         if (!region)
             return;
         for (const Inst &inst : block) {
@@ -1012,15 +999,19 @@ private:
         if (!memory64) op(Or);
         memory_base(code_pages_local, offsetof(JitState, code_pages_base)); op(host_eqz); op(Or);
     }
-    // Guest write tracking: store the current write epoch into the page
-    // entry of the byte at `address` + `offset` (mem_mark_written's inline form).
     void mark_written(uint32_t address, uint32_t offset = 0) {
-        b_load_host(code, offsetof(JitState, write_epochs_base));
+        uses_dirty_pages = true;
+        memory_base(kDirtyPagesBase, offsetof(JitState, dirty_pages_base));
         get(address);
         if (offset) { imm(offset); op(Add); }
-        imm(12); op(ShrU); imm(2); op(Shl); address_add_i32(code);
-        load(offsetof(JitState, write_epoch));
-        b_shared_store32(code); uleb(code, 2); uleb(code, 0);
+        imm(12); op(ShrU); address_add_i32(code);
+        imm(1);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        op(0xfe); uleb(code, 0x19); // i32.atomic.store8
+#else
+        op(Store8);
+#endif
+        memarg(code, 0, 0);
     }
     void guest_effective_address(uint32_t address, uint32_t backing) {
         if (memory64) {
@@ -1155,10 +1146,12 @@ private:
             }
         }
         if (write) {
-            // At most 16 bytes span at most two pages: mark both ends.
             mark_written(addr_local);
-            if (bytes > 1)
+            if (bytes > 1) {
+                get(addr_local); mask(0xfff); imm(4096 - bytes); op(GtU); begin_if();
                 mark_written(addr_local, bytes - 1);
+                end_if();
+            }
         }
     }
 
@@ -3596,6 +3589,7 @@ public:
         terminal_region(block.GetTerminal(), 0);
     }
 
+    bool uses_dirty_pages = false;
     uint32_t ssa_words() const { return next_local - ssa_base; }
 
 private:
@@ -4704,49 +4698,42 @@ private:
         case Op::FPVectorRecipStepFused32:
         case Op::FPVectorRSqrtEstimate32:
         case Op::FPVectorRSqrtStepFused32: {
-            // ARM vector reciprocal (square root) estimates and steps
-            // (vrecpe/vrecps/vrsqrte/vrsqrts .f32), one
-            // helper call per lane. The A32 translator passes
-            // fpcr_controlled=false for both, so the estimate always runs
-            // under the standard FPSCR value; the native helper re-derives
-            // every result from the vendored Dynarmic FP implementation.
-            // Like FPAdd64 and friends, live exception enables must be clear.
+            // Estimates and fused steps must retain the ARM result bits
+            // even in fast_fp. All four lanes share the standard FPSCR.
             const bool fused = kind == Op::FPVectorRecipStepFused32 || kind == Op::FPVectorRSqrtStepFused32;
             const auto control = inst.GetArg(fused ? 2 : 1);
             if (!control.IsImmediate() || control.GetType() != Type::U1 || control.GetU1())
                 return fp_vector_extended(inst, kind == Op::FPVectorRecipEstimate32 ? FPOperation::RecipEstimate : kind == Op::FPVectorRecipStepFused32 ? FPOperation::RecipStep : kind == Op::FPVectorRSqrtEstimate32 ? FPOperation::RSqrtEstimate : FPOperation::RSqrtStep, 32);
             load(offsetof(JitState, fpscr)); mask(0x00009f00u);
             begin_if(); ret(ExitReason::Unsupported); end_if();
-            // fp64.h contract for operations 4/5: the a lane rides in the
-            // low 32 bits of memory_value[0] and the b lane in memory_value[2]
-            // (the two i64 operand words the scalar ops pack). The b lane
-            // is republished per lane: the helper overwrites memory_value[0]
-            // with the result bits on every call, and lanes generally differ.
+            const uint32_t operation = kind == Op::FPVectorRecipEstimate32 ? 4 : kind == Op::FPVectorRecipStepFused32 ? 5
+                : kind == Op::FPVectorRSqrtEstimate32 ? 8 : 9;
             for (unsigned word = 0; word < 4; ++word) {
-                if (fused) {
-                    get(0); value_word(inst.GetArg(1), word);
-                    store(offsetof(JitState, memory_value) + 8);
-                }
                 get(0); value_word(inst.GetArg(0), word);
-                store(offsetof(JitState, memory_value));
-                get(0);
-                imm(kind == Op::FPVectorRecipEstimate32 ? 4 : kind == Op::FPVectorRecipStepFused32 ? 5
-                    : kind == Op::FPVectorRSqrtEstimate32 ? 8 : 9);
-                load(offsetof(JitState, fpscr));
-                op(Call); uleb(code, 2); set(next_local + word);
-                // OR the returned cumulative-flag bits into FPSCR.
-                get(0); load(offsetof(JitState, fpscr));
-                get(next_local + word); imm(0x000000ffu); op(And);
-                op(Or); store(offsetof(JitState, fpscr));
-                // Collect the result lane from the helper's scratch words.
-                load(offsetof(JitState, memory_value)); set(next_local + word);
+                store(offsetof(JitState, memory_value) + word * 4);
+                if (fused) {
+                    load(offsetof(JitState, fp_arguments) + word * 4); set(next_local + 4 + word);
+                    get(0); value_word(inst.GetArg(1), word);
+                    store(offsetof(JitState, fp_arguments) + word * 4);
+                }
+            }
+            get(0); load(offsetof(JitState, fpscr));
+            get(0); imm(vector_estimate_marker | operation); imm(0);
+            op(Call); uleb(code, 2);
+            op(Or); store(offsetof(JitState, fpscr));
+            for (unsigned word = 0; word < 4; ++word) {
+                load(offsetof(JitState, memory_value) + word * 4); set(next_local + word);
+                if (fused) {
+                    get(0); get(next_local + 4 + word);
+                    store(offsetof(JitState, fp_arguments) + word * 4);
+                }
             }
             return ok;
         }
         case Op::FPVectorToSignedFixed32:
         case Op::FPVectorToUnsignedFixed32: {
             // ARM vector float-to-int VCVT (vcvt.s32/u32.f32, fixed-point
-            // #fbits) and VCVT{A,N,P,M} (v8), one helper call per lane. The
+            // #fbits) and VCVT{A,N,P,M} (v8). The
             // A32 translator emits fpcr_controlled=false for these, so the
             // conversion always runs under the standard FPSCR value; the
             // native helper implements the ARM ARM FPToFixed (operations 6/7
@@ -4763,17 +4750,27 @@ private:
             const bool towards_zero = rounding == 3 && fbits == 0;
             load(offsetof(JitState, fpscr)); mask(0x00009f00u);
             begin_if(); ret(ExitReason::Unsupported); end_if();
+            const bool is_signed = kind == Op::FPVectorToSignedFixed32;
+            if (state.fast_fp() && towards_zero) {
+                // Both conversions zero NaNs and saturate after truncation.
+                // Flushing subnormals first cannot change the integer result.
+                for (unsigned word = 0; word < 4; ++word) {
+                    value_word(inst.GetArg(0), word); op(0xbe); // f32.reinterpret_i32
+                    op(0xfc); uleb(code, is_signed ? 0 : 1); // i32.trunc_sat_f32_s/u
+                    set(next_local + word);
+                }
+                return ok;
+            }
             // fp64.h contract for operations 6/7/11/12: the lane rides in the
             // low 32 bits of memory_value[0] (the first i64 operand word the
             // scalar ops pack). The helper overwrites memory_value[0] with
             // the result bits on every call, so the lane is republished
-            // per lane exactly like the reciprocal estimates.
+            // for each conversion.
             if (!towards_zero) store_constant(offsetof(JitState, memory_value) + 8, rounding | uint32_t(fbits) << 8);
             for (unsigned word = 0; word < 4; ++word) {
                 get(0); value_word(inst.GetArg(0), word);
                 store(offsetof(JitState, memory_value));
                 get(0);
-                const bool is_signed = kind == Op::FPVectorToSignedFixed32;
                 imm(towards_zero ? (is_signed ? 6 : 7) : (is_signed ? 11 : 12));
                 load(offsetof(JitState, fpscr));
                 op(Call); uleb(code, 2); set(next_local + word);
@@ -6108,6 +6105,7 @@ Bytes region_function_body(
     // Per-block bodies share the region local layout; SSA words are reused.
     std::vector<Bytes> bodies(n);
     uint32_t max_ssa = 0;
+    bool uses_dirty_pages = false;
     for (size_t i = 0; i < n; ++i) {
         Emitter emitter(*blocks[i], unsigned(i), blocks, meta, options);
         bodies[i] = emitter.region_body();
@@ -6117,6 +6115,7 @@ Bytes region_function_body(
             return {};
         }
         max_ssa = std::max(max_ssa, emitter.ssa_words());
+        uses_dirty_pages |= emitter.uses_dirty_pages;
     }
 
     // Dispatch prologue + static PC search tree + br_table (REGION_ABI.md
@@ -6254,6 +6253,9 @@ Bytes region_function_body(
     if (!memory64) { b_load_host(code, offsetof(JitState, page_table_base)); b_set(code, 8); }
     b_load_host(code, offsetof(JitState, page_perms_base)); b_set(code, 9);
     b_load_host(code, offsetof(JitState, code_pages_base)); b_set(code, 10);
+    if (uses_dirty_pages) {
+        b_load_host(code, offsetof(JitState, dirty_pages_base)); b_set(code, kDirtyPagesBase);
+    }
     for (uint32_t i = 0; i < used_regs.size(); ++i) {
         if (used_regs[i]) {
             b_load(code, offsetof(JitState, regs) + i * sizeof(uint32_t));
@@ -6308,8 +6310,8 @@ Bytes region_function_body(
     uleb(body, 1); body.push_back(0x7e); // local 5: i64 scratch
     if (memory64) {
         uleb(body, 2); body.push_back(0x7f); // 6,7: dispatch index and counter
-        uleb(body, 3); body.push_back(host_type); // 8..10: host metadata pointers (8 unused)
-        uleb(body, state.ssa_base() - 11 + max_ssa); body.push_back(0x7f);
+        uleb(body, kRegionRegBase - 8); body.push_back(host_type); // host metadata pointers
+        uleb(body, state.ssa_base() - kRegionRegBase + max_ssa); body.push_back(0x7f);
     } else {
         uleb(body, state.ssa_base() - 6 + max_ssa); body.push_back(0x7f);
     }

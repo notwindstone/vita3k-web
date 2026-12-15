@@ -2,19 +2,21 @@
 
 ## Current verified additions
 
-The sections below retain historical design/source-only review records; their
-old layout sizes and validation disclaimers are not the current status.
-`emit_wasm.h` is authoritative for the live layout. The current wasm32
-`JitState` is 492 bytes; Memory64 uses wider host-address fields and emitted
-`offsetof` accesses. Earlier ABI revisions passed the full backend and cooperative-runtime suites
-(Node for wasm32, Chromium for Memory64). The latest portable IR extension
-appends six private FP operand words, preserves previous offsets, and bumps
-AOT metadata to version 7. Its core emitted-module suite passes in Node, and
-the emitter compiles for both memory widths; full integration was not rerun.
-See [IR_COVERAGE.md](IR_COVERAGE.md) for this change’s scope and validation.
+See `emit_wasm.h` for current offsets, [IR_COVERAGE.md](IR_COVERAGE.md)
+for portable lowerings and [AOT.md](AOT.md) for whole-program modules.
 
-Whole-program ahead-of-time modules reuse this region shape with the
-differences listed in [AOT.md](AOT.md).
+Regions and AOT functions that store guest data hoist `JitState::dirty_pages_base`
+into a host-width local. After a successful inline store, generated code writes
+1 at `dirty_pages_base + (guest_address >> 12)` with `i32.atomic.store8` in
+shared memory or `i32.store8` otherwise. Direct multi-byte stores mark the last
+page too when `(guest_address & 4095) > 4096 - width`. Checked cross-page stores
+go through `mem_write`, which marks the whole written range.
+
+Allocation and host writes register 64-page chunks for the guest's lifetime.
+At each consumer boundary, `mem_next_write_epoch` scans those chunks, publishes
+the closing epoch for each dirty page, then exchanges its byte to zero before
+advancing the epoch. Readers check the dirty byte before the saved epoch and
+include the current epoch for a dirty page. Only drains take the epoch mutex.
 
 See [INLINE_MUTEX.md](INLINE_MUTEX.md) for the generated lock/unlock fast paths,
 12-byte import-stub dependencies, host/kernel dirty-list commit boundary, and
@@ -22,16 +24,16 @@ measured retail comparison. The optimization does not change the region
 function signature or remove scheduler slice bounds. Build/test recipes are
 in [SCRIPTS.md](../../../../SCRIPTS.md).
 
-## Memory64 addendum (source implementation, unvalidated)
+## Memory64 addendum
 
 The historical sections below describe the wasm32 reference ABI and its
 measurements.  When `VITA3K_WEB_MEMORY64` is enabled, the same region protocol
 is emitted with these deliberate substitutions:
 
-* The imported `env.memory` is the runtime's single unshared Memory64 memory,
-  with 64-bit limits.  The direct guest window is `[0x1_0000_0000,
+* The imported `env.memory` uses Memory64 limits. The threaded build
+  shares it across Workers.  The direct guest window is `[0x1_0000_0000,
   0x2_0000_0000)`.
-* `JitState*`, metadata bases, dispatch-map bases and epoch pointers are host
+* `JitState*`, metadata bases, dispatch-map bases and dispatch epoch pointers are host
   pointers and use the wasm64 parameter/local representation.  Guest PCs,
   guest addresses, GPRs, flags, region IDs, table slots and budgets remain i32.
 * A guest memory operation checks its guest page and permission byte exactly as
@@ -42,13 +44,8 @@ is emitted with these deliberate substitutions:
 * The region table imported by the dispatcher remains an ordinary i32-indexed
   `funcref` table.  It is independent of the compiler-owned Emscripten native
   function table, whose wasm64 indexing is handled by Emscripten's JS helpers.
-* `JitState` offsets are derived with `offsetof`; the old numeric offsets and
-  420-byte assertion are guarded to the wasm32 representation.  The guest
-  fields stay compact even though true host-pointer fields widen.
-
-This addendum is a source contract, not a claim that a generated module has
-validated or instantiated.  Memory64/shared-memory combinations, browser
-support and the whole-program pointer-size cost require later validation.
+* `JitState` offsets are derived with `offsetof`. Compile-time assertions
+  check the layout for each pointer width.
 
 Goal: one WebAssembly module per REGION (many guest basic blocks) with an
 in-module dispatch loop. No JS crossing and no C++ cache work per guest block.
@@ -100,9 +97,8 @@ measurement; the existing experimental guard/dispatch ablations are unrelated.
 
 Promoted locals live for **one region call only**. Before any return, including
 a cached region transfer in the M16 pump, the common epilogue materializes them.
-The next region reloads memory. `JitState` layout remains 420 bytes, including
-`tx_wasm` at +416. Function signatures, imports, table slots, map keys and
-dispatcher byte emission are unchanged.
+The next region reloads memory. Promotion leaves the `JitState` layout, function
+signatures, imports, table slots, map keys and dispatcher byte emission unchanged.
 
 ### Representations and dirty policy
 
@@ -130,10 +126,10 @@ must NOT be aliased because faults can leave `next_pc` unchanged. PC is the
 pending/resume value used by the reference, not a synthesized per-instruction
 architectural PC+4/+8. The generic search's local 3 remains search scratch.
 
-Reference local numbering is unchanged (SSA begins at 26). Any promoted policy
-reserves 26=N, 27=Z, 28=C, 29=V, 30=other_psr, 31=PC, 32=next_pc, with SSA at
-33. An unused half of that small reservation is left unused in P/K runs.
-R0..R14 remain in the existing locals 11..25; this is not new GPR promotion.
+Reference SSA begins at 27. Any promoted policy reserves 27=N, 28=Z,
+29=C, 30=V, 31=other_psr, 32=PC, 33=next_pc, with SSA at 34. P/K runs use only
+the subset of those locals they need.
+R0..R14 occupy locals 12..26.
 
 Dirty tracking is conservative: enabled locals become authoritative on entry
 and are always published at an observation boundary, even after zero work.
@@ -443,7 +439,8 @@ state fields. The optional candidate described above changes only PC/CPSR.
 
 Reference local layout: 0=state, 1=budget, 2=executed_call, 3=dispatch PC,
 4=CheckBit, 5=i64 scratch, 6=dispatch index (exit reason after leaving the
-loop), 7=dispatch count, 8..10=memory bases, 11..25=R0..R14, 26..=SSA.
+loop), 7=dispatch count, 8..11=memory bases (including the dirty page map
+for stores), 12..26=R0..R14, 27..=SSA.
 Single-block emission reserves locals 3..17 for R0..R14 and starts SSA at
 18, preventing architectural registers from aliasing instruction results.
 
@@ -535,9 +532,9 @@ body:
   end($default) → return Miss (br_table default target)
 ```
 
-**SSA locals are REUSED per block**: reset `next_local = SSA_BASE (26)` before
+**SSA locals are REUSED per block**: reset `next_local = SSA_BASE` before
 each block's body. Blocks chain sequentially, never nest, so a block's SSA
-values are dead at its terminal. First SSA index = 26; the declared local
+values are dead at its terminal. The declared local
 count uses the maximum per-block SSA requirement.
 
 **Per-block emission** (reuses existing instruction() machinery unchanged):

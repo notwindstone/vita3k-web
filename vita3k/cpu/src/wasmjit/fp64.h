@@ -53,6 +53,11 @@ struct FP64Result {
 // Other modes or fraction bit counts return the default NaN with IOC.
 FP64Result fp64_arithmetic(uint32_t operation, uint64_t a, uint64_t b, uint32_t fpscr) noexcept;
 
+// env.fp64 batches the four lanes of operations 4/5/8/9 under the
+// standard FPSCR. The first operand doubles as the result buffer.
+inline constexpr uint32_t vector_estimate_marker = 0x20000;
+uint32_t fp_vector_estimate(uint32_t operation, uint32_t (&a)[4], const uint32_t *b) noexcept;
+
 enum class FPOperation : uint32_t {
     MulAdd = 1, MulSub, MulX, Min, Max, MinNumeric, MaxNumeric,
     RecipEstimate, RecipExponent, RecipStep, RSqrtEstimate, RSqrtStep,

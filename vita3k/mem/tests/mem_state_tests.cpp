@@ -161,6 +161,13 @@ static void adjacent_and_permissions(MemState &mem) {
 
 static void high_addresses(MemState &mem) {
     CHECK(alloc_at(mem, 0xfffff000, P, "last-page") == 0xfffff000);
+    const auto epoch = mem_next_write_epoch(mem);
+    CHECK(mem_written_epoch(mem, UINT32_MAX, 1) == epoch - 1);
+    mem_mark_written(mem, UINT32_MAX, std::numeric_limits<size_t>::max());
+    CHECK(mem_written_since(mem, UINT32_MAX, 1, epoch));
+    CHECK(mem_next_write_epoch(mem) == epoch + 1);
+    CHECK(mem_written_epoch(mem, UINT32_MAX, 1) == epoch);
+    CHECK(!mem_written_since(mem, 0, 1, epoch));
     uint8_t value = 0x5a, out = 0;
     CHECK(mem_write(mem, UINT32_MAX, &value, 1));
     CHECK(mem_read(mem, UINT32_MAX, &out, 1) && out == value);
@@ -266,6 +273,8 @@ static void external_mapping(MemState &mem) {
         return;
     constexpr Address base = 0x89000000;
     CHECK(alloc_at(mem, base, 2 * P, "external") == base);
+    const auto epoch = mem_next_write_epoch(mem);
+    CHECK(mem_written_epoch(mem, base + P, P) == epoch - 1);
     const size_t alignment = std::max<size_t>(P, mem.host_page_size);
     auto *external = static_cast<uint8_t *>(std::aligned_alloc(alignment, 2 * alignment));
     CHECK(external != nullptr);
@@ -273,6 +282,8 @@ static void external_mapping(MemState &mem) {
     std::memset(original, 0x41, 2 * P);
     add_external_mapping(mem, base, 2 * P, external);
     CHECK(mem.external_mapping.size() == 1);
+    CHECK(mem_written_since(mem, base, P, epoch));
+    CHECK(mem_written_since(mem, base + P, P, epoch));
     CHECK(ptr(mem, base) == external && ptr(mem, base + P) == external + P);
     CHECK(external[0] == 0x41 && external[2 * P - 1] == 0x41);
     CHECK(Ptr<uint8_t>(external + P + 3, mem).address() == base + P + 3);
@@ -281,8 +292,10 @@ static void external_mapping(MemState &mem) {
     uint32_t value = 0x12345678;
     CHECK(mem_write(mem, base + P - 2, &value, 4));
     CHECK(std::memcmp(external + P - 2, &value, 4) == 0);
+    const auto unmap_epoch = mem_next_write_epoch(mem);
     remove_external_mapping(mem, external, 2 * P); // empty protection tree must be safe
     CHECK(mem.external_mapping.empty());
+    CHECK(mem_written_since(mem, base, P, unmap_epoch));
     CHECK(ptr(mem, base) == original);
     CHECK(std::memcmp(original + P - 2, &value, 4) == 0);
     CHECK(!mem_host_to_guest(mem, external, reverse));
@@ -356,6 +369,9 @@ int main() {
         CHECK(alloc(mem, P, "live-at-deinit") != 0);
         deinit_mem(mem);
         CHECK(!mem.memory && !mem.page_table && !mem.alloc_table && !mem.page_permissions);
+        CHECK(!mem.dirty_pages && !mem.write_epochs);
+        CHECK(std::all_of(mem.dirty_chunk_mask.begin(), mem.dirty_chunk_mask.end(),
+            [](const auto &word) { return word.load() == 0; }));
         CHECK(mem.sparse_allocations.empty() && mem.allocator.max_offset == 0);
         CHECK(mem_available(mem) == 0 && !is_valid_addr(mem, 0x80000000));
         uint8_t output;

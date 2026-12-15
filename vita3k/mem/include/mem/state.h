@@ -22,6 +22,8 @@
 #include <mem/memory_model.h>
 #include <mem/util.h>
 
+#include <array>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -93,8 +95,13 @@ struct MemState {
     PageTable page_table;
     std::map<uint32_t, SparseAllocation> sparse_allocations; // keyed by first live page
     std::unique_ptr<MemPerm[]> page_permissions;
-    // Guest write tracking: the write epoch of the last write to each 4 KiB
-    // page (mem_mark_written). Generated code writes it inline for stores.
+    // Generated stores set one byte. Only the serialized drain writes epochs.
+    static constexpr uint32_t guest_page_size = KiB(4);
+    static constexpr uint32_t page_count = vita3k::memory::guest_address_space_size / guest_page_size;
+    static constexpr uint32_t pages_per_chunk = 64;
+    std::unique_ptr<uint8_t[]> dirty_pages;
+    std::array<std::atomic<uint32_t>, (page_count / pages_per_chunk + 31) / 32> dirty_chunk_mask{};
+    std::mutex write_epoch_mutex;
     std::unique_ptr<uint32_t[]> write_epochs;
     uint32_t write_epoch = 1;
     std::map<uint64_t, MemExternalMapping, std::greater<>> external_mapping;

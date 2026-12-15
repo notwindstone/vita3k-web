@@ -629,7 +629,7 @@ PhaseResult<WasmJitCPU> phase_lazy() {
         const auto counters_before = cpu.pump_counters();
         const uint64_t executed_before = cpu.instructions_executed();
         const double start = now_ms();
-        const int rc = cpu.run();
+        const int rc = cpu.run_slice(kBudget);
         const double elapsed = now_ms() - start;
         CHECK(rc == 0);
         CHECK(parent.svc_called && parent.svc == 0);
@@ -898,7 +898,7 @@ AotOutcome phase_aot() {
         reset_regs(cpu);
         const uint64_t executed_before = cpu.instructions_executed();
         const double start = now_ms();
-        const int rc = cpu.run();
+        const int rc = cpu.run_slice(kBudget);
         const double elapsed = now_ms() - start;
         CHECK(rc == 0);
         CHECK(parent.svc_called && parent.svc == 0);
@@ -1017,7 +1017,7 @@ void smc_case() {
     const auto pre = cpu.precompile_region();
     CHECK(pre.ok);
     pattern_buffer(fixture.mem, 77);
-    CHECK(cpu.run() == 0 && parent.svc_called);
+    CHECK(cpu.run_slice(kBudget) == 0 && parent.svc_called);
     verify_fill(fixture.mem);
     const uint64_t regions_before = cpu.regions_formed();
     const uint64_t invalidated_before = cpu.invalidated_blocks();
@@ -1034,7 +1034,7 @@ void smc_case() {
     CHECK(mem_set_permissions(fixture.mem, kCodeBase, kCodeSize, MemPerm::ReadExecute));
     reset_regs(cpu);
     parent.svc_called = false;
-    CHECK(cpu.run() == 0 && parent.svc_called);
+    CHECK(cpu.run_slice(kBudget) == 0 && parent.svc_called);
     CHECK(cpu.regions_formed() > regions_before);
     CHECK(cpu.invalidated_blocks() > invalidated_before);
     // Restore byte-identically and prove the exact output returns.
@@ -1048,7 +1048,7 @@ void smc_case() {
     pattern_buffer(fixture.mem, 78);
     reset_regs(cpu);
     parent.svc_called = false;
-    CHECK(cpu.run() == 0 && parent.svc_called);
+    CHECK(cpu.run_slice(kBudget) == 0 && parent.svc_called);
     CHECK(cpu.get_reg(14) == kIters && cpu.get_reg(0) == 0xffff);
     verify_fill(fixture.mem);
     std::printf("AOT1_SMC regions_formed_delta=%llu invalidated_delta=%llu restore=PASS\n",

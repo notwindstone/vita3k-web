@@ -1472,7 +1472,7 @@ static TargetMatch match_target(const MemState &mem, const SceGxmTexture &t, Add
         ? (uint64_t(covered_height) - 1) * g.stride_px * g.pixel_bytes + uint64_t(covered_width) * g.pixel_bytes
         : g.layout == Layout::Tiled ? uint64_t((covered_height + 31) / 32) * g.stride_px * 32 * g.pixel_bytes
                                     : uint64_t(width) * height * g.pixel_bytes;
-    if (mem_written_epoch(mem, address, span) >= target.rendered_epoch)
+    if (mem_written_since(mem, address, span, target.rendered_epoch))
         return TargetMatch::Written;
     // Alpha-one texels need a copy, so they never bind the target itself.
     at = {base, x, y, !alpha_one && x == 0 && y == 0 && width == g.width && height == g.height, alpha_one};
@@ -1607,8 +1607,8 @@ static bool bind_texture(MemState &mem, const SceGxmTexture &t, scene::Writer &o
     }
     bound.id = entry.id;
     const bool unwritten = entry.checked_epoch
-        && mem_written_epoch(mem, entry.source, entry.footprint) < entry.checked_epoch
-        && (!entry.palette_size || mem_written_epoch(mem, entry.palette, entry.palette_size) < entry.checked_epoch);
+        && !mem_written_since(mem, entry.source, entry.footprint, entry.checked_epoch)
+        && (!entry.palette_size || !mem_written_since(mem, entry.palette, entry.palette_size, entry.checked_epoch));
     if (unwritten && !texture_verify()) {
         timing().clean.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -2446,7 +2446,7 @@ static void prepare_transfer(MemState &mem, scene::Writer &out, const TransferIm
             for (uint32_t x = 0; x < g.width; ++x) {
                 const uint64_t offset = g.byte_offset(x, y), address = read.base + offset;
                 const uint8_t *texel = rows.data() + (size_t(y) * g.width + x) * g.pixel_bytes;
-                const bool guest_newer = mem_written_epoch(mem, Address(address), g.pixel_bytes) >= read.rendered;
+                const bool guest_newer = mem_written_since(mem, Address(address), g.pixel_bytes, read.rendered);
                 bool keeps = guest_newer;
                 for (uint32_t byte = 0; byte < g.pixel_bytes; ++byte) {
                     if (guest_newer || claimed.test(address + byte))

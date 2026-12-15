@@ -47,10 +47,10 @@ enum class ExitReason : uint32_t {
 };
 
 // Shared with generated Wasm, not Dynarmic's native backend JitState.
-// 1M-entry table standing in for MemState::write_epochs until a CPU binds one.
+// 1M-entry table standing in for MemState::dirty_pages until a CPU binds one.
 // Emscripten only: native builds return 0 because generated code never runs
 // in their address space; whoever runs it must supply the table.
-HostAddress scratch_write_epochs();
+HostAddress scratch_dirty_pages();
 
 // Checked-memory size flag (threaded build): an atomic exclusive load/store.
 // The write helper compares and swaps atomically against the
@@ -116,13 +116,7 @@ struct JitState {
     // AOT only: member block index at which the next AOT function starts
     // (written by the transfer helper right before the tail call).
     uint32_t aot_entry;          // +456
-    // Guest write tracking (mem/functions.h mem_mark_written): every inline
-    // store records write_epoch for its page in the table at write_epochs_base.
-    uint32_t write_epoch;           // +460
-    // A value-initialized state points at a scratch table, so generated
-    // stores can never write through a null base (tests, block mode). See
-    // scratch_write_epochs() for native generator builds.
-    HostAddress write_epochs_base = scratch_write_epochs(); // +464 MemState::write_epochs
+    HostAddress dirty_pages_base = scratch_dirty_pages(); // +460
     // Private operands/result for exact FP operations unavailable in Wasm
     // (notably fused multiply-add). Generated code preserves these words.
     uint32_t fp_arguments[6]{};
@@ -157,19 +151,21 @@ static_assert(offsetof(JitState, mutex_fast_take) == 444);
 static_assert(offsetof(JitState, mutex_fast_release) == 448);
 static_assert(offsetof(JitState, mutex_fast_fallback) == 452);
 static_assert(offsetof(JitState, aot_entry) == 456);
-static_assert(offsetof(JitState, write_epoch) == 460);
-static_assert(offsetof(JitState, write_epochs_base) == 464);
-static_assert(offsetof(JitState, fp_arguments) == 468);
-static_assert(sizeof(JitState) == 492);
+static_assert(offsetof(JitState, dirty_pages_base) == 460);
+static_assert(offsetof(JitState, fp_arguments) == 464);
+static_assert(sizeof(JitState) == 488);
 #else
 static_assert(sizeof(HostAddress) == sizeof(void *));
-static_assert(offsetof(JitState, memory_cookie) % alignof(HostAddress) == 0);
-static_assert(offsetof(JitState, page_perms_base) % alignof(HostAddress) == 0);
+static_assert(offsetof(JitState, memory_cookie) == 88);
+static_assert(offsetof(JitState, page_perms_base) == 400);
+static_assert(offsetof(JitState, dirty_pages_base) == 496);
+static_assert(offsetof(JitState, fp_arguments) == 504);
+static_assert(sizeof(JitState) == 528);
 #endif
 
 // Memory64 overrides all wasm32-specific signatures below: state/metadata
 // pointers are i64, guest operands and results remain i32, and env.memory is
-// the runtime's unshared Memory64 memory. REGION_ABI.md defines both modes.
+// the runtime's Memory64 memory (shared in threaded builds). REGION_ABI.md defines both modes.
 
 // Emits a Wasm module importing env.memory (unshared, min 1 page in wasm32;
 // fixed Memory64 limits in the opt-in wasm64 mode) and env.mem_read/
@@ -326,6 +322,7 @@ struct RegionStateOptions {
     // Wasm f32/f64 arithmetic. Results match in round-to-nearest without FZ
     // except NaN payloads and NEON denormal flushing; cumulative FPSCR
     // exception flags are not updated and trap enables are not checked.
+    // NEON float-to-i32 truncation also omits flags but retains the trap guard.
     bool fast_fp = false;
 };
 // Read once per process/module. Native: getenv; Emscripten: Module properties

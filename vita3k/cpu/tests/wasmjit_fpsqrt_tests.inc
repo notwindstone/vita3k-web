@@ -151,7 +151,8 @@ void guards() {
         if (region) vita3k_jit_release_region(slot);
         else vita3k_jit_release(slot);
     }
-    // Non-RN location FPSCR refuses emission (Wasm sqrt is RN-only).
+    // Directed rounding uses the portable helper. sqrt(2) lies between
+    // adjacent binary32 values 0x3fb504f3 and 0x3fb504f4.
     for (uint32_t rmode : {0x00400000u, 0x00800000u, 0x00c00000u}) {
         const A32::LocationDescriptor here{code, A32::PSR{0x10}, A32::FPSCR{rmode}};
         const A32::LocationDescriptor next{code + 4, A32::PSR{0x10}, A32::FPSCR{rmode}};
@@ -159,10 +160,15 @@ void guards() {
         rb.SetEndLocation(next);
         rb.SetTerminal(IR::Term::LinkBlock{next});
         rb.CycleCount() = 1;
-        append(rb, Op::FPSqrt32, {append(rb, Op::A32GetExtendedRegister32, {Value{A32::ExtReg::S0}})});
-        CHECK(vita3k::wasmjit::emit_block(rb).empty());
+        f64_tests::write_s(rb, append(rb, Op::FPSqrt32, {f64_tests::read_s(rb)}));
+        auto input = f64_tests::base_state(rmode);
+        input.fpu[0] = 0x40000000;
+        auto expected = input;
+        expected.fpu[0] = rmode == 0x00400000u ? 0x3fb504f4 : 0x3fb504f3;
+        expected.fpscr |= 0x10;
+        f64_tests::run(rb, input, &expected);
     }
-    std::puts("fpsqrt guards: trap enables reject at runtime, non-RN locations refuse emission");
+    std::puts("fpsqrt guards: trap enables reject at runtime, directed rounding passed");
 }
 
 // Scalar binary64 square root (FPSqrt64, vsqrt.f64) on the exact path: the

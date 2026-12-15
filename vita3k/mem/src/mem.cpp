@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cassert>
 #include <cstring>
 #include <limits>
@@ -39,10 +40,11 @@
 #include <unistd.h>
 #endif
 
-constexpr uint32_t STANDARD_PAGE_SIZE = KiB(4);
+constexpr uint32_t STANDARD_PAGE_SIZE = MemState::guest_page_size;
 // The guest address space does not fit in Wasm32 size_t.
 constexpr uint64_t TOTAL_MEM_SIZE = vita3k::memory::guest_address_space_size;
-constexpr uint32_t PAGE_COUNT = TOTAL_MEM_SIZE / STANDARD_PAGE_SIZE;
+constexpr uint32_t PAGE_COUNT = MemState::page_count;
+static_assert(PAGE_COUNT % MemState::pages_per_chunk == 0);
 constexpr bool LOG_PROTECT = false;
 #ifdef NDEBUG
 constexpr bool PAGE_NAME_TRACKING = false;
@@ -135,6 +137,7 @@ bool init(MemState &state, const bool use_page_table) {
     try {
         state.alloc_table = AllocPageTable(new AllocMemPage[PAGE_COUNT]{});
         state.page_permissions = std::make_unique<MemPerm[]>(PAGE_COUNT);
+        state.dirty_pages = std::make_unique<uint8_t[]>(PAGE_COUNT);
         state.write_epochs = std::make_unique<uint32_t[]>(PAGE_COUNT);
         state.allocator.set_maximum(PAGE_COUNT);
         state.use_page_table = !state.direct_host_memory && (state.sparse_host_memory || use_page_table);
@@ -257,6 +260,7 @@ static Address alloc_inner(MemState &state, uint32_t start_page, uint32_t page_c
     }
 #endif
 
+    mem_mark_written(state, addr, static_cast<size_t>(size));
     AllocMemPage &page = state.alloc_table[page_num];
     assert(!page.allocated);
     page.allocated = 1;
@@ -462,12 +466,29 @@ bool mem_compare_exchange(MemState &state, Address addr, size_t size, uint64_t e
     return true;
 }
 
+static uint64_t write_range_end(Address addr, size_t size) {
+    return addr + std::min<uint64_t>(size, TOTAL_MEM_SIZE - addr);
+}
+
+// Allocation registers chunks for the lifetime of the guest. Inline stores
+// can then mark a byte without updating a shared mask or racing a mask reset.
+static inline void mark_chunk_range(MemState &state, uint64_t first_page, uint64_t end_page) {
+    for (auto chunk = first_page / MemState::pages_per_chunk; chunk * MemState::pages_per_chunk < end_page; ++chunk) {
+        auto &word = state.dirty_chunk_mask[chunk / 32];
+        const uint32_t bit = 1u << (chunk % 32);
+        if (!(word.load(std::memory_order_relaxed) & bit))
+            word.fetch_or(bit, std::memory_order_relaxed);
+    }
+}
+
 void mem_mark_written(MemState &state, Address addr, size_t size) {
-    if (!size || !state.write_epochs)
+    if (!size || !state.dirty_pages)
         return;
-    const uint64_t end = std::min<uint64_t>(uint64_t(addr) + size, TOTAL_MEM_SIZE);
-    for (uint64_t page = addr / STANDARD_PAGE_SIZE; page * STANDARD_PAGE_SIZE < end; ++page)
-        __atomic_store_n(&state.write_epochs[page], __atomic_load_n(&state.write_epoch, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    const uint64_t first = addr / STANDARD_PAGE_SIZE;
+    const uint64_t end = (write_range_end(addr, size) + STANDARD_PAGE_SIZE - 1) / STANDARD_PAGE_SIZE;
+    mark_chunk_range(state, first, end);
+    for (auto page = first; page < end; ++page)
+        __atomic_store_n(&state.dirty_pages[page], uint8_t{1}, __ATOMIC_SEQ_CST);
 }
 
 void mem_mark_written_host(MemState &state, const void *pointer, size_t size) {
@@ -477,17 +498,52 @@ void mem_mark_written_host(MemState &state, const void *pointer, size_t size) {
 }
 
 uint32_t mem_next_write_epoch(MemState &state) {
-    return __atomic_add_fetch(&state.write_epoch, 1, __ATOMIC_RELAXED);
+    const std::lock_guard lock(state.write_epoch_mutex);
+    const auto old_epoch = __atomic_load_n(&state.write_epoch, __ATOMIC_RELAXED);
+    for (size_t word = 0; word < state.dirty_chunk_mask.size(); ++word) {
+        auto mask = state.dirty_chunk_mask[word].load(std::memory_order_relaxed);
+        for (; mask; mask &= mask - 1) {
+            const auto first = (word * 32 + std::countr_zero(mask)) * MemState::pages_per_chunk;
+            for (auto page = first; page < first + MemState::pages_per_chunk; ++page) {
+                if (__atomic_load_n(&state.dirty_pages[page], __ATOMIC_RELAXED)) {
+                    // Publish the stamp before a reader can observe a clean byte.
+                    __atomic_store_n(&state.write_epochs[page], old_epoch, __ATOMIC_SEQ_CST);
+                    __atomic_exchange_n(&state.dirty_pages[page], uint8_t{0}, __ATOMIC_SEQ_CST);
+                }
+            }
+        }
+    }
+    const uint32_t next_epoch = old_epoch + 1;
+    __atomic_store_n(&state.write_epoch, next_epoch, __ATOMIC_SEQ_CST);
+    return next_epoch;
+}
+
+static uint32_t page_write_epoch(const MemState &state, uint64_t page) {
+    const auto dirty = __atomic_load_n(&state.dirty_pages[page], __ATOMIC_SEQ_CST);
+    auto epoch = __atomic_load_n(&state.write_epochs[page], __ATOMIC_SEQ_CST);
+    if (dirty)
+        epoch = std::max(epoch, __atomic_load_n(&state.write_epoch, __ATOMIC_SEQ_CST));
+    return epoch;
 }
 
 uint32_t mem_written_epoch(const MemState &state, Address addr, size_t size) {
-    if (!size || !state.write_epochs)
+    if (!size || !state.dirty_pages)
         return 0;
     uint32_t latest = 0;
-    const uint64_t end = std::min<uint64_t>(uint64_t(addr) + size, TOTAL_MEM_SIZE);
+    const uint64_t end = write_range_end(addr, size);
     for (uint64_t page = addr / STANDARD_PAGE_SIZE; page * STANDARD_PAGE_SIZE < end; ++page)
-        latest = std::max(latest, __atomic_load_n(&state.write_epochs[page], __ATOMIC_RELAXED));
+        latest = std::max(latest, page_write_epoch(state, page));
     return latest;
+}
+
+bool mem_written_since(const MemState &state, Address addr, size_t size, uint32_t checked_epoch) {
+    if (!size || !state.dirty_pages)
+        return false;
+    const uint64_t end = write_range_end(addr, size);
+    for (uint64_t page = addr / STANDARD_PAGE_SIZE; page * STANDARD_PAGE_SIZE < end; ++page)
+        if (page_write_epoch(state, page) >= checked_epoch)
+            return true;
+    return false;
 }
 
 bool mem_set_permissions(MemState &state, Address addr, size_t size, MemPerm perm) {
@@ -511,7 +567,7 @@ bool mem_host_to_guest(const MemState &state, const void *pointer, Address &addr
         return false;
     const uintptr_t value = reinterpret_cast<uintptr_t>(pointer);
     if (state.direct_host_memory) {
-        if (value < vita3k::memory::guest_window_base || value >= vita3k::memory::guest_window_end)
+        if (uint64_t(value) < vita3k::memory::guest_window_base || uint64_t(value) >= vita3k::memory::guest_window_end)
             return false;
         const uint64_t candidate = uint64_t(value) - vita3k::memory::guest_window_base;
         if (candidate > UINT32_MAX || !is_valid_addr(state, static_cast<Address>(candidate)))
@@ -716,6 +772,7 @@ void add_external_mapping(MemState &mem, Address addr, uint32_t size, uint8_t *a
         protect_inner(mem, addr + page * STANDARD_PAGE_SIZE, STANDARD_PAGE_SIZE, permissions[page]);
     const std::unique_lock<std::mutex> lock(mem.protect_mutex);
     mem.external_mapping[value] = { addr, size };
+    mem_mark_written(mem, addr, size);
 }
 
 static void erase_protections(MemState &mem, Address addr, uint32_t size) {
@@ -754,6 +811,7 @@ void remove_external_mapping(MemState &mem, uint8_t *addr_ptr, uint32_t size) {
     unprotect_inner(mem, mapping.address, mapping.size);
     for (uint32_t page = 0; page < count; ++page)
         std::memcpy(original_page_pointer(mem, first + page), addr_ptr + size_t(page) * STANDARD_PAGE_SIZE, STANDARD_PAGE_SIZE);
+    mem_mark_written(mem, mapping.address, mapping.size);
 }
 
 Address alloc(MemState &state, uint32_t size, const char *name, Address start_addr) {
@@ -897,7 +955,11 @@ void deinit_mem(MemState &state) {
 
     state.sparse_allocations.clear();
     state.page_permissions.reset();
+    state.dirty_pages.reset();
+    for (auto &word : state.dirty_chunk_mask)
+        word.store(0, std::memory_order_relaxed);
     state.write_epochs.reset();
+    state.write_epoch = 1;
     state.sparse_host_memory = false;
     state.direct_host_memory = false;
 #ifdef VITA3K_WEB_MEMORY64

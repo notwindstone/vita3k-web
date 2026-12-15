@@ -468,6 +468,18 @@ void scalar_fp_mode_guards(MemState &mem) {
                 jit.set_cpsr(thumb ? 0x30 : 0x10);
                 jit.set_fpscr(mode);
                 parent.svc_called = false;
+                if (mode & 0x00c00000u) {
+                    // Directed modes use the portable helper. Exact operands
+                    // isolate the mode guard from rounding and exception flags.
+                    jit.set_float_reg(0, 4.0f);
+                    jit.set_float_reg(1, 2.0f);
+                    jit.set_float_reg(3, std::bit_cast<float>(3u));
+                    CHECK(jit.run() == 0 && parent.svc_called);
+                    const float result = opcode == 0xee200a20 ? 8.0f : opcode == 0xee300a20 ? 6.0f
+                        : opcode == 0xee300a60 || opcode == 0xee800a20 ? 2.0f : 3.0f;
+                    CHECK(jit.get_float_reg(0) == result && jit.get_fpscr() == mode);
+                    continue;
+                }
                 const auto before = jit.save_context();
                 CHECK(jit.run() < 0);
                 const auto after = jit.save_context();
@@ -1298,7 +1310,7 @@ void region_regressions(MemState &mem, vita3k::wasmjit::RegionStateOptions optio
     // Rejection after a valid prefix must discard the entire body.
     auto bad = blank(code);
     append(bad, Op::A32SetRegister, {Value{A32::Reg::R0}, Value{uint32_t(7)}});
-    append(bad, Op::Breakpoint, {});
+    append(bad, Op::CallHostFunction, {Value{uint64_t(0)}, Value{}, Value{}, Value{}});
     CHECK(emit({&bad}).empty());
 
     // First SSA slot: a wide producer in A, then zero-extension in B.
@@ -1682,6 +1694,33 @@ void region_store_continuations(MemState &mem, vita3k::wasmjit::RegionStateOptio
     // Legacy translation still ends after the first complete store.
     auto legacy = vita3k::wasmjit::translate_block(mem, code, 0x10, 64);
     CHECK(legacy.CycleCount() == 1 && Location(legacy.EndLocation()).PC() == code + 4);
+    release(slot);
+
+    // A cross-page STR calls the helper. Advance the consumer boundary
+    // there, before the next inline STR in the same dispatch body.
+    const MemoryFunction advance_after_write = +[](JitState *state, uint32_t address, uint32_t bytes) noexcept {
+        CHECK(address == data + page - 2);
+        const auto result = checked_memory_write(state, address, bytes);
+        mem_next_write_epoch(*reinterpret_cast<MemState *>(state->memory_cookie));
+        return result;
+    };
+    slot = install({0xe5810000, 0xe5832000, 0xef000042}, 0x10, advance_after_write);
+    CHECK(region.blocks.size() == 1);
+    {
+        auto state = initial(true);
+        state.regs[1] = data + page - 2;
+        state.regs[3] = data;
+        state.dirty_pages_base = reinterpret_cast<uintptr_t>(mem.dirty_pages.get());
+        const auto before = mem_next_write_epoch(mem);
+        CHECK(run(slot, state, 3) == Reason::Svc);
+        CHECK(mem.write_epoch == before + 1);
+        CHECK(mem.write_epochs[data / page] == before && mem.write_epochs[data / page + 1] == before);
+        CHECK(mem.dirty_pages[data / page] == 1 && mem.dirty_pages[data / page + 1] == 0);
+        CHECK(mem_written_since(mem, data, 4, before + 1));
+        CHECK(mem_written_epoch(mem, data + page, 2) == before);
+        CHECK(mem_next_write_epoch(mem) == before + 2);
+        CHECK(mem.write_epochs[data / page] == before + 1 && mem.write_epochs[data / page + 1] == before);
+    }
     release(slot);
 
     // Request stop from a successful checked store. Its base writeback must

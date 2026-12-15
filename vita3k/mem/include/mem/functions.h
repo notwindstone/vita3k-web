@@ -69,18 +69,20 @@ bool mem_read_exclusive(const MemState &state, Address addr, size_t size, uint64
 // the hook exists for the funnel that is actually used by tests and the
 // loader rather than pretending to cover every possible writer.
 extern void (*g_mem_write_observer)(Address addr, size_t size);
-// Guest write tracking for caches of guest data (the GXM texture cache): record
-// the current MemState::write_epoch for every page of [addr, addr + size).
+// Guest write tracking for caches of guest data (the GXM texture cache): mark
+// every page touching [addr, addr + size) dirty for the current epoch.
 // mem_write() and JIT/AOT stores record automatically; HLE that writes through
 // Ptr<T>::get() must call this for the range it wrote.
 void mem_mark_written(MemState &state, Address addr, size_t size);
 // Same for HLE that received a host pointer into guest memory; a pointer
 // outside guest memory is ignored.
 void mem_mark_written_host(MemState &state, const void *pointer, size_t size);
-// Advance the write epoch (one per consumer check boundary) and return it.
+// Drain dirty pages into the closing epoch and return the new epoch.
 uint32_t mem_next_write_epoch(MemState &state);
 // Latest write epoch of any page in [addr, addr + size).
 uint32_t mem_written_epoch(const MemState &state, Address addr, size_t size);
+// True if any page touching [addr, addr + size) was written in or after checked_epoch.
+bool mem_written_since(const MemState &state, Address addr, size_t size, uint32_t checked_epoch);
 // Page-granular, outward-rounded guest permissions; default allocation is RWX.
 // Rejects invalid/unallocated ranges without changing permissions.
 bool mem_set_permissions(MemState &state, Address addr, size_t size, MemPerm perm);

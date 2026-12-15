@@ -68,16 +68,11 @@ Value append(IR::Block &block, Opcode op, std::initializer_list<Value> args) {
 Value reg(IR::Block &block, Reg r) { return append(block, Opcode::A32GetRegister, {Value{r}}); }
 void set(IR::Block &block, Reg r, Value v) { append(block, Opcode::A32SetRegister, {Value{r}, v}); }
 
-// Guest-write tracking: every inline fast-path store records write_epoch at
-// write_epochs_base + (guest address >> 12) * 4. Generated modules run in the
-// Node runner's memory, so the base is that runner's scratch table
-// (wasmjit_emitter_test.mjs epochTable), never a host pointer.
-constexpr uint32_t kEpochTable = 0x20000;
-constexpr uint32_t kEpoch = 0x5eed0001;
+// Address in the fixture runner's linear memory, just above guest memory.
+constexpr uint32_t kDirtyPages = 0x20000;
 JitState fixture_state() {
     JitState state{};
-    state.write_epochs_base = kEpochTable;
-    state.write_epoch = kEpoch;
+    state.dirty_pages_base = kDirtyPages;
     return state;
 }
 
@@ -893,10 +888,9 @@ void memory_bases(Suite &suite) {
                 if (write) {
                     const uint32_t old = fast ? backing_word : guest_word;
                     test.mem[fast ? backing : guest] = (old & ~mask) | (in.regs[0] & mask);
-                    // Only the inline store records the page's write epoch;
-                    // the checked helper is the host's job.
-                    test.pre[kEpochTable + (guest >> 12) * 4] = 0;
-                    test.mem[kEpochTable + (guest >> 12) * 4] = fast ? kEpoch : 0;
+                    // The runner's checked helper leaves marking to the inline path.
+                    test.pre[kDirtyPages + (guest >> 12)] = 0xabcdef00;
+                    test.mem[kDirtyPages + (guest >> 12)] = fast ? 0xabcdef01 : 0xabcdef00;
                 }
                 cases.push_back(test);
             }
@@ -935,8 +929,7 @@ void memory_counters_off(Suite &suite) {
         test.mem = {{0x3000, 0x11223344}, {0xb000, 0x11223344}};
         if (write) {
             test.mem[0xb000] = 0xe5b6c7d8;
-            test.pre[kEpochTable + (0x3000 >> 12) * 4] = 0;
-            test.mem[kEpochTable + (0x3000 >> 12) * 4] = kEpoch;
+            test.mem[kDirtyPages + (0x3000 >> 12)] = 1;
         }
         suite.add(write ? "memory_counters_off_write" : "memory_counters_off_read",
             block, {test});

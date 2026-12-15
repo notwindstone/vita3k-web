@@ -9,6 +9,10 @@ void portable_aot_fixture(const std::filesystem::path &path) {
     set(block, Reg::R7, append(block, Opcode::MostSignificantWord, {converted}));
     set(block, Reg::R5, append(block, Opcode::FPMulAdd32,
         {reg(block, Reg::R2), reg(block, Reg::R3), reg(block, Reg::R4)}));
+    const auto step = append(block, Opcode::FPVectorRecipStepFused32, {
+        append(block, Opcode::A32GetVector, {Value{A32::ExtReg::Q0}}),
+        append(block, Opcode::A32GetVector, {Value{A32::ExtReg::Q1}}), Value{false}});
+    append(block, Opcode::A32SetVector, {Value{A32::ExtReg::Q2}, step});
     set(block, Reg::PC, Value{uint32_t(0x1004)});
     append(block, Opcode::A32CallSupervisor, {Value{uint32_t(42)}});
     block.ReplaceTerminal(IR::Term::ReturnToDispatch{});
@@ -28,6 +32,10 @@ void portable_aot_fixture(const std::filesystem::path &path) {
     }
     auto in = initial(); in.fpscr = 0; in.regs[0] = 0xffffffff;
     in.regs[2] = 0xbf800000; in.regs[3] = 0x3f800001; in.regs[4] = 0x3f7ffffe;
+    for (unsigned i = 0; i < 4; ++i) {
+        in.fpu[i] = std::bit_cast<uint32_t>(float(i));
+        in.fpu[i + 4] = std::bit_cast<uint32_t>(1.0f);
+    }
     for (unsigned i = 0; i < 6; ++i) in.fp_arguments[i] = 0x12340000 + i;
     std::ofstream state(path / "portable_aot_state.json");
     json_state(state, in);

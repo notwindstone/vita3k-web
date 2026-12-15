@@ -11,4 +11,4 @@ em++ -std=c++20 -O2 -DFMT_CONSTEVAL= -Wno-deprecated-literal-operator \
     "${output}.fused.cpp" external/dynarmic/src/dynarmic/common/fp/{process_exception,process_nan,unpacked}.cpp \
     external/dynarmic/src/dynarmic/common/{u128,math_util}.cpp \
     external/dynarmic/externals/mcl/src/assert.cpp external/dynarmic/externals/fmt/src/format.cc \
-    -sSTANDALONE_WASM -sEXPORTED_FUNCTIONS='["_extended_fp","_extended_flags"]' --no-entry -o "$output"
+    -sSTANDALONE_WASM -sEXPORTED_FUNCTIONS='["_scalar_fp","_vector_estimate","_fp_flags"]' --no-entry -o "$output"

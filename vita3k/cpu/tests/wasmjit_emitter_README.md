@@ -162,14 +162,15 @@ regenerate fixtures, and run the Node suite to green.
 **empty on unsupported input**. It neither executes guest code nor invokes
 helper callbacks. No exception is used for ordinary rejection.
 
-The standard-layout wasm32 `JitState` is 492 bytes; Memory64 widens host-address
-fields. `emit_wasm.h` defines the current layout. Its original fields in order are
+Memory64 widens the host-address fields of the standard-layout wasm32 `JitState`.
+`emit_wasm.h` defines the current layout. Its original fields in order are
 `regs[16]`, `cpsr`, `fpscr`, `svc`, `exit_reason`, `executed`,
 `memory_cookie`, `fault_address`, `fault_write`, `memory_value[4]`,
 `fpu[64]` and `tpidruro`, followed by `next_pc`, `fault_pc`, `page_table_base`,
 `page_perms_base`, `smc_dirty`, `stop_flag`, `dispatches`, `code_pages_base`,
-`mem_fast_reads`, `mem_fast_writes`, `smc_page` and `tx_wasm`. Later fields include dispatch/accounting metadata and the six
-private `fp_arguments` words. Static asserts pin the wasm32 layout.
+`mem_fast_reads`, `mem_fast_writes`, `smc_page` and `tx_wasm`. Later fields include
+dispatch/accounting metadata, `dirty_pages_base` and the six private
+`fp_arguments` words. Static asserts pin both layouts.
 Extended registers overlay `fpu` exactly as the x64 backend's MJitStateExtReg:
 Sn is word n, Dn words 2n/2n+1, Qn words 4n..4n+3. The emitter uses
 `offsetof`, not native Dynarmic state layout. Export `block(i32 stateOffset)`

@@ -62,9 +62,12 @@ against the build-time hash and refuses the module on any mismatch.
 
 ## Module ABI
 
-Metadata version 7 includes the extended portable FP operand area and the
-shared generic/A32 lowerings described in [IR_COVERAGE.md](IR_COVERAGE.md).
-Rebuild older AOT images; the runtime rejects their metadata version.
+Metadata version 8 uses `JitState::dirty_pages_base` and batches four NEON
+reciprocal or reciprocal-square-root lanes per `env.fp64` call. Inline stores
+mark a byte per touched page with `i32.atomic.store8` in threaded images or
+`i32.store8` in unshared images. The host drains the map at epoch boundaries
+as described in [REGION_ABI.md](REGION_ABI.md). Rebuild older images because
+the runtime rejects their metadata version.
 
 Imports: `env.memory` (the building runtime's linear memory: Memory64 from the
 web64 build, 32-bit from web32; the metadata records the width and
@@ -101,6 +104,9 @@ then one region-shaped `run(state, budget)` per AOT function, in table order.
   the movies). `VITA3K_AOT_CHECKED_MEMORY=1` keeps the probes for diagnosis.
 * `fast_fp`: FP add/sub/mul/div/sqrt lower to native Wasm arithmetic without
   cumulative FPSCR flags; NaN payloads and NEON denormal flushing may differ.
+  NEON float-to-integer VCVT with truncation and zero fractional bits uses
+  saturating Wasm conversions with exact integer results and no new flags.
+  Reciprocal estimates and fused steps retain exact results and flags.
   `VITA3K_AOT_EXACT_FP=1` restores the exact lowering.
 
 ## Tests

@@ -275,12 +275,15 @@ void integer_to_double() {
         set_d_bits(expected, double_bits(double(input)));
         run(block, state, &expected);
     }
-    // Scaled fixed-point forms are deliberately unimplemented; the route must
-    // be rejected instead of silently converting without the scale.
+    // A scaled conversion must retain the fractional part.
     auto scaled = blank(0);
     write_d(scaled, append(scaled, Op::FPFixedU32ToDouble,
         {append(scaled, Op::A32GetRegister, {Value{A32::Reg::R1}}), Value{uint8_t(8)}, Value{uint8_t(0)}}));
-    CHECK(vita3k::wasmjit::emit_block(scaled).empty());
+    auto input = base_state(0);
+    input.regs[1] = 384;
+    auto expected = input;
+    set_d_bits(expected, double_bits(1.5));
+    run(scaled, input, &expected);
 }
 
 void negate_and_absolute() {

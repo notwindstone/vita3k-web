@@ -326,8 +326,9 @@ void cache_mutations(Suite &suite, Fixture &fixture) {
             auto compiled = code_units();
             auto invalidated = fixture.jit().invalidated_blocks();
             invalidate_jit_cache(*fixture.generated, code_address, width);
-            REQUIRE(fixture.jit().invalidated_blocks() > invalidated);
+            // The threaded owner consumes pending invalidations on entry.
             check(7); // Identical bytes must still recompile after explicit invalidation.
+            REQUIRE(fixture.jit().invalidated_blocks() > invalidated);
             REQUIRE(code_units() > compiled);
             compiled = code_units();
 #endif

@@ -400,18 +400,17 @@ void trap_guards_for(Op vec_op, const char *name) {
         if (region) vita3k_jit_release_region(slot);
         else vita3k_jit_release(slot);
     }
-    // fpcr_controlled=true is not emitted yet: live rounding/flush/default-NaN
-    // would need threading through every lane.
+    // The extended route also supports a live FPSCR.
     auto controlled = blank();
     write_q(controlled, append(controlled, vec_op, {read_q(controlled, 0), read_q(controlled, 1), Value{true}}), 2);
-    CHECK(vita3k::wasmjit::emit_block(controlled).empty());
+    CHECK(!vita3k::wasmjit::emit_block(controlled).empty());
 }
 
 void trap_guards() {
     trap_guards_for(Op::FPVectorMul32, "mul");
     trap_guards_for(Op::FPVectorAdd32, "add");
     trap_guards_for(Op::FPVectorSub32, "sub");
-    std::puts("vectorfp trap guards: exception enables and fpcr_controlled=true reject");
+    std::puts("vectorfp trap guards: exception enables reject, controlled operations emit");
 }
 
 inline void run() {

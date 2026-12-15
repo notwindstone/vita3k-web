@@ -165,8 +165,14 @@ As built (`wasm_jit_cpu.cpp`, `emit_wasm.cpp`, `mem.cpp`):
   atomic load. The swap is a helper call rather than an inline `cmpxchg`.
   `DMB`/`DSB`/`ISB` emit `atomic.fence`.
 * Shared memory is imported with the shared flag by JIT region modules and AOT
-  images; code-page flags, the AOT lookup table and write epochs use atomic
-  loads and stores in emitted code.
+  images. Generated code reads code-page flags and the AOT lookup table
+  atomically. For texture tracking each inline store sets a byte in the shared
+  `dirty_pages_base` map with `i32.atomic.store8`. Checked writes set the same
+  bytes in `mem_mark_written`. Only `mem_next_write_epoch` takes the drain mutex.
+  It publishes each page's closing epoch before clearing its dirty byte, then
+  advances the current epoch. Readers load the byte first and the page epoch
+  second, including the current epoch if dirty. These accesses use sequential
+  consistency, apart from the drain's initial scan for nonzero bytes.
 * Dispatch epochs and versions are per core: a live guest thread owns its core
   number and only its own dispatch slice. `invalidate_jit_cache` from another
   thread sets a pending flag; the owning thread clears its caches on its next

@@ -124,7 +124,7 @@ async function runBackend(browser, backend) {
             if (!response.ok) throw new Error(`Fixture HTTP ${response.status}`);
             const bytes = await response.arrayBuffer();
             // Structured-cloned File, not an injected export call or fake worker.
-            worker.postMessage({ type: 'run-vita', file: new File([bytes], 'eboot.bin', { type: 'application/octet-stream' }) });
+            worker.postMessage({ type: 'run-vita', trace: true, file: new File([bytes], 'eboot.bin', { type: 'application/octet-stream' }) });
           };
           worker.onmessage = ({ data }) => {
             messages.push(data);
@@ -185,15 +185,17 @@ function inspectRun(run) {
   const paths = run.requests.map(path => new URL(path, origin).pathname);
   assert.ok(run.requests.includes(label === 'jit' ? '/worker.js?backend=jit' : '/worker.js'),
     `${label}: real dist worker transport not fetched`);
+  const directory = run.ready.diagnostics.memoryModel === 'wasm64-direct' ? '/wasm64/' : '/';
+  assert.equal(run.ready.diagnostics.memoryFallback, false, `${label}: unexpected memory fallback`);
   for (const extension of ['js', 'wasm']) {
-    assert.ok(paths.includes(`/${module}.${extension}`), `${label}: ${module}.${extension} not fetched`);
-    assert.ok(!paths.includes(`/${other}.${extension}`), `${label}: wrong backend/fallback module fetched`);
+    assert.ok(paths.includes(`${directory}${module}.${extension}`), `${label}: ${module}.${extension} not fetched`);
+    assert.ok(!paths.some(path => path.endsWith(`/${other}.${extension}`)), `${label}: wrong backend/fallback module fetched`);
   }
   const lines = run.messages.filter(message => message.type === 'log')
     .flatMap(message => String(message.message).split(/\r?\n/));
   const faults = lines.filter(line => /\bCPU\s+(?:error|fault)|Vita runtime error|\bRuntimeError\b|\bCompileError\b|\bAborted\b|unreachable|memory access out of bounds|\[(?:error|critical)\]|\b(?:InterpreterCPU|WasmJitCPU)\b.*\b(?:failed|unsupported|error|fault)\b/i.test(line));
   assert.deepEqual(faults, [], `${label}: CPU/runtime errors`);
-  const fallbacks = lines.filter(line => /fallback|falling back/i.test(line.replace('(no fallback)', '')));
+  const fallbacks = lines.filter(line => /fallback|falling back/i.test(line.replace('(no fallback)', '').replace(/\bmutex_fallback=\d+\b/, '')));
   assert.deepEqual(fallbacks, [], `${label}: fallback is forbidden`);
   const backendLines = lines.filter(line => line.startsWith('[vita3k-web] CPU backend:'));
   if (label === 'jit') {
@@ -207,13 +209,14 @@ function inspectRun(run) {
     const match = /^\[vita3k-web\] Vita import: (\S+) NID=([\da-f]{8}) PC=([\da-f]{8})$/i.exec(line);
     return match ? [{ name: match[1], nid: match[2].toLowerCase(), pc: match[3].toLowerCase() }] : [];
   });
-  assert.equal(imports.length, 23, `${label}: expected 23 startup/exit HLE imports`);
+  assert.equal(imports.length, label === 'jit' ? 22 : 23, `${label}: unexpected startup/exit HLE imports`);
   assert.equal(imports.at(-1).name, 'sceKernelExitProcess', `${label}: missing real process-exit import`);
   assert.equal(imports.at(-1).nid, '7595d9aa', `${label}: wrong process-exit NID`);
   const summaries = lines.filter(line => line.startsWith('[vita3k-web] Vita result:'));
   assert.equal(summaries.length, 1, `${label}: missing/duplicate Vita result`);
-  const summary = /^\[vita3k-web\] Vita result: process_exit=1 code=42 imports=23 missing_nids=0 PC=([\da-f]{8})$/i.exec(summaries[0]);
+  const summary = /^\[vita3k-web\] Vita result: process_exit=1 code=42 imports=(\d+) missing_nids=0 PC=([\da-f]{8})$/i.exec(summaries[0]);
   assert.ok(summary, `${label}: process exit/import/missing-NID contract failed: ${summaries[0]}`);
+  assert.equal(Number(summary[1]), imports.length, `${label}: inconsistent import count`);
   let stats = null;
   if (label === 'jit') {
     const statsLines = lines.filter(line => line.startsWith('[vita3k-web] JIT stats:'));
@@ -228,27 +231,16 @@ function inspectRun(run) {
   // Keep every CPU field verbatim. No PC/register masking or dropping fields to
   // make the oracle agree. Absence/incompleteness is explicit while optional.
   const cpuStates = [];
-  const traceIssues = [];
-  let pendingState = null;
   for (const line of lines) {
-    if (line.startsWith('[vita3k-web] CPU state:')) {
-      if (pendingState !== null) traceIssues.push('Multiple CPU states before an import');
-      try {
-        pendingState = JSON.parse(line.slice('[vita3k-web] CPU state:'.length));
-        if (!pendingState || typeof pendingState !== 'object' || Array.isArray(pendingState)
-          || Object.keys(pendingState).length === 0) throw new Error('Expected nonempty CPU-state object');
-      } catch (error) {
-        traceIssues.push(String(error));
-        pendingState = null;
-      }
-    } else if (line.startsWith('[vita3k-web] Vita import:')) {
-      cpuStates.push(pendingState);
-      pendingState = null;
-    }
+    if (line.startsWith('[vita3k-web] Vita import:')) cpuStates.push(null);
+    if (!line.startsWith('[vita3k-web] CPU state:')) continue;
+    assert.ok(cpuStates.length && cpuStates.at(-1) === null, `${label}: unexpected CPU state`);
+    const state = JSON.parse(line.slice('[vita3k-web] CPU state:'.length));
+    assert.equal(state.nid, parseInt(imports[cpuStates.length - 1].nid, 16));
+    cpuStates[cpuStates.length - 1] = state;
   }
-  if (pendingState !== null) traceIssues.push('CPU state without a following import');
-  const completeCpuStates = traceIssues.length === 0 && cpuStates.length === 23 && cpuStates.every(state => state !== null);
-  return { imports, finalPc: summary[1].toLowerCase(), stats, cpuStates, completeCpuStates, traceIssues };
+  const completeCpuStates = cpuStates.length === imports.length && cpuStates.every(state => state !== null);
+  return { imports, finalPc: summary[2].toLowerCase(), stats, cpuStates, completeCpuStates };
 }
 
 let browser;
@@ -261,20 +253,22 @@ try {
   for (const backend of ['interpreter', 'jit']) runs.push(await runBackend(browser, backend));
   assert.deepEqual(serverErrors, [], 'HTTP asset-serving errors');
   const [interpreter, jit] = runs.map(inspectRun);
-  assert.deepEqual(jit.imports.map(entry => entry.nid), interpreter.imports.map(entry => entry.nid),
-    'JIT/interpreter import NID sequences differ');
-  assert.deepEqual(jit.imports, interpreter.imports, 'JIT/interpreter import names or PCs differ');
+  // The JIT executes the in-range sceKernelGetTLSAddr stub inline.
+  // Match every other host call, including its PC and full register trace.
+  const tls = interpreter.imports.findIndex(entry => entry.nid === 'b295eb61');
+  assert.equal(interpreter.imports[tls]?.name, 'sceKernelGetTLSAddr');
+  const sharedCalls = entries => entries.filter((_, index) => index !== tls);
+  assert.deepEqual(jit.imports, sharedCalls(interpreter.imports), 'JIT/interpreter host calls differ');
   assert.equal(jit.finalPc, interpreter.finalPc, 'JIT/interpreter final PCs differ');
   const compareCpuState = interpreter.completeCpuStates && jit.completeCpuStates;
-  if (requireCpuState) assert.ok(compareCpuState, 'Full CPU state required before all 23 imports on both backends');
+  if (requireCpuState) assert.ok(compareCpuState, 'Full CPU state required at every host call');
   if (compareCpuState) {
-    assert.deepEqual(jit.cpuStates, interpreter.cpuStates, 'JIT/interpreter full CPU-state traces differ');
+    assert.deepEqual(jit.cpuStates, sharedCalls(interpreter.cpuStates), 'JIT/interpreter full CPU-state traces differ');
   }
   console.log(JSON.stringify({ result: 'PASS', fixture, fixtureSha256, dist: root,
     exitCode: 42, imports: jit.imports, missingNids: 0, jitStats: jit.stats,
-    cpuStateComparison: compareCpuState ? 'compared all 23 JSON objects without normalization'
+    cpuStateComparison: compareCpuState ? 'compared all 22 shared host calls without normalization'
       : 'NOT COMPARED: optional CPU-state traces absent or incomplete; no full-state equivalence claimed',
-    cpuTraceIssues: { interpreter: interpreter.traceIssues, jit: jit.traceIssues },
     runs: runs.map(run => ({ backend: run.backend, elapsedMs: run.elapsedMs, status: run.status, requests: run.requests })),
   }, null, 2));
 } catch (error) {

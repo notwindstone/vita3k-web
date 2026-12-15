@@ -13,10 +13,10 @@
 // FZ input flushing happens first: either sign of subnormal becomes zero
 // with IDC only, even unsigned.
 //
-// The helper executes the A32 VCVT shapes only (fpcr_controlled=false;
+// The standard helper executes the A32 VCVT shapes (fpcr_controlled=false;
 // TowardsZero for VCVT with 0..32 fraction bits, the other four modes for v8
 // VCVT{A,N,P,M}) under ASIMDStandardValue() (FZ=1, DN=1; explicit rounding
-// overrides RN). Every other immediate shape must reject.
+// overrides RN). Controlled IR uses the extended helper.
 // Mode fixtures vary live RMode/FZ/DN and match region keys to prove these
 // bits cannot perturb the standard-FPSCR conversion.
 #include <dynarmic/common/fp/op/FPToFixed.h>
@@ -309,8 +309,8 @@ void ir_lanes() {
     std::printf("tofixed ir lanes: %zu cases x 2 fbits x 2 ops x 5 rounding modes x (block+region) passed\n", cases.size());
 }
 
-// Only the A32 VCVT shapes may emit: fbits at most 32, rounding one of the
-// five FPToFixed modes (not ToOdd), and fpcr_controlled must be false.
+// Both control modes require fbits at most 32 and one of the five
+// FPToFixed rounding modes (excluding ToOdd).
 // Every other immediate combination rejects the block in both modes.
 void immediate_guards() {
     const uint8_t fbits_values[] = {0, 1, 31, 32, 33};
@@ -319,7 +319,7 @@ void immediate_guards() {
         for (uint8_t fbits : fbits_values) {
             for (uint8_t rounding : rounding_values) {
                 for (bool controlled : {false, true}) {
-                    const bool accepted = fbits <= 32 && rounding <= 4 && !controlled;
+                    const bool accepted = fbits <= 32 && rounding <= 4;
                     auto block = blank();
                     const auto q0 = read_q(block);
                     write_q(block, append(block, unsigned_ ? Op::FPVectorToUnsignedFixed32 : Op::FPVectorToSignedFixed32,
@@ -355,7 +355,7 @@ void immediate_guards() {
             }
         }
     }
-    std::puts("tofixed immediate guards: only fbits<=32/non-ToOdd/uncontrolled emits");
+    std::puts("tofixed immediate guards: fbits<=32/non-ToOdd in both control modes");
 }
 
 // The conversion runs under the standard FPSCR value regardless of the live

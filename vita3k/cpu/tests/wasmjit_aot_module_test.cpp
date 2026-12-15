@@ -10,9 +10,13 @@
 #include "../src/wasm_jit_cpu.cpp"
 #include <cpu/impl/interpreter_cpu.h>
 #include <kernel/relocation.h>
+#include <dynarmic/common/fp/op.h>
+#include <dynarmic/common/fp/fpcr.h>
+#include <dynarmic/common/fp/fpsr.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -72,18 +76,35 @@ constexpr uint32_t kResult = 26 + 147 + 328350 + 49;
 constexpr uint32_t kEntryCpsr = (1u << 27) | (0x5u << 16) | 0x20 | 0x10;
 constexpr uint32_t kEntryFpscr = 0xa0000000u | 0x9f;
 
+constexpr uint32_t kVector = 0x81060000;
+constexpr uint32_t kVectorProgram[] = {
+    0xf3bb4740, 0xf3bb67c0, // vcvt.s32.f32 q2,q0; vcvt.u32.f32 q3,q0
+    0xf3bb8540, 0xf200af52, // vrecpe.f32 q4,q0; vrecps.f32 q5,q0,q1
+    0xf3bbc5c0, 0xf220ef52, // vrsqrte.f32 q6,q0; vrsqrts.f32 q7,q0,q1
+    0xef000000, // svc #0
+};
+constexpr uint32_t kUnsigned = kVector + sizeof(kVectorProgram);
+constexpr uint32_t kUnsignedProgram[] = {kVectorProgram[1], 0xef000000}; // vcvt.u32.f32 q3,q0; svc #0
+constexpr uint32_t kStore = kUnsigned + sizeof(kUnsignedProgram);
+constexpr uint32_t kStoreProgram[] = {0xe5832000, 0xef000000}; // str r2,[r3]; svc #0
+
 struct Fixture {
     MemState mem{};
     Fixture() {
         CHECK(init(mem, true));
         CHECK(alloc_at(mem, kCode, 0x1000, "aot-code") == kCode);
-        CHECK(alloc_at(mem, kData, 0x1000, "aot-data") == kData);
+        CHECK(alloc_at(mem, kData, 0x2000, "aot-data") == kData);
         CHECK(alloc_at(mem, kStack, 0x1000, "aot-stack") == kStack);
         CHECK(mem_write(mem, kCode, kProgram, sizeof(kProgram)));
         CHECK(mem_set_permissions(mem, kCode, 0x1000, MemPerm::ReadExecute));
         CHECK(alloc_at(mem, kTrap, 0x1000, "aot-trap") == kTrap);
         CHECK(mem_write(mem, kTrap, kTrapProgram, sizeof(kTrapProgram)));
         CHECK(mem_set_permissions(mem, kTrap, 0x1000, MemPerm::ReadExecute));
+        CHECK(alloc_at(mem, kVector, 0x1000, "aot-vector") == kVector);
+        CHECK(mem_write(mem, kVector, kVectorProgram, sizeof(kVectorProgram)));
+        CHECK(mem_write(mem, kUnsigned, kUnsignedProgram, sizeof(kUnsignedProgram)));
+        CHECK(mem_write(mem, kStore, kStoreProgram, sizeof(kStoreProgram)));
+        CHECK(mem_set_permissions(mem, kVector, 0x1000, MemPerm::ReadExecute));
     }
     ~Fixture() { deinit_mem(mem); }
 };
@@ -193,6 +214,10 @@ void build_and_load() {
     spec.function_roots.push_back(WasmJitCPU::aot_location(kCode | 1));
     spec.code.push_back({kTrap, sizeof(kTrapProgram)});
     spec.function_roots.push_back(WasmJitCPU::aot_location(kTrap | 1));
+    spec.code.push_back({kVector, kStore - kVector + sizeof(kStoreProgram)});
+    spec.function_roots.push_back(WasmJitCPU::aot_location(kVector));
+    spec.function_roots.push_back(WasmJitCPU::aot_location(kUnsigned));
+    spec.function_roots.push_back(WasmJitCPU::aot_location(kStore));
     std::vector<uint8_t> image;
     std::string report;
     // The C ablation (alone, or in F/G) drops the backward-edge budget checks
@@ -210,11 +235,16 @@ void build_and_load() {
     std::vector<uint8_t> other = image;
     const uint8_t magic[] = { 'V', 'A', 'O', 'T' };
     const auto header = std::search(other.begin(), other.end(), std::begin(magic), std::end(magic));
-    CHECK(header != other.end() && header[8] == aot_memory_bits);
+    CHECK(other.end() - header >= 12 && header[4] == 8 && header[8] == aot_memory_bits);
     header[8] = aot_memory_bits == 64 ? 32 : 64;
     aot_test_supply(other.data(), other.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
     CHECK(report.find("this runtime uses wasm") != std::string::npos);
+    header[8] = aot_memory_bits;
+    header[4] = 7;
+    aot_test_supply(other.data(), other.size());
+    CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
+    CHECK(report == "AOT metadata has the wrong magic/version");
     aot_test_supply(image.data(), image.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == 1);
     std::printf("%s\n", report.c_str());
@@ -343,6 +373,128 @@ void tls_addr_intrinsic() {
     CHECK(cpu.get_reg(4) == kTpidruro - 0x800 + 4 * 5);
     CHECK(cpu.get_reg(0) == 0x200);
 }
+
+void store_boundaries(bool aot) {
+    Fixture fixture;
+    auto &mem = fixture.mem;
+    CPUState parent{};
+    parent.mem = &mem;
+    WasmJitCPU cpu(&parent, 0);
+    cpu.set_region_mode(true);
+    for (unsigned offset : {4092u, 4094u}) {
+        cpu.set_pc(kStore);
+        cpu.set_cpsr(0x10);
+        cpu.set_reg(2, 0x76543210);
+        cpu.set_reg(3, kData + offset);
+        const auto epoch = mem_next_write_epoch(mem);
+        const auto adjacent = mem_written_epoch(mem, kData + 4096, 1);
+        run_to_svc(cpu, parent, 0);
+        uint32_t value;
+        CHECK(mem_read(mem, kData + offset, &value, sizeof(value)) && value == 0x76543210);
+        constexpr auto page = kData >> 12;
+        CHECK(mem.dirty_pages[page] == 1);
+        CHECK(mem.dirty_pages[page + 1] == (offset == 4094));
+        CHECK(mem_written_epoch(mem, kData, 1) == epoch);
+        CHECK(mem_written_since(mem, kData + 4096, 1, epoch) == (offset == 4094));
+        CHECK(mem_next_write_epoch(mem) == epoch + 1);
+        CHECK(!mem.dirty_pages[page] && !mem.dirty_pages[page + 1]);
+        CHECK(mem.write_epochs[page] == epoch);
+        CHECK(mem.write_epochs[page + 1] == (offset == 4094 ? epoch : adjacent));
+    }
+    CHECK((cpu.regions_formed() == 0) == aot);
+}
+
+void vector_estimates_and_conversions(bool aot) {
+    using namespace Dynarmic::FP;
+    constexpr uint32_t inputs[][4] = {
+        {0, 0x80000000, 1, 0x807fffff},
+        {0x7fc12345, 0xff812345, 0x7f800000, 0xff800000},
+        {0x4effffff, 0x4f000000, 0xcf000000, 0xcf000001},
+        {0x4f7fffff, 0x4f800000, 0xbf7fffff, 0x3fc00000},
+        {0x40400000, 0x3e999000, 0x00800000, 0x7f7fffff},
+    };
+    constexpr uint32_t factors[] = {0x3f2aaaab, 0x40000000, 0, 0x80000001};
+    Fixture fixture;
+    CPUState parent{};
+    parent.mem = &fixture.mem;
+    WasmJitCPU cpu(&parent, 0);
+    cpu.set_region_mode(true);
+    const auto fpcr = FPCR{0}.ASIMDStandardValue();
+    for (const auto &lanes : inputs) {
+        cpu.set_pc(kVector);
+        cpu.set_cpsr(0x10);
+        cpu.set_fpscr(0xa8000004);
+        for (unsigned i = 0; i < 4; ++i) {
+            cpu.set_float_reg(i, std::bit_cast<float>(lanes[i]));
+            cpu.set_float_reg(4 + i, std::bit_cast<float>(factors[i]));
+        }
+        run_to_svc(cpu, parent, 0);
+        FPSR flags{0}, conversion{0};
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto a = lanes[i], b = factors[i];
+            const auto lane = [&](unsigned q) { return std::bit_cast<uint32_t>(cpu.get_float_reg(q * 4 + i)); };
+            for (bool uns : {false, true}) {
+                CHECK(lane(uns ? 3 : 2) == uint32_t(FPToFixed<uint32_t>(32, a, 0, uns, fpcr, RoundingMode::TowardsZero, conversion)));
+            }
+            CHECK(lane(4) == FPRecipEstimate<uint32_t>(a, fpcr, flags));
+            CHECK(lane(5) == FPRecipStepFused<uint32_t>(a, b, fpcr, flags));
+            CHECK(lane(6) == FPRSqrtEstimate<uint32_t>(a, fpcr, flags));
+            CHECK(lane(7) == FPRSqrtStepFused<uint32_t>(a, b, fpcr, flags));
+        }
+        const bool fast_fp = aot && !std::getenv("VITA3K_AOT_EXACT_FP");
+        const auto raised = flags.Value() | (fast_fp ? 0 : conversion.Value());
+        CHECK(cpu.get_fpscr() == (0xa8000004 | (raised & 0x9f)));
+    }
+    CHECK((cpu.regions_formed() == 0) == aot);
+}
+
+// Enter the installed AOT module directly so no lazy retry can obscure the
+// exit reason. Each conversion must encounter the guard as its first operation.
+void vector_conversion_exception_enables() {
+    using vita3k::wasmjit::ExitReason;
+    for (const auto pc : {kVector, kUnsigned}) {
+        for (const auto enable : {0x100u, 0x200u, 0x400u, 0x800u, 0x1000u, 0x8000u}) {
+            JitState state{};
+            state.regs[15] = pc;
+            state.cpsr = 0x10;
+            state.fpscr = 0xa8000004 | enable;
+            for (unsigned i = 0; i < 4; ++i) {
+                state.fpu[i] = std::bit_cast<uint32_t>(float(i) + 1.5f);
+                state.fpu[8 + i] = 0xdead1000 + i;
+                state.fpu[12 + i] = 0xdead2000 + i;
+            }
+            const auto before = state;
+            CHECK(static_cast<ExitReason>(g_aot_entry(&state, 64)) == ExitReason::Unsupported);
+            CHECK(std::equal(std::begin(state.fpu), std::end(state.fpu), std::begin(before.fpu)));
+            CHECK(state.fpscr == before.fpscr);
+        }
+    }
+}
+
+void host_write_epochs() {
+    Fixture fixture;
+    auto &mem = fixture.mem;
+    const auto epoch = mem_next_write_epoch(mem);
+    mem_mark_written(mem, kData + 4096, 1);
+    CHECK(!mem_written_since(mem, kData, 4096, epoch));
+    CHECK(mem_written_since(mem, kData, 4097, epoch));
+    CHECK(!mem_written_since(mem, kData, 4097, epoch + 1));
+    CHECK(!mem_written_since(mem, kData + 4096, 0, 0));
+    CHECK(mem_written_epoch(mem, kData, 4097) == epoch);
+    CHECK(mem_next_write_epoch(mem) == epoch + 1);
+    CHECK(mem_written_since(mem, kData, 4097, epoch));
+    CHECK(!mem_written_since(mem, kData, 4097, epoch + 1));
+
+    // The old maximum must not pin a page after the counter wraps.
+    mem.write_epoch = UINT32_MAX;
+    mem_mark_written(mem, kData, 4);
+    CHECK(mem_next_write_epoch(mem) == 0);
+    CHECK(mem.write_epochs[kData >> 12] == UINT32_MAX);
+    mem_mark_written(mem, kData, 4);
+    CHECK(mem_next_write_epoch(mem) == 1);
+    CHECK(mem.write_epochs[kData >> 12] == 0);
+}
+
 // Write tracking (mem_mark_written): guest stores through lazy regions and
 // through the AOT module record the current write epoch on the pages they
 // touch (the data table, the stack) and leave the code page alone.
@@ -353,11 +505,15 @@ void write_epochs_recorded(bool aot) {
     WasmJitCPU cpu(&parent, 0);
     cpu.set_region_mode(true);
     reset(cpu, fixture.mem);
-    fixture.mem.write_epoch = 77; // reset's own mem_write carries the old epoch
+    const auto epoch = mem_next_write_epoch(fixture.mem);
     run_to_svc(cpu, parent, 0);
-    CHECK(fixture.mem.write_epochs[kData >> 12] == 77);
-    CHECK(fixture.mem.write_epochs[(kStackTop - 4) >> 12] == 77);
-    CHECK(fixture.mem.write_epochs[kCode >> 12] != 77);
+    CHECK(mem_written_since(fixture.mem, kData, 1, epoch));
+    CHECK(mem_written_since(fixture.mem, kStackTop - 4, 4, epoch));
+    CHECK(!mem_written_since(fixture.mem, kCode, 1, epoch));
+    CHECK(mem_next_write_epoch(fixture.mem) == epoch + 1);
+    CHECK(fixture.mem.write_epochs[kData >> 12] == epoch);
+    CHECK(fixture.mem.write_epochs[(kStackTop - 4) >> 12] == epoch);
+    CHECK(fixture.mem.write_epochs[kCode >> 12] < epoch);
     CHECK((cpu.regions_formed() == 0) == aot);
 }
 // AOT pointer roots come from the absolute values a module's relocations
@@ -368,7 +524,7 @@ void relocation_pointers() {
     MemState mem{};
     CHECK(init(mem, true));
     CHECK(alloc_at(mem, kText, 0x1000, "reloc-text") == kText);
-    CHECK(alloc_at(mem, kData, 0x1000, "reloc-data") == kData);
+    CHECK(alloc_at(mem, kData, 0x2000, "reloc-data") == kData);
     const SegmentInfosForReloc segments{{0, {kText, kText, 0x1000}}, {1, {kData, kData, 0x1000}}};
     // Format 0: format, symbol segment, code, patch segment (code2 = 0); addend; offset.
     const auto format0 = [](uint32_t code, uint32_t addend, uint32_t offset) {
@@ -501,12 +657,16 @@ int main() {
     // ones make no progress by contract.
     for (const uint64_t slice : {0u, 64u, 65u, 71u, 97u, 128u})
         check_same(oracle, run_lazy(slice));
+    host_write_epochs();
     write_epochs_recorded(false);
+    store_boundaries(false);
+    vector_estimates_and_conversions(false);
     const TrapOutcome lazy_trap = run_trap();
     CHECK(lazy_trap.error == "unsupported Dynarmic IR or terminal (no fallback)");
     CHECK(lazy_trap.pc == kTrapUdf && lazy_trap.cpsr == kTrapCpsr && lazy_trap.regions != 0);
     CHECK(lazy_trap.r0 == 7 && lazy_trap.r1 == 1 && lazy_trap.r2 == 2);
     build_and_load();
+    vector_conversion_exception_enables();
     TrapOutcome aot_trap = run_trap();
     CHECK(aot_trap.regions == 0); // the AOT function raised, not a lazy region
     aot_trap.regions = lazy_trap.regions;
@@ -515,6 +675,8 @@ int main() {
     for (const uint64_t slice : {1u, 2u, 3u, 7u, 50u, 1000u})
         check_same(oracle, run_aot(slice));
     write_epochs_recorded(true);
+    store_boundaries(true);
+    vector_estimates_and_conversions(true);
     vector_min_max_flags();
     tls_addr_intrinsic();
     invalidation_retires_aot();

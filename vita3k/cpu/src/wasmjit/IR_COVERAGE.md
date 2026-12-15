@@ -51,12 +51,9 @@ match their IR contracts. Live FP exception trap enables continue to return
 
 ## ABI and AOT
 
-Six private `fp_arguments` words are appended to `JitState` at byte 468 in
-wasm32, bringing its size to 492 bytes. Generated FP calls save and restore
-all six words. Previous field offsets are unchanged; Memory64 uses
-`offsetof` for its wider host-pointer layout. No new Wasm import is required.
-AOT metadata version 7 invalidates images built with the previous layout or
-semantics. Rebuild existing AOT images to use the new lowerings.
+Generated FP calls preserve the private `fp_arguments` words in `JitState`.
+The emitter uses `offsetof` for both host pointer widths. See
+[AOT.md](AOT.md) for the module version and rebuild requirements.
 
 ## Validation
 

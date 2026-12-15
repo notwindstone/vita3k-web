@@ -359,10 +359,17 @@ FP64Result to_fixed_lane(uint32_t lane, bool unsigned_, uint32_t rounding, uint3
 // namespace so the helpers above stay file-local.
 namespace vita3k::wasmjit {
 
+uint32_t fp_vector_estimate(uint32_t operation, uint32_t (&a)[4], const uint32_t *b) noexcept {
+    uint32_t flags = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto lane = fp64_arithmetic(operation, a[i], b[i], 0);
+        a[i] = uint32_t(lane.bits);
+        flags |= lane.flags;
+    }
+    return flags;
+}
+
 FP64Result fp64_arithmetic(uint32_t operation, uint64_t a, uint64_t b, uint32_t fpscr) noexcept {
-    // Vector RECPE/VRECPS binary32 lane estimates (see fp64.h). The emitter
-    // packs the a lane into memory_value[0] and, for VRECPS, the b lane into
-    // memory_value[2]; the i64 arguments arrive as those packed words.
     if (operation == 4)
         return recip_estimate_lane(uint32_t(a));
     if (operation == 5)
