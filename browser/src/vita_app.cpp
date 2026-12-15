@@ -216,6 +216,10 @@ std::uint32_t run_module_entry(EmuEnvState &env, const SceKernelModuleInfo &info
         return 0xDEADDEAD;
     const auto result = module_thread->run_guest_function(entry.address(), args, argp.cast<void>());
     module_thread->exit_delete(false);
+    // Otherwise the next module can relocate into the temporary thread's
+    // stack on some launches but not others, invalidating the AOT image.
+    std::unique_lock lock(env.kernel.mutex);
+    env.kernel.thread_deleted_cond.wait(lock, [&] { return !env.kernel.threads.contains(module_thread->id); });
     return result;
 #else
     auto module_thread = std::make_shared<ThreadState>(
@@ -453,10 +457,12 @@ EM_JS(bool, vita3k_aot_install_bytes, (const uint8_t *data, uint32_t size), {
         // Workers, which were configured before this image existed. A pthread
         // (where launch runs) hands it to the main runtime thread, which
         // owns the pool (memory64_post.js).
-        if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD)
-            postMessage({vita3kAotModule: Module['vita3kAotModule']});
-        else
+        if (typeof ENVIRONMENT_IS_PTHREAD !== 'undefined' && ENVIRONMENT_IS_PTHREAD) {
+            postMessage({vita3kAotModule: Module['vita3kAotModule'], vita3kAotBytes: bytes.buffer}, [bytes.buffer]);
+        } else {
             Module['vita3kConfigureWorkers']?.();
+            Module['vita3kOnAotBuilt']?.(bytes);
+        }
         return true;
     } catch (error) {
         err('[vita3k-web] AOT build-at-load install failed: ' + error);
@@ -469,7 +475,7 @@ EM_JS(bool, vita3k_aot_install_bytes, (const uint8_t *data, uint32_t size), {
 // plus VITA3K_AOT_SEEDS when set) and load the result. Anything the static
 // roots miss stays on the lazy JIT fallback, correctly.
 static int build_aot_at_load(EmuEnvState &env) {
-    std::printf("[vita3k-web] AOT not usable from download; building at load (VITA3K_AOT_BUILD_AT_LOAD)...\n");
+    std::printf("[vita3k-web] AOT missing or unusable; building at load (VITA3K_AOT_BUILD_AT_LOAD)...\n");
     std::vector<std::uint8_t> image;
     // Reuse the offline path with a null out_path meaning "to memory".
     const int built = build_aot_image_to_memory(env, image);

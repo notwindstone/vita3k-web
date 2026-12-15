@@ -209,13 +209,14 @@ int main() {
         REQUIRE(thread);
         REQUIRE(thread->run_guest_function(entry) == 43);
         REQUIRE(thread->run_guest_function(entry) == 43);
-        thread->exit_delete(false);
+        // Make the host wait for wait_for to release the lock before it can erase the thread.
         std::unique_lock<std::mutex> lock(env->kernel.mutex);
+        thread->exit_delete(false);
         REQUIRE(env->kernel.thread_deleted_cond.wait_for(lock, std::chrono::seconds(5), [&] {
             return !env->kernel.threads.contains(thread->id);
         }));
-        // The CPU's last owner is the loader; its code slots were already
-        // released on the guest Worker before the core number was recycled.
+        // The loader must be able to reclaim the guest stack synchronously.
+        REQUIRE(thread.use_count() == 1);
     }
     REQUIRE(callbacks == 16);
     busy_scene_release(*env, data);

@@ -1,4 +1,4 @@
-// Native tests for the factored per-vblank work (advance_vblank) and the
+// Host-thread tests for the factored per-vblank work (advance_vblank) and the
 // non-blocking paths of wait_vblank. These use the production EmuEnvState,
 // DisplayState and ThreadState objects without initializing memory, the CPU or
 // the kernel: advance_vblank only touches display state and thread statuses.
@@ -150,3 +150,26 @@ TEST(WaitVblank, BlockingWaitIsWokenByAdvanceVblank) {
     EXPECT_TRUE(display.vblank_wait_infos.empty());
     EXPECT_EQ(display.vblank_count.load(), target_vcount);
 }
+
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+TEST(WaitVblank, FastClockOnlyTicksForWaitersAndStopsWhileIdle) {
+    EmuEnvState emuenv;
+    auto &display = emuenv.display;
+    const auto thread = make_thread(emuenv);
+    display.fast_vblank = true;
+    start_sync_thread(emuenv);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(display.vblank_count.load(), 0);
+
+    wait_vblank(emuenv, thread, 3, false);
+    EXPECT_EQ(display.vblank_count.load(), 3);
+    wait_vblank(emuenv, thread, 6, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(display.vblank_count.load(), 6);
+    EXPECT_EQ(status_of(thread), ThreadStatus::run);
+
+    display.deinit();
+    EXPECT_FALSE(display.vblank_thread);
+    EXPECT_EQ(display.vblank_count.load(), 0);
+}
+#endif

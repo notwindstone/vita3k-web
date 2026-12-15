@@ -46,7 +46,6 @@ function staticRuntime(): Plugin {
           res.end(body);
         };
         if (path === '/player-config.json') return send(200, 'application/json', '{"static": true, "titles": []}');
-        if (path === '/manifest.json') return send(200, 'application/json', '[]');
         const source = join(web, path), built = join(dist, path);
         const file = source.startsWith(web) && existsSync(source) && statSync(source).isFile() ? source : built;
         if (!file.startsWith(dist) && file !== source || !existsSync(file) || !statSync(file).isFile())

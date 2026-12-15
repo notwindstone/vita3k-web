@@ -33,15 +33,14 @@ void parses_values() {
 }
 
 // The shipped Limbo patch, as the browser app reads it.
-void reads_limbo_patch(const char *dir) {
+void reads_limbo_patch(const char *dir, const char *title) {
     fs::path path = dir;
-    const Patches patches = get_patches(path, "PCSE00268", "app0:eboot.bin");
+    const Patches patches = get_patches(path, title, "app0:eboot.bin");
     CHECK(patches.size() == 2);
     CHECK(patches[0].seg == 0 && patches[0].offset == 0xFC402);
     CHECK((patches[0].values == Bytes{ 0x4F, 0xF0, 0x00, 0x01 }));
     CHECK(patches[1].seg == 0 && patches[1].offset == 0x16ADE6);
     CHECK((patches[1].values == Bytes{ 0x01, 0x21, 0x00, 0xBF }));
-    CHECK(get_patches(path, "PCSE00000", "app0:eboot.bin").empty());
 }
 
 void applies_within_segments() {
@@ -76,7 +75,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     parses_values();
-    reads_limbo_patch(argv[1]);
+    reads_limbo_patch(argv[1], "PCSE00268");
+    reads_limbo_patch(argv[1], "PCSB00336");
+    fs::path path = argv[1];
+    CHECK(get_patches(path, "PCSE00000", "app0:eboot.bin").empty());
     applies_within_segments();
     std::printf("patch: %u checks passed\n", checks);
     return 0;

@@ -96,7 +96,7 @@ session.on('launch', (state) => {
   if (measured) $('#launch-fill').style.width = Math.round(Math.min(1, Math.max(0, state.fraction)) * 100) + '%';
 });
 
-$('#game-title').textContent = TITLE === 'PCSE00268' ? 'Limbo' : TITLE || 'No game yet';
+$('#game-title').textContent = ['PCSE00268', 'PCSB00336'].includes(TITLE) ? 'Limbo' : TITLE || 'No game yet';
 document.title = 'Vita3K Web — ' + $('#game-title').textContent;
 const buildAotShown = settings.buildAot ?? (settings.backend === 'jit' && !fromServer ? '1' : null);
 $('#runtime-info').textContent = TITLE + ' · ' + settings.backend.toUpperCase() + ' · ' + settings.memory +

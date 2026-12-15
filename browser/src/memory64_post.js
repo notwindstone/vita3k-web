@@ -48,6 +48,8 @@ if (ENVIRONMENT_IS_PTHREAD) {
       if (!(data?.vita3kAotModule instanceof WebAssembly.Module)) return;
       Module['vita3kAotModule'] = data.vita3kAotModule;
       Module['vita3kConfigureWorkers']();
+      if (data.vita3kAotBytes instanceof ArrayBuffer)
+        Module['vita3kOnAotBuilt']?.(new Uint8Array(data.vita3kAotBytes));
     };
     if (typeof worker.addEventListener === 'function')
       worker.addEventListener('message', (event) => onMsg(event.data));

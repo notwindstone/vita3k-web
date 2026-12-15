@@ -84,11 +84,16 @@ not listed as a package.
 Each title keeps its own persistent cache, and the AOT image is used only for
 the title it was built for.
 
-Uploaded packages use seedless AOT by default with the JIT backend: the
-runtime builds an image from the loaded game and firmware code at launch.
-This adds startup time, and the generated image is currently rebuilt on each
-launch. Code outside the image uses the JIT fallback. `?buildAot=0` disables
-building at launch; `?buildAot=1` also enables it for server-staged titles.
+Uploaded packages use seedless AOT by default with the JIT backend. The first
+launch builds an image from the loaded game and firmware code. The browser
+stores it after the first frame and reuses it on later launches of the same
+title and runtime. A corrupt or stale image triggers a rebuild. Removing the
+title clears its images. Code outside the image uses the JIT fallback.
+
+Use `?buildAot=1` to enable building for server-staged titles, `?buildAot=only`
+to skip server images, or `?buildAot=0` to disable building. To measure a cold
+build without reading or replacing a stored image, use
+`?buildAot=only&aotCache=0`.
 
 ## Game packages & offline content
 
@@ -102,9 +107,10 @@ package happens to carry, for instance) is kept at its device root.
 
 **Firmware comes from the server or its own upload**: the system software
 (`os0`/`vs0`) and the font package (`sa0`, which games that draw text with
-the system fonts read), console software rather than part of any game. From
-the server it downloads on a title's first boot and is cached like
-everything else. The **Firmware** upload takes Sony's files as desktop
+the system fonts read), console software rather than part of any game. For
+server-staged titles it downloads from the server on first boot and is cached
+like everything else (uploaded package launches read their package and uploaded
+firmware without modifying the stored package). The **Firmware** upload takes Sony's files as desktop
 Vita3K does — the system software `.PUP` (`PSVUPDAT.PUP` /
 `PSP2UPDAT.PUP`, 3.74 recommended) and the font package `.PUP` — or a
 `.zip` of an installed firmware's `os0`/`vs0` and/or `sa0` folders. A
@@ -144,13 +150,13 @@ retain their last 200 messages and update in batches.
 `.github/workflows/pages.yml` builds both runtimes with
 `browser/pages/build.sh` (in the flake's dev shell) and publishes the site
 `browser/pages/assemble.sh` makes from the dist: the player as `index.html`,
-a `player-config.json` of `{"static": true}` and an empty `manifest.json`.
+a static player configuration and a manifest of the bundled title patches.
 Enable it under Settings → Pages → Source: GitHub Actions.
 
 A static site ships no game, firmware or AOT image. Visitors upload the
 firmware and then a game; the first game reloads the page into
 `?title=<id>`, and later visits open the first stored title. Uploaded games
-build their AOT image at launch. Firmware comes as Sony's `.PUP` files or
+build their AOT image on first launch. Firmware comes as Sony's `.PUP` files or
 an installed firmware's folders; games as decrypted folders, encrypted dumps
 or `.pkg` files (below).
 

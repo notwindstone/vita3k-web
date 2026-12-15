@@ -245,6 +245,27 @@ void build_and_load() {
     aot_test_supply(other.data(), other.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
     CHECK(report == "AOT metadata has the wrong magic/version");
+    header[4] = WasmJitCPU::aot_version;
+    // Keep the Wasm and code hashes intact. Only the low 20 bits select a function.
+    const auto word = [&](size_t index) {
+        uint32_t value;
+        CHECK(size_t(other.end() - header) >= (index + 1) * sizeof(value));
+        std::memcpy(&value, &header[index * sizeof(value)], sizeof(value));
+        return value;
+    };
+    const size_t pair_count_index = 4 + 3 * word(3);
+    const uint32_t pairs = word(pair_count_index);
+    CHECK(pairs > 0);
+    const uint32_t functions = word(pair_count_index + 1 + 2 * pairs);
+    const size_t first_entry = pair_count_index + 2;
+    const uint32_t flags = word(first_entry) & ~vita3k::wasmjit::kAotMaxFunctions;
+    for (uint32_t slot : {functions + 1, 0u}) {
+        const uint32_t entry = flags | slot;
+        std::memcpy(&header[first_entry * sizeof(entry)], &entry, sizeof(entry));
+        aot_test_supply(other.data(), other.size());
+        CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
+        CHECK(report == "AOT entry references out-of-range function");
+    }
     aot_test_supply(image.data(), image.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == 1);
     std::printf("%s\n", report.c_str());

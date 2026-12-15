@@ -22,10 +22,9 @@ else
   cp "$out/player.html" "$out/index.html"
 fi
 printf '{"static": true, "titles": []}\n' > "$out/player-config.json"
-printf '[]\n' > "$out/manifest.json"
 touch "$out/.nojekyll"
 for file in wasm64/vita3k_web_jit.wasm wasm64/vita3k_web_jit_mt.wasm shaders/naga.wasm decrypt/vita3k_decrypt.wasm coi_sw.js \
-    library.js vita_session.js player.html; do
+    manifest.json library.js vita_session.js player.html; do
   [[ -f "$out/$file" ]] || { echo "assemble.sh: missing $file in $dist" >&2; exit 1; }
 done
 echo "assembled $(du -sh "$out" | cut -f1) in $out"

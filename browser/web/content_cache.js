@@ -1,10 +1,9 @@
 // Game content in persistent browser storage (OPFS). A package (.zip the user
 // picks) defines its own title: its `ux0/app/<id>/` directory names the title
 // and every file it ships is stored under that title's namespace, so an
-// upload alone makes a game bootable — no server-side staging. Files the
-// package lacks (firmware above all) come from the server and are cached the
-// same way on first use. Runs on the page and in the worker; every read
-// degrades to a miss and every call reports failure with a message.
+// upload alone makes a game bootable — no server-side staging. Server files
+// used during a package launch never modify the upload. Reads default to a
+// miss on failure.
 import { listZipEntries, extractZipEntry, normalizeEntryPath, zipEntryStream } from './zip.js';
 
 export function contentCacheSupported() {
@@ -16,7 +15,7 @@ export function contentCacheSupported() {
 }
 
 const sanitize = (value) =>
-  String(value ?? '').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 64) || '_';
+  String(value ?? '').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 64).replace(/^\.{1,2}$/, '_') || '_';
 export function cacheKeyFor(title, app) {
   return `${sanitize(title)}/${sanitize(app)}`;
 }
@@ -36,27 +35,110 @@ async function openDir(create, ...parts) {
   return dir;
 }
 
-export async function cacheReadManifest(key) {
+// AOT images are disposable and shared by launches of the same title.
+// Only the runtime can decide whether an image matches the loaded guest.
+const aotRoot = 'vita3k-aot';
+const aotName = variant => `${sanitize(variant)}.aot`;
+const sha256Bytes = 32;
+
+export async function aotCacheRead(title, variant) {
+  if (!globalThis.crypto?.subtle) return null;
+  try {
+    const dir = await openDir(false, aotRoot, sanitize(title));
+    const name = aotName(variant);
+    const open = async suffix => (await dir.getFileHandle(name + suffix)).getFile();
+    const [image, sidecar] = await Promise.all([open('.wasm'), open('.sha256')]);
+    if (!image.size || sidecar.size !== sha256Bytes) return null;
+    const [bytes, digest] = await Promise.all([image.arrayBuffer(), sidecar.arrayBuffer()]);
+    return { bytes: new Uint8Array(bytes), digest: new Uint8Array(digest) };
+  } catch {
+    return null;
+  }
+}
+
+export async function aotCacheWrite(title, variant, bytes) {
+  if (!globalThis.crypto?.subtle) throw new Error('Web Crypto unavailable for AOT integrity check');
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  const dir = await openDir(true, aotRoot, sanitize(title));
+  const name = aotName(variant);
+  try {
+    await writeAotFile(dir, name + '.wasm', bytes);
+    await writeAotFile(dir, name + '.sha256', digest);
+  } catch (error) {
+    await Promise.allSettled([dir.removeEntry(name + '.wasm'), dir.removeEntry(name + '.sha256')]);
+    throw error;
+  }
+}
+
+async function writeAotFile(dir, name, bytes) {
+  const handle = await dir.getFileHandle(name, { create: true });
+  if (handle.createWritable) {
+    // close commits atomically. Bound each browser snapshot while limiting
+    // how often a write waits for the single-Worker guest to yield.
+    const stream = await handle.createWritable();
+    const chunk = 8 << 20;
+    try {
+      for (let at = 0; at < bytes.length; at += chunk)
+        await stream.write(bytes.subarray(at, at + chunk));
+      await stream.close();
+    } catch (error) {
+      await stream.abort().catch(() => {}); // May already be errored.
+      throw error;
+    }
+  } else {
+    // Some dedicated Workers only expose synchronous access handles.
+    const access = await handle.createSyncAccessHandle();
+    try {
+      access.truncate(0);
+      if (access.write(bytes) !== bytes.length) throw new Error('incomplete AOT write');
+      access.flush();
+    } finally {
+      access.close();
+    }
+  }
+}
+
+export async function aotCacheClear(title) {
+  if (!contentCacheSupported()) return;
+  try {
+    const root = await openDir(false, aotRoot);
+    await root.removeEntry(sanitize(title), { recursive: true });
+  } catch (error) {
+    if (error.name !== 'NotFoundError') throw error;
+  }
+}
+
+export async function cacheReadManifest(key, { throwOnError = false } = {}) {
   try {
     const dir = await openDir(false, ...metaParts(key));
     const handle = await dir.getFileHandle('manifest.json');
     const json = JSON.parse(await (await handle.getFile()).text());
-    if (!json || !Array.isArray(json.files)) return null;
-    if (!json.files.every((f) => typeof f?.path === 'string' && Number.isSafeInteger(f?.size))) return null;
+    if (!Array.isArray(json?.files) || !json.files.every((f) => typeof f?.path === 'string' && Number.isSafeInteger(f?.size)))
+      throw new TypeError('Invalid content manifest');
     return json;
-  } catch {
+  } catch (error) {
+    if (throwOnError && error?.name !== 'NotFoundError') throw error;
     return null;
   }
 }
 
 export async function cacheWriteManifest(key, files) {
   const dir = await openDir(true, ...metaParts(key));
-  const handle = await dir.getFileHandle('manifest.json', { create: true });
-  const writable = await handle.createWritable();
+  const previous = await dir.getFileHandle('manifest.json').catch(error => {
+    if (error.name !== 'NotFoundError') throw error;
+    return null;
+  });
+  const existed = previous && (await previous.getFile()).size > 0;
+  const handle = previous ?? await dir.getFileHandle('manifest.json', { create: true });
+  let writable;
   try {
+    writable = await handle.createWritable();
     await writable.write(JSON.stringify({ files }));
-  } finally {
     await writable.close();
+  } catch (error) {
+    await writable?.abort().catch(() => {});
+    if (!existed) await dir.removeEntry('manifest.json').catch(() => {});
+    throw error;
   }
 }
 
@@ -80,7 +162,7 @@ export async function cacheWriteFile(key, relPath, bytes) {
     await writable.write(bytes);
     await writable.close();
   } catch (error) {
-    try { await writable.close(); } catch {}
+    await writable.abort().catch(() => {});
     try { await dir.removeEntry(segments[segments.length - 1]); } catch {}
     throw error;
   }

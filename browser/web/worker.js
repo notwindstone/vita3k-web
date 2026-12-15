@@ -1,10 +1,8 @@
 // M4 worker lifecycle shell. The generated Emscripten module is loaded here.
 import { createWebStorage } from './storage.js';
-// Persistent content cache (OPFS) lives on the page: the worker asks for
-// bytes ('stage-need' -> 'stage-data') and hands downloads back for
-// storing ('stage-store'). OPFS I/O stays in one place (the page, where it
-// is proven to work) and this worker keeps zero new imports, so it loads
-// from any server generation.
+import { aotCacheRead, aotCacheWrite, contentCacheSupported } from './content_cache.js';
+// The page owns staged content. Only the coordinator Worker reads and
+// writes AOT bytes, which never need to cross the page boundary.
 let stageResponder = null;
 
 // Module directory of each memory model, relative to this Worker. The build
@@ -18,15 +16,27 @@ let module = null;
 let threaded = false;
 let lifecycle = 'starting';
 
+// Do not contend with launch for storage or stall the first presentation
+// on browsers that only offer synchronous writes. One run per Worker.
+let startAotWrites;
+let aotWrite = new Promise((resolve) => {
+  startAotWrites = () => {
+    startAotWrites = null;
+    resolve();
+  };
+});
+
 // Host hooks called from Wasm (see browser/src/vita_runtime.cpp). With
 // ASYNCIFY the run call may suspend; the final exit code therefore arrives
 // through vita3kWebOnExit instead of the call's return value.
 globalThis.vita3kWebOnExit = (code) => {
-  post({ type: 'vita-exit', exitCode: code, ok: code >= 0 });
+  startAotWrites?.();
+  aotWrite.finally(() => post({ type: 'vita-exit', exitCode: code, ok: code >= 0 }));
 };
 // The view is only valid synchronously; copy it before yielding. The data is
 // TIGHT RGBA produced in Wasm from the real sceDisplaySetFrameBuf state.
 globalThis.vita3kWebOnFrame = (generation, width, height, view) => {
+  startAotWrites?.();
   const data = new Uint8Array(view).buffer;
   post({ type: 'vita-frame', generation, width, height, pixelFormat: 'A8B8G8R8', data }, [data]);
 };
@@ -34,6 +44,7 @@ globalThis.vita3kWebOnFrame = (generation, width, height, view) => {
 // present only on read-back frames; the canvas (when attached) already shows
 // every frame.
 globalThis.vita3kWebOnGpuFrame = (generation, width, height, pixels) => {
+  startAotWrites?.();
   if (!pixels) { post({ type: 'vita-present', generation, width, height }); return; }
   const data = pixels.buffer;
   post({ type: 'vita-frame', generation, width, height, pixelFormat: 'A8B8G8R8', data }, [data]);
@@ -86,6 +97,45 @@ const transition = (state) => {
 };
 
 const workerParams = new URL(self.location.href).searchParams;
+const inlineMutex = workerParams.get('inlineMutex') !== '0';
+const mib = (bytes) => (bytes.byteLength / 1048576).toFixed(1);
+function cacheBuiltAot(title, variant, bytes) {
+  aotWrite = aotWrite.then(async () => {
+    const start = performance.now();
+    post({ type: 'log', message: '[vita3k-web] caching AOT to browser storage...' });
+    await aotCacheWrite(title, variant, bytes);
+    post({ type: 'log', message: `[vita3k-web] AOT cached to browser storage (${mib(bytes)} MiB in ${Math.round(performance.now() - start)} ms)` });
+  }).catch((error) => {
+    post({ type: 'log', message: `[vita3k-web] warning: AOT cache write failed: ${error}` });
+  });
+}
+
+async function loadCachedAot(title, variant) {
+  const cached = await aotCacheRead(title, variant);
+  if (!cached) return false;
+  const { bytes, digest } = cached;
+  const path = `${variant}.aot.wasm`;
+  post({ type: 'stage-progress', phase: 'aot-compiling', path, pathBytes: bytes.byteLength, pathSize: bytes.byteLength });
+  const start = performance.now();
+  try {
+    const [compiled, hash] = await Promise.all([WebAssembly.compile(bytes), crypto.subtle.digest('SHA-256', bytes)]);
+    const actual = new Uint8Array(hash);
+    if (!digest.every((byte, i) => byte === actual[i])) {
+      post({ type: 'log', message: '[vita3k-web] warning: cached AOT SHA-256 mismatch' });
+      return false;
+    }
+    module['vita3kAotModule'] = compiled;
+  } catch (error) {
+    // The build-at-load callback replaces the bad image on success.
+    post({ type: 'log', message: `[vita3k-web] warning: cached AOT compile failed: ${error}` });
+    return false;
+  }
+  const compileMs = Math.round(performance.now() - start);
+  post({ type: 'log', message: `[vita3k-web] AOT loaded from browser storage (${mib(bytes)} MiB, compiled in ${compileMs} ms)` });
+  post({ type: 'aot-compiled', path, bytes: bytes.byteLength, downloadMs: 0, compileMs, source: 'storage' });
+  return true;
+}
+
 function logRuntime(aot) {
   const scale = Number.parseInt(workerParams.get('scale'), 10);
   const raw = workerParams.get('maxInFlight');
@@ -160,7 +210,7 @@ try {
         printErr: (message) => post({ type: 'log', message }),
         // Matched diagnostic baseline; the native option also disables the
         // kernel table/bookkeeping, not just generated probes.
-        VITA3K_JIT_INLINE_MUTEX: workerParams.get('inlineMutex') === '0' ? '0' : '1',
+        VITA3K_JIT_INLINE_MUTEX: inlineMutex ? '1' : '0',
         // Chained-usage LRU stamping: '1' records per-slot usage from the
         // in-Wasm dispatcher for the region-cache eviction policy.
         VITA3K_WASMJIT_STAMP_LRU: workerParams.get('stampLru') === '1' ? '1' : '0',
@@ -223,7 +273,7 @@ try {
   }
   transition('ready');
   post({ type: 'ready', diagnostics: { module: moduleName, backend: jit ? 'jit' : 'interpreter',
-    memoryRequested: memoryParam, memoryFallback, threaded, inlineMutex: jit && !threaded && workerParams.get('inlineMutex') !== '0',
+    memoryRequested: memoryParam, memoryFallback, threaded, inlineMutex: jit && !threaded && inlineMutex,
     memoryModel: module['vita3kMemoryModel'], hostPointerBits: module['vita3kHostPointerBits'], wasm: true, worker: true } });
 } catch (error) {
   lifecycle = 'error';
@@ -439,10 +489,8 @@ self.onmessage = async ({ data }) => {
       const list = Array.isArray(data.files) ? data.files : [];
       const sizeOf = (entry) => (Number.isSafeInteger(entry?.size) && entry.size >= 0 ? entry.size : 0);
       const totalBytes = list.reduce((sum, entry) => sum + sizeOf(entry), 0);
-      // Persistent content cache: the page owns OPFS (upload fills it and
-      // it mirrors each boot's manifest). The worker asks per file
-      // ('stage-need' -> 'stage-data') and hands downloads back for storing
-      // ('stage-store'), so this side needs no storage imports at all.
+      // The page owns package manifests. It answers stage-need with
+      // stage-data and mirrors downloads on stage-store.
       const useContentCache = data.useContentCache === true;
       let files = 0, bytes = 0, cachedFiles = 0, cachedBytes = 0;
       let lastReport = 0;
@@ -485,7 +533,7 @@ self.onmessage = async ({ data }) => {
             (received) => report(path, sizeOf(entry), received, false, 'network'));
           if (Number.isSafeInteger(entry.size) && entry.size >= 0 && payload.byteLength !== entry.size)
             throw new Error(`staged size mismatch for ${path}: ${payload.byteLength} != ${entry.size}`);
-          if (useContentCache) {
+          if (data.storeContentCache === true) {
             const copy = payload.slice();
             post({ type: 'stage-store', path, bytes: copy.buffer }, [copy.buffer]);
           }
@@ -547,11 +595,19 @@ self.onmessage = async ({ data }) => {
       const candidate = threaded ? data.aotMtUrl : data.aotUrl;
       const buildOnly = workerParams.get('buildAot') === 'only';
       const aotUrl = buildOnly ? null : candidate;
+      const buildAtLoad = module.VITA3K_AOT_BUILD_AT_LOAD === '1';
+      let fromStorage = false;
+      if (!aotUrl && buildAtLoad && data.title && workerParams.get('aotCache') !== '0' && contentCacheSupported()) {
+        const variant = threaded ? 'mt' : `${module['vita3kMemoryModel']}${inlineMutex ? '' : '-noinline'}`;
+        if (module.vita3kNullGpu) startAotWrites?.();
+        module['vita3kOnAotBuilt'] = cacheBuiltAot.bind(null, data.title, variant);
+        fromStorage = await loadCachedAot(data.title, variant);
+      }
       if (buildOnly && candidate)
-        post({ type: 'log', message: '[vita3k-web] buildAot=only: skipping AOT download, building on this device' });
-      else if (!buildOnly && threaded && data.aotUrl && !candidate)
-        post({ type: 'log', message: `[vita3k-web] no threaded AOT image for this title; ${module.VITA3K_AOT_BUILD_AT_LOAD === '1' ? 'building AOT on this device' : 'using the lazy JIT'}` });
-      logRuntime(aotUrl ? 'download' : module.VITA3K_AOT_BUILD_AT_LOAD === '1' ? 'build-at-load' : 'off');
+        post({ type: 'log', message: '[vita3k-web] buildAot=only: skipping AOT download' });
+      else if (!buildOnly && !fromStorage && threaded && data.aotUrl && !candidate)
+        post({ type: 'log', message: `[vita3k-web] no threaded AOT image for this title; ${buildAtLoad ? 'building AOT on this device' : 'using the lazy JIT'}` });
+      logRuntime(aotUrl ? 'download' : fromStorage ? 'storage' : buildAtLoad ? 'build-at-load' : 'off');
       if (aotUrl) {
         const started = performance.now();
         // Buffer with progress instead of compileStreaming: the download
@@ -610,6 +666,8 @@ self.onmessage = async ({ data }) => {
   case 'shutdown':
     if (module?._vita3k_web_shutdown) module._vita3k_web_shutdown();
     transition('stopped');
+    startAotWrites?.();
+    await aotWrite;
     self.close();
     break;
   default:

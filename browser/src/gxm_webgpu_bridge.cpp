@@ -669,6 +669,7 @@ void abort_gxm_waits(EmuEnvState &env) {
     {
         const std::lock_guard lock(env.display.mutex);
         env.display.abort.store(true);
+        env.display.fast_vblank_cv.notify_all();
         woken.reserve(env.display.vblank_wait_infos.size());
         for (auto &info : env.display.vblank_wait_infos)
             woken.push_back(std::move(info.target_thread));

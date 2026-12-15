@@ -62,7 +62,7 @@ static int SDLCALL thread_function(void *data) {
     assert(data != nullptr);
     const ThreadParams params = *static_cast<const ThreadParams *>(data);
     SDL_SignalSemaphore(params.host_may_destroy_params);
-    const ThreadStatePtr thread = params.kernel->get_thread(params.thid);
+    ThreadStatePtr thread = params.kernel->get_thread(params.thid);
 #ifdef TRACY_ENABLE
     if (!thread->name.empty()) {
         tracy::SetThreadName(thread->name.c_str());
@@ -80,6 +80,11 @@ static int SDLCALL thread_function(void *data) {
         std::lock_guard<std::mutex> lock(params.kernel->mutex);
         params.kernel->threads.erase(thread->id);
         params.kernel->corenum_allocator.free_corenum(get_processor_id(*thread->cpu));
+#ifdef VITA3K_WEB_THREADS
+        // A module loader waiting for removal must be the last owner of
+        // its temporary thread before it allocates the next module.
+        thread.reset();
+#endif
         params.kernel->thread_deleted_cond.notify_all();
     }
 

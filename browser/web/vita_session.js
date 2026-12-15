@@ -11,17 +11,13 @@
 import * as cache from './content_cache.js';
 import { createPadState } from './pad_input.js';
 
-const sanitizeSegment = (value) => String(value ?? '').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 64) || '_';
-const storageSupported = () => {
-  try { return typeof navigator !== 'undefined' && typeof navigator.storage?.getDirectory === 'function'; } catch { return false; }
-};
 const mib = (bytes) => (bytes / 1048576).toFixed(1);
 // The site's files (worker.js, player-config.json, stage/…) sit next to this
 // module, wherever the page that loads it lives.
 const siteUrl = (path) => new URL(path, import.meta.url).href;
 
 // Worker options a session passes through from its settings (worker.js).
-const diagnosticOptions = ['gxmTrace', 'gxmTraceLines', 'nullGpu'];
+const diagnosticOptions = ['aotCache', 'gxmTrace', 'gxmTraceLines', 'nullGpu'];
 export const WORKER_OPTIONS = ['fpsHack', 'scale', 'surfaceSync', 'maxInFlight', 'cores', 'hleProfile', 'gles',
   'readback', 'stampLru', 'writeObserver', 'regionCache', 'textureVerify', 'threads', 'asyncScene', 'hleIntrinsics', 'strictImports',
   ...diagnosticOptions];
@@ -41,7 +37,7 @@ export async function resolveTarget({ title = '', app = '', source = null } = {}
   let config = await response.json();
   if (config.static) {
     let stored = [];
-    try { stored = storageSupported() ? await cache.listCachedTitles() : []; } catch {}
+    try { stored = cache.contentCacheSupported() ? await cache.listCachedTitles() : []; } catch {}
     const chosen = title || stored[0]?.title || '';
     config = { ...config, title: chosen, app: app || chosen, staged: false, aot: false, aotUrl: null, aotMtUrl: null, titles: [] };
   }
@@ -76,6 +72,79 @@ export async function webgpuAdapterProblem() {
   }
 }
 
+// A page can dispose its session and reopen the same title before OPFS
+// closes the old session's files. Stop stays synchronous; the next read waits.
+const stageSettleByKey = new Map();
+function trackStage(key, pending) {
+  const settled = Promise.all([stageSettleByKey.get(key), pending]).then(() => {
+    if (stageSettleByKey.get(key) === settled) stageSettleByKey.delete(key);
+  });
+  stageSettleByKey.set(key, settled);
+}
+
+// The page owns this launch's OPFS writes. A download can finish staging
+// long before it commits, and a lazy server file never arrives here at all.
+function createStageCache(key, previous, needed, stageKeys, log, allowWrite) {
+  const index = cache.cacheIndexFor(previous, needed);
+  const entries = new Map(needed.map(file => [file.path, file]));
+  const valid = previous.filter(file => index.has(file.path) && !stageKeys.has(file.path));
+  for (const path of stageKeys.keys()) index.set(path, entries.get(path).size);
+  // Only a successful read confirms a manifest hit. In particular, lazy
+  // files from older manifests may have no corresponding file on disk.
+  const storedFiles = new Map();
+  const writes = new Set();
+  let writable = allowWrite;
+  const manifestError = error => log(`[vita3k-web] content manifest write failed: ${error}`);
+
+  // Revoke old versions before overwriting their bytes, even if staging
+  // stops early or the final manifest runs out of quota. Reads needn't wait.
+  const ready = !allowWrite || valid.length === previous.length ? Promise.resolve()
+    : cache.cacheWriteManifest(key, valid).catch(error => {
+      writable = false;
+      manifestError(error);
+    });
+
+  async function read(path, size) {
+    if (index.get(path) !== size || !Number.isSafeInteger(size) || size < 0) return null;
+    const bytes = await cache.cacheReadFile(stageKeys.get(path) ?? key, path);
+    if (bytes?.byteLength !== size) return null;
+    if (!stageKeys.has(path)) storedFiles.set(path, entries.get(path));
+    return bytes;
+  }
+
+  async function store(path, bytes) {
+    const file = entries.get(path);
+    if (!writable || !file || stageKeys.has(path) || !(bytes instanceof ArrayBuffer) || bytes.byteLength !== file.size) return;
+    storedFiles.delete(path);
+    const write = ready.then(async () => {
+      if (!writable) return;
+      await cache.cacheWriteFile(key, path, new Uint8Array(bytes));
+      storedFiles.set(path, file);
+    }).catch(error => {
+      writable = false;
+      log(`[vita3k-web] content cache write failed for ${path}: ${error}`);
+    });
+    writes.add(write);
+    await write;
+    writes.delete(write);
+  }
+
+  async function commit(isCurrent) {
+    if (!allowWrite) return;
+    await Promise.allSettled([ready, ...writes]);
+    if (!isCurrent()) return;
+    if (storedFiles.size === valid.length && valid.every(file => storedFiles.has(file.path))) return;
+    const files = needed.map(file => storedFiles.get(file.path)).filter(Boolean);
+    await cache.cacheWriteManifest(key, files).catch(manifestError);
+  }
+
+  function cancel() {
+    writable = false;
+    return Promise.allSettled([ready, ...writes]);
+  }
+  return { key, index, read, store, commit, cancel };
+}
+
 // settings: { memory: 'auto' | 'w64' | 'w32',
 //   buildAot, present: 'canvas' | 'readback', fastVblank, patches,
 //   inlineMutex, and any of WORKER_OPTIONS } (strings or numbers).
@@ -96,11 +165,11 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
   const memory = ['w64', 'w32'].includes(settings.memory) ? settings.memory : 'auto';
   const presentToCanvas = settings.present !== 'readback';
 
-  let worker = null, running = false, target = null, cacheKey = '';
+  let worker = null, running = false, target = null;
   let frames = 0, gpuFrames = 0, pixelFrames = 0, firstFrameAt = 0, startedAt = 0, launchStartedAt = 0;
   let lastPresentAt = 0, presentedOnce = false, watchdogWarned = false;
   let fps = 0, fpsSince = 0, fpsFrames = 0;
-  let stageCacheActive = false, stageNeeded = null, stageCacheIndex = null, stageKeys = new Map();
+  let stageCache = null;
   let stageTotals = { files: 0, bytes: 0 };
   const stageSources = { storage: 0, downloaded: 0 };
   let saveChain = Promise.resolve();
@@ -234,6 +303,10 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
   function stop(reason = 'Stopped') {
     pad.clear();
     worker?.terminate(); worker = null;
+    if (stageCache) {
+      trackStage(stageCache.key, stageCache.cancel());
+      stageCache = null;
+    }
     const wasRunning = running;
     running = false;
     for (const source of audioSources) { try { source.stop(); } catch {} source.disconnect(); }
@@ -259,16 +332,6 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
     startedAt = launchStartedAt = performance.now();
     stageTotals = { files: 0, bytes: 0 };
     Object.assign(audio, { chunks: 0, bytes: 0, peak: 0, logged: false });
-    // Storage: an uploaded package at <title>/<app>, the server's copy of a
-    // staged title at <title>/<app>.server (one stored before that split
-    // stays in use at the package key).
-    const packageKey = `${sanitizeSegment(target.title)}/${sanitizeSegment(target.app)}`;
-    cacheKey = packageKey;
-    if (target.fromServer && storageSupported()) {
-      const serverKey = packageKey + cache.SERVER_SUFFIX;
-      cacheKey = (await cache.cacheReadManifest(serverKey)) || !cache.isServerManifest(await cache.cacheReadManifest(packageKey))
-        ? serverKey : packageKey;
-    }
     launch('Loading the WebAssembly runtime…', `${backend === 'jit' ? 'JIT' : 'interpreter'} backend`, undefined);
     status('loading module…');
     const problem = webgpuProblem();
@@ -327,18 +390,39 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
         const appPrefix = `ux0/app/${target.app}/`;
         // A package boot of a server-staged title takes firmware and patches
         // from the server, not its copy of the game.
+        const patches = settings.patches !== '0' && settings.patches !== false;
         const serverFiles = (await response.json())
-          .filter((file) => settings.patches !== '0' && settings.patches !== false || !file.path.startsWith('patch/'))
+          .filter((file) => !file.path.startsWith('patch/') || (patches && file.path === `patch/${target.title}.txt`))
           .filter((file) => target.fromServer || !(file.path.startsWith(appPrefix) || file.path.startsWith('ux0/user/')));
         if (worker !== current) return;
-        const storage = storageSupported();
-        const storedManifest = storage ? await cache.cacheReadManifest(cacheKey) : null;
+        const storage = cache.contentCacheSupported();
+        const packageKey = cache.cacheKeyFor(target.title, target.app);
+        let cacheKey = target.fromServer ? packageKey + cache.SERVER_SUFFIX : packageKey;
+        let storedManifest = null, stageWritable = true;
+        if (storage) {
+          await Promise.all([stageSettleByKey.get(packageKey), stageSettleByKey.get(packageKey + cache.SERVER_SUFFIX)]);
+          if (worker !== current) return;
+          try {
+            storedManifest = await cache.cacheReadManifest(cacheKey, { throwOnError: true });
+            // Older server copies predate the separate .server key.
+            if (target.fromServer && !storedManifest) {
+              const legacy = await cache.cacheReadManifest(packageKey, { throwOnError: true });
+              if (cache.isServerManifest(legacy)) {
+                cacheKey = packageKey;
+                storedManifest = legacy;
+              }
+            }
+          } catch (error) {
+            log(`[vita3k-web] content manifest read failed; disabling content cache writes: ${error}`);
+            stageWritable = false;
+          }
+        }
         const serverPaths = new Set(serverFiles.map((file) => file.path));
         // When the server stages this title's app directory, that directory
         // is the server's: a stored copy adds nothing to it.
         const serverHasApp = serverFiles.some((file) => file.path.startsWith(appPrefix));
         const storedOnly = target.fromServer ? [] : (storedManifest?.files ?? []).filter((file) => !serverPaths.has(file.path)
-          && !(serverHasApp && file.path.startsWith(appPrefix)));
+          && !file.path.startsWith('patch/') && !(serverHasApp && file.path.startsWith(appPrefix)));
         // Firmware uploaded on its own fills what neither the server nor the
         // package has, read from its shared key. A title manifest written
         // before that was fixed also lists the firmware files it borrowed:
@@ -348,20 +432,21 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
         const ownFiles = storedOnly.filter((file) => firmwareSizes.get(file.path) !== file.size);
         const known = new Set([...serverPaths, ...ownFiles.map((file) => file.path)]);
         const firmwareOnly = firmwareFiles.filter((file) => !known.has(file.path));
-        stageKeys = new Map(firmwareOnly.map((file) => [file.path, cache.FIRMWARE_KEY]));
+        if (worker !== current) return;
+        const stageKeys = new Map(firmwareOnly.map((file) => [file.path, cache.FIRMWARE_KEY]));
         const staged = [...serverFiles, ...ownFiles, ...firmwareOnly];
         if (!staged.some((file) => file.path.startsWith('os0/')))
           notice('No firmware: import it (Sony\'s system software .PUP) first.');
         if (!staged.length) notice(`No content for ${target.title}: import its package first.`);
         stageTotals = { files: staged.length, bytes: staged.reduce((sum, file) => sum + (file.size || 0), 0) };
-        stageNeeded = staged.map((file) => ({ path: file.path, size: file.size,
+        const stageNeeded = staged.map((file) => ({ path: file.path, size: file.size,
           ...(Number.isSafeInteger(file.version) ? { version: file.version } : {}) }));
-        stageCacheActive = storage;
-        stageCacheIndex = stageCacheActive ? cache.cacheIndexFor(storedManifest?.files, stageNeeded) : null;
-        if (stageCacheIndex) for (const [path, size] of cache.cacheIndexFor(firmwareOnly, stageNeeded)) stageCacheIndex.set(path, size);
+        const allowWrite = Boolean(target.fromServer) && stageWritable;
+        stageCache = storage ? createStageCache(cacheKey, storedManifest?.files ?? [], stageNeeded, stageKeys, log, allowWrite) : null;
+        const stageCacheIndex = stageCache?.index;
         log(`[vita3k-web] ${staged.length} files to stage (${ownFiles.length} from the package, ${firmwareOnly.length} firmware, ` +
           `${stageCacheIndex?.size ?? 0} in storage)`);
-        emit('cache', stageCacheActive ? `${stageCacheIndex.size} of ${stageNeeded.length} files in storage`
+        emit('cache', storage ? `${stageCacheIndex.size} of ${stageNeeded.length} files in storage`
           + (ownFiles.length ? `, ${ownFiles.length} package-only` : '') : 'unsupported');
         stageSources.storage = 0; stageSources.downloaded = 0;
         const toFetch = stageTotals.files - (stageCacheIndex?.size ?? 0);
@@ -369,7 +454,9 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
         launch('Staging game files…', `${toFetch} of ${stageTotals.files} files to download` +
           (toFetch ? ` (${mib(fetchBytes)} MiB); ${stageCacheIndex?.size ?? 0} from storage` : ''), stageTotals.bytes ? 0 : undefined);
         worker.postMessage({ type: 'stage-files', root: '/vita', useContentCache: (stageCacheIndex?.size ?? 0) > 0,
-          files: staged.map((file) => ({ ...file, url: serverPaths.has(file.path) ? siteUrl(`./stage/${file.path}`) : null })) });
+          storeContentCache: storage && allowWrite,
+          files: staged.map((file) => ({ ...file, url: serverPaths.has(file.path)
+            ? siteUrl(`./stage/${file.path}` + (Number.isSafeInteger(file.version) ? `?v=${file.version}` : '')) : null })) });
         break;
       }
       case 'stage-progress': {
@@ -406,40 +493,33 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
       case 'stage-need': {
         // Storage read-through for the worker's staging loop: a miss answers
         // null and the worker downloads instead.
-        let bytes = null;
-        if (stageCacheActive && stageCacheIndex?.get(data.path) === data.size
-            && Number.isSafeInteger(data.size) && data.size >= 0 && typeof data.path === 'string') {
-          try {
-            const hit = await cache.cacheReadFile(stageKeys.get(data.path) ?? cacheKey, data.path);
-            if (hit && hit.byteLength === data.size) bytes = hit;
-          } catch { bytes = null; }
-        }
+        const bytes = await stageCache.read(data.path, data.size);
         if (worker !== current) return;
         worker.postMessage({ type: 'stage-data', path: data.path, bytes: bytes ? bytes.buffer : null }, bytes ? [bytes.buffer] : []);
         break;
       }
       case 'stage-store':
-        if (stageCacheActive && typeof data.path === 'string' && data.bytes instanceof ArrayBuffer) {
-          try { await cache.cacheWriteFile(cacheKey, data.path, new Uint8Array(data.bytes)); } catch {
-            stageCacheActive = false;
-            log('[vita3k-web] content cache write failed; continuing without cache');
-          }
-        }
+        await stageCache.store(data.path, data.bytes);
         break;
       case 'aot-compiled':
         launch('Launching the game…', `${mib(data.bytes || 0)} MiB AOT ready` +
-          ` (download ${(data.downloadMs / 1000).toFixed(1)}s, compile ${(data.compileMs / 1000).toFixed(1)}s) · ${elapsed()}`, 1);
+          (data.source === 'storage' ? ' (from storage' : ` (download ${(data.downloadMs / 1000).toFixed(1)}s`) +
+          `, compile ${(data.compileMs / 1000).toFixed(1)}s) · ${elapsed()}`, 1);
         break;
       case 'staged': {
         status('running');
         launch('Launching the game…', `${data.files} files` + (data.cachedFiles ? ` (${data.cachedFiles} from storage)` : '') +
           ` · ${mib(data.bytes)} MiB staged · ${elapsed()}`, 1);
-        // What this title's key holds: not the firmware read from its own key.
-        if (stageCacheActive && stageNeeded)
-          cache.cacheWriteManifest(cacheKey, stageNeeded.filter((file) => !stageKeys.has(file.path))).catch(() => {});
+        // The worker can finish staging before OPFS commits its downloads.
+        // Only the manifest has to wait for them. Firmware has its own key.
+        if (stageCache) {
+          trackStage(stageCache.key, stageCache.commit(() => worker === current).then(() => {
+            if (worker === current) stageCache = null;
+          }));
+        }
         log(`staged ${data.files} files (${mib(data.bytes)} MiB) — launching`);
         // Saves this browser kept for the title replace the staged ones.
-        const saves = storageSupported() ? await cache.readSaves(target.title).catch(() => []) : [];
+        const saves = cache.contentCacheSupported() ? await cache.readSaves(target.title).catch(() => []) : [];
         if (worker !== current) return;
         if (saves.length) log(`restoring ${saves.length} saved file(s) from this browser`);
         worker.postMessage({ type: 'run-app', vitaFs: data.root, title: target.title, app: target.app,
@@ -470,7 +550,7 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
         // The game saved: keep the files in this browser, one batch after another.
         const batch = data;
         saveChain = saveChain.then(async () => {
-          if (!storageSupported()) { log('saves: no persistent storage in this browser; the save lasts until reload'); return; }
+          if (!cache.contentCacheSupported()) { log('saves: no persistent storage in this browser; the save lasts until reload'); return; }
           try {
             for (const file of batch.files) await cache.writeSave(batch.title, file.path, new Uint8Array(file.bytes));
             for (const path of batch.removed) await cache.removeSave(batch.title, path);
@@ -515,7 +595,7 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
       case 'log':
         log(data.message);
         // A rejected AOT image otherwise fails silently onto the JIT.
-        if (typeof data.message === 'string' && data.message.includes('AOT REJECTED'))
+        if (buildAot !== '1' && buildAot !== 'only' && typeof data.message === 'string' && data.message.includes('AOT REJECTED'))
           notice(`AOT module rejected (${data.message.replace(/^.*AOT REJECTED:\s*/, '')}). Running on the JIT fallback.`);
         if (!missingNoticed && typeof data.message === 'string' && data.message.startsWith('[vita3k-web] missing function ')) {
           missingNoticed = true;

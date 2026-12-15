@@ -2673,22 +2673,29 @@ int WasmJitCPU::load_aot(MemState &mem, std::string &report) {
         report = "truncated AOT entry table";
         return -1;
     }
+    uint32_t max_slot = 0;
     for (uint32_t i = 0; i < pairs; ++i) {
-        uint32_t pc = 0, slot = 0;
-        if (!word(pc) || !word(slot)) {
+        uint32_t pc = 0, entry = 0;
+        if (!word(pc) || !word(entry)) {
             report = "truncated AOT entry table";
             return -1;
         }
+        const uint32_t slot = entry & vita3k::wasmjit::kAotMaxFunctions;
+        if (!slot) {
+            report = "AOT entry references out-of-range function";
+            return -1;
+        }
+        max_slot = std::max(max_slot, slot);
         bool placed = false;
         for (size_t k = 0; k < runtime.ranges.size(); ++k) {
             const uint32_t offset = pc - runtime.ranges[k].base;
             if (offset < runtime.ranges[k].size && !(offset & 1)) {
-                runtime.lut[runtime.offsets[k] + offset / 2] = slot;
+                runtime.lut[runtime.offsets[k] + offset / 2] = entry;
                 placed = true;
                 break;
             }
         }
-        if (!placed || !slot) {
+        if (!placed) {
             report = "AOT entry outside its code ranges";
             return -1;
         }
@@ -2696,6 +2703,10 @@ int WasmJitCPU::load_aot(MemState &mem, std::string &report) {
     uint32_t function_count = 0;
     if (!word(function_count) || function_count > vita3k::wasmjit::kAotMaxFunctions) {
         report = "truncated AOT function table";
+        return -1;
+    }
+    if (max_slot > function_count) {
+        report = "AOT entry references out-of-range function";
         return -1;
     }
     runtime.spans.resize(function_count);

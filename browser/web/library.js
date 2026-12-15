@@ -7,16 +7,8 @@ import { createZip, listZipEntries, extractZipEntry } from './zip.js';
 
 export const FIRMWARE_KEY = cache.FIRMWARE_KEY;
 
-export function storageSupported() {
-  try {
-    return typeof navigator !== 'undefined' && typeof navigator.storage?.getDirectory === 'function';
-  } catch {
-    return false;
-  }
-}
-
-const sanitizeSegment = (value) => String(value ?? '').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 64) || '_';
-export const packageKeyFor = (title, app = title) => `${sanitizeSegment(title)}/${sanitizeSegment(app)}`;
+export const storageSupported = cache.contentCacheSupported;
+export const packageKeyFor = (title, app = title) => cache.cacheKeyFor(title, app);
 
 // Uploaded games: [{ title, app, files, bytes }].
 export async function listPackages() {
@@ -48,6 +40,9 @@ export async function removeTitle(title, app = title, { withSaves = false } = {}
   await cache.cacheClear(packageKeyFor(title, app));
   await cache.cacheClear(packageKeyFor(title, app) + cache.SERVER_SUFFIX);
   if (withSaves) await cache.clearSaves(title);
+  try { await cache.aotCacheClear(title); } catch (error) {
+    console.warn(`[vita3k-web] could not remove cached AOT for ${title}: ${error}`);
+  }
 }
 
 // The firmware this browser holds: { files, bytes, system, fonts }.

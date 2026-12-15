@@ -16,6 +16,8 @@
 // (comma-separated: .PUPs or zips, uploaded in order); a .pkg game reads its
 // zRIF from PAGES_ZRIF (the string, or a file holding it). PAGES_PROFILE=<dir> uses an on-disk browser
 // profile: storage of a default context lives in memory (large games).
+// PAGES_AOT_CACHE=1 checks cold, warm, stale and corrupt images on the same
+// origin. Firmware is optional in this mode for self-contained games.
 // After the first boot the page reloads and boots again from storage;
 // PAGES_RELOAD_PLAYER=<player.js> replaces the site's player before that
 // reload (a site update between two visits).
@@ -27,7 +29,8 @@ import { extname, join, resolve } from 'node:path';
 
 const site = resolve(process.env.PAGES_DIR || 'build/pages');
 const firmwareZip = process.env.PAGES_FIRMWARE_ZIP, gameZip = process.env.PAGES_GAME_ZIP;
-if (!firmwareZip || !gameZip) throw new Error('set PAGES_FIRMWARE_ZIP and PAGES_GAME_ZIP');
+const checkAot = process.env.PAGES_AOT_CACHE === '1';
+if ((!firmwareZip && !checkAot) || !gameZip) throw new Error('set PAGES_FIRMWARE_ZIP and PAGES_GAME_ZIP');
 const prefix = '/vita3k-web/';
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css',
   '.json': 'application/json', '.wasm': 'application/wasm' };
@@ -64,13 +67,32 @@ try {
   if (process.env.PAGES_LOG) {
     writeFileSync(process.env.PAGES_LOG, '');
     page.on('console', (message) => appendFileSync(process.env.PAGES_LOG, message.text() + '\n'));
+  }
+  if (checkAot || process.env.PAGES_LOG) {
     // Worker log lines reach the page as messages, not console output.
     await page.context().addInitScript(() => {
       const NativeWorker = Worker;
       window.Worker = class extends NativeWorker {
         constructor(...args) {
           super(...args);
-          this.addEventListener('message', ({ data }) => { if (data?.type === 'log') console.log(String(data.message ?? data.text ?? '')); });
+          const started = performance.now();
+          const probe = window.bootProbe = { log: [], frames: 0 };
+          this.addEventListener('message', ({ data }) => {
+            if (data.type === 'log') {
+              const line = String(data.message ?? data.text ?? '');
+              console.log(line);
+              if (/AOT|patches for|threaded=|adapter:/.test(line)) probe.log.push(line);
+              if (line.includes('caching AOT to browser storage')) probe.framesAtWriteStart ??= probe.frames;
+            }
+            if (data.type === 'ready') probe.runtime = data.diagnostics;
+            if (data.type === 'staged') probe.staged = performance.now() - started;
+            if (data.type === 'aot-compiled') probe.compiled = data;
+            if (data.type === 'vita-frame' || data.type === 'vita-present') {
+              probe.last = performance.now() - started;
+              probe.first ??= probe.last;
+              ++probe.frames;
+            }
+          });
         }
       };
     });
@@ -85,7 +107,7 @@ try {
   await page.waitForFunction(() => /Upload the firmware/.test(document.querySelector('#warning')?.textContent ?? '')
     || /Upload the firmware/.test(document.body.innerText));
 
-  for (const firmware of firmwareZip.split(',')) {
+  for (const firmware of firmwareZip?.split(',') ?? []) {
     await page.locator('#firmware-file').setInputFiles(firmware);
     await page.waitForFunction(() => !document.querySelector('#upload-firmware').disabled, null, { timeout: 300000 });
     assert.match(await page.locator('#firmware-state').textContent(), /^stored/, `${firmware}: ${await page.evaluate(() => document.body.innerText.match(/Upload failed[^\n]*/)?.[0])}`);
@@ -117,7 +139,7 @@ try {
     console.log('saves:', await page.evaluate(() => /Restored \d+ save file\(s\)/.exec(document.body.innerText)?.[0]));
   }
 
-  const boot = async (label) => {
+  const boot = async (label, builds = false) => {
     await page.locator('#run').click();
     let frames = 0;
     while (Date.now() < deadline) {
@@ -129,17 +151,93 @@ try {
     }
     console.log(`${label}:`, await page.locator('#status').textContent(), '| stats:', await page.locator('#stats').textContent());
     assert.ok(frames >= wantFrames, `${label}: only ${frames} frames presented\n${await logTail(page)}`);
+    if (checkAot) {
+      if (builds) await page.waitForFunction(() => window.bootProbe.log.some(line => line.includes('AOT cached to browser storage')));
+      const probe = await page.evaluate(() => window.bootProbe);
+      const log = probe.log.join('\n');
+      console.log(label, JSON.stringify(probe));
+      assert.match(log, /AOT on:/);
+      if (builds) assert.ok(probe.framesAtWriteStart > 0, 'AOT write must start after the first frame');
+      else assert.equal(probe.framesAtWriteStart, undefined);
+      if (['PCSB00336', 'PCSE00268'].includes(title) && new URL(page.url()).searchParams.get('patches') !== '0') {
+        assert.equal(await page.locator('#game-title').textContent(), 'Limbo');
+        assert.ok(log.includes(`patches for ${title}: 2 applied`));
+      }
+      assert.equal(log.includes('building at load'), builds);
+      assert.equal(log.includes('AOT build ok'), builds);
+      if (!builds) {
+        assert.match(log, /AOT loaded from browser storage/);
+        assert.equal(probe.compiled.source, 'storage');
+        assert.equal(probe.compiled.downloadMs, 0);
+      }
+      if (new URL(page.url()).searchParams.get('threads') === '1') assert.equal(probe.runtime.threaded, true);
+      if (label === 'stale') assert.match(log, /AOT REJECTED: .*magic\/version/);
+      if (label === 'corrupt') assert.match(log, /cached AOT compile failed/);
+      if (label === 'bit flip') {
+        assert.match(log, /cached AOT SHA-256 mismatch/);
+        assert.doesNotMatch(log, /AOT loaded from browser storage|AOT REJECTED/);
+      }
+    }
     return frames;
   };
-  await boot('first boot');
+  await boot('first boot', true);
   // Everything comes from storage the second time: a reload must boot again.
   await page.locator('#stop').click();
   if (process.env.PAGES_RELOAD_PLAYER) copyFileSync(process.env.PAGES_RELOAD_PLAYER, join(site, 'player.js'));
   await page.reload();
   await page.waitForFunction(() => self.crossOriginIsolated && !document.querySelector('#run').disabled);
   const frames = await boot('after a reload');
+  if (checkAot) {
+    for (const defect of ['stale', 'corrupt', 'bit flip']) {
+      await page.locator('#stop').click();
+      await page.evaluate(async ({ title, defect }) => {
+        const { aotCacheWrite } = await import('./content_cache.js');
+        const { threaded, memoryModel, inlineMutex } = window.bootProbe.runtime;
+        const variant = threaded ? 'mt' : memoryModel + (inlineMutex ? '' : '-noinline');
+        if (defect === 'bit flip') {
+          let dir = await navigator.storage.getDirectory();
+          for (const part of ['vita3k-aot', title]) dir = await dir.getDirectoryHandle(part);
+          const handle = await dir.getFileHandle(`${variant}.aot.wasm`);
+          const bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
+          // The last metadata word is a function's exclusive end PC. Its low
+          // bit leaves the guest hashes, slot bounds and Wasm code intact.
+          bytes[bytes.length - 4] ^= 1;
+          if (!WebAssembly.validate(bytes)) throw new Error('bit flip broke the Wasm module');
+          const stream = await handle.createWritable();
+          await stream.write(bytes);
+          await stream.close();
+          return;
+        }
+        // A valid module with a vita3k.aot section carrying invalid magic
+        // and version reaches the native verifier. Truncation fails earlier.
+        const bad = defect === 'stale'
+          ? Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0, 19, 10, ...new TextEncoder().encode('vita3k.aot'), 0, 0, 0, 0, 0, 0, 0, 0)
+          : Uint8Array.of(0, 97, 115, 109);
+        await aotCacheWrite(title, variant, bad);
+      }, { title, defect });
+      await page.reload();
+      await boot(defect, true);
+      await page.locator('#stop').click();
+      await page.reload();
+      await boot(`healed ${defect}`);
+    }
+    if (!await page.evaluate(() => window.bootProbe.runtime.threaded)) {
+      const original = page.url();
+      const alternate = new URL(original);
+      alternate.searchParams.set('inlineMutex', alternate.searchParams.get('inlineMutex') === '0' ? '1' : '0');
+      await page.locator('#stop').click();
+      await page.goto(alternate.href);
+      await boot('switched inlineMutex', true);
+      await page.locator('#stop').click();
+      await page.reload();
+      await boot('reloaded inlineMutex');
+      await page.locator('#stop').click();
+      await page.goto(original);
+      await boot('original inlineMutex');
+    }
+  }
   assert.deepEqual(errors, []);
-  console.log(`PASS: static site under ${prefix}, isolated by its service worker, firmware and ${title} uploaded, ${frames} frames.`);
+  console.log(`PASS: static site under ${prefix}, isolated by its service worker, ${title} uploaded, ${frames} frames.`);
 } catch (error) {
   if (page) console.error(await logTail(page), '\npage errors:', errors);
   throw error;

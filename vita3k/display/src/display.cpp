@@ -131,6 +131,19 @@ static void vblank_sync_thread(EmuEnvState &emuenv) {
     DisplayState &display = emuenv.display;
 
 #ifdef __EMSCRIPTEN__
+    if (display.fast_vblank) {
+        while (true) {
+            std::unique_lock lock(display.mutex);
+            display.fast_vblank_cv.wait(lock, [&] {
+                return display.abort.load() || !display.vblank_wait_infos.empty();
+            });
+            if (display.abort.load())
+                return;
+            lock.unlock();
+            advance_vblank(emuenv);
+        }
+    }
+
     // Threaded browser build. Emscripten's sleeps may return a little early;
     // the wall-clock modulo schedule below then lands just before the same
     // period boundary and ticks twice per period (measured: 116-143 vblanks
@@ -223,6 +236,10 @@ void wait_vblank(EmuEnvState &emuenv, const ThreadStatePtr &wait_thread, const u
             if (wait_thread->status != ThreadStatus::wait)
                 return;
             display.vblank_wait_infos.push_back({ wait_thread, target_vcount });
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+            if (display.fast_vblank)
+                display.fast_vblank_cv.notify_one();
+#endif
         }
 
         // The threaded browser build (shared memory) has the desktop vblank thread.
@@ -377,7 +394,11 @@ void update_prediction(EmuEnvState &emuenv, DisplayFrameInfo &frame) {
 }
 
 void DisplayState::deinit() {
-    abort = true;
+    {
+        const std::lock_guard guard(mutex);
+        abort = true;
+        fast_vblank_cv.notify_all();
+    }
     if (vblank_thread && vblank_thread->joinable())
         vblank_thread->join();
 
