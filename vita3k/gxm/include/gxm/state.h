@@ -18,6 +18,7 @@
 #pragma once
 
 #include <gxm/types.h>
+#include <mem/functions.h>
 #include <mem/ptr.h>
 #include <threads/queue.h>
 
@@ -63,6 +64,12 @@ struct GxmState {
     Queue<DisplayCallback> display_queue;
     SceUID display_queue_thread;
     std::thread display_host_thread;
+    std::mutex display_submit_mutex;
+    uint64_t display_session_gen = 0;
+    Address display_callback_pool = 0;
+    uint32_t display_callback_slot_stride = 0;
+    uint32_t display_callback_slot_count = 0;
+    std::atomic<uint32_t> display_callback_free_mask{ 0 };
 
     // global timestamp used by sync objects
     std::atomic<uint32_t> global_timestamp{ 1 };
@@ -80,9 +87,35 @@ struct GxmState {
     std::unordered_map<SceGxmContext *, Address> deferred_contexts;
     std::unordered_map<SceGxmRenderTarget *, Address> render_targets;
 
-    void deinit() {
+    void release_display_callback_data(MemState &mem, Address address) {
+        if (!address) return;
+        const auto offset = address - display_callback_pool;
+        if (offset < display_callback_slot_stride * display_callback_slot_count) {
+            display_callback_free_mask.fetch_or(1u << (offset / display_callback_slot_stride), std::memory_order_release);
+        } else {
+            free(mem, address);
+        }
+    }
+
+    void stop_display_queue(MemState &mem) {
+        display_queue.abort();
         if (display_host_thread.joinable())
             display_host_thread.join();
+        // An aborted producer can still be returning its slot after push wakes.
+        const std::lock_guard guard(display_submit_mutex);
+        ++display_session_gen;
+        auto pending = display_queue.take_pending();
+        while (!pending.empty()) {
+            release_display_callback_data(mem, pending.front().data);
+            pending.pop();
+        }
+        if (display_callback_pool) free(mem, display_callback_pool);
+        display_callback_pool = display_callback_slot_stride = display_callback_slot_count = 0;
+        display_callback_free_mask = 0;
+    }
+
+    void deinit(MemState &mem) {
+        stop_display_queue(mem);
 
         {
             const std::lock_guard<std::mutex> lock(sync_objects_mutex);

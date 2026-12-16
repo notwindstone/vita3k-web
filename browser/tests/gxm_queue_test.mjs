@@ -981,6 +981,77 @@ function draw(indexOffset, id, indexSize = 2, { unit = 15, sampler = [0, 0, 0, 2
     2, unit, id, ...sampler, 19, 3, 0, 0, 0, 2, 2, 0];
 }
 
+test('colliding sampler words keep distinct bindings and consecutive pipelines reset with the session', async () => {
+  const { scene, commands, queue, bytes } = await sceneFixture();
+  const register = async () => {
+    await scene.registerProgram(1, 'vertex', false);
+    await scene.registerProgram(2, '@group(3) @binding(28) @group(3) @binding(30)', true);
+  };
+  await register();
+  // Unit 14 generation 2 and unit 15 generation 1. Both keys hash to 583994103.
+  const a = [0, 0, 0, 0, 1, 1, 1, 0, 1, 0, 0, 12];
+  const b = [0, 1, 1, 3, 2, 2, 1, 1, 0, 0, 2, 3];
+  const pass = values => {
+    const words = draw(0, 1, 2, { sampler: values.slice(6) });
+    words.splice(-8, 8, 14, 2, ...values.slice(0, 6));
+    return [...colorPass(0x1000).slice(0, -1), ...words, 4];
+  };
+  const submit = async (...passes) => {
+    assert(scene.trySubmitScene(commands(3, 1, 1, 1, 1, 0, 4, 3, 2, 1, 1, 1, 0, 4,
+      ...passes.flatMap(pass)), new Uint8Array(1040), bytes));
+    assert(scene.presentTarget(0x1000, () => {}, 0));
+    await queue.drain();
+    return queue.submissions.at(-1)[0].map(([, p]) => p);
+  };
+  const [first, collision, repeat] = await submit(a, b, a);
+  assert.notEqual(collision.groups[3], first.groups[3]);
+  assert.equal(first.groups[3].entries[1].resource.lodMaxClamp, 1);
+  assert.equal(collision.groups[3].entries[1].resource.lodMaxClamp, 2);
+  assert.equal(repeat.groups[3], first.groups[3]);
+  assert.equal(repeat.pipeline, first.pipeline);
+  assert.equal(collision.pipeline, first.pipeline);
+  await scene.init({ submissionProtocol: 2 });
+  await register();
+  const [next] = await submit(a);
+  assert.notEqual(next.pipeline, first.pipeline);
+  assert(first.groups[3].entries[0].resource.texture.destroyed);
+  const uploaded = queue.writes.findLast(([kind]) => kind === 'texture')[3];
+  assert.equal(next.groups[3].entries[0].resource.texture, uploaded, 'unit 14 binds the second upload of the new session');
+});
+
+test('near capacity a texture hit promotes the binding and still orders a rewrite', async () => {
+  const { scene, commands, queue, bytes } = await sceneFixture();
+  await scene.registerProgram(1, 'vertex', false);
+  await scene.registerProgram(2, '@group(3) @binding(30)', true);
+  const pass = lod => [...colorPass(0x1000).slice(0, -1), ...draw(0, 1, 2, { sampler: [0, 0, 0, 2, 2, lod] }), 4];
+  const upload = [3, 1, 1, 1, 1, 0, 4];
+  const data = new Uint8Array(1040);
+  for (let start = 0; start < 1024; start += 256) {
+    const body = Array.from({ length: 256 }, (_, i) => pass(start + i)).flat();
+    assert(scene.trySubmitScene(commands(...(start ? [] : upload), ...body), data, bytes));
+  }
+  assert(scene.presentTarget(0x1000, () => {}, 0));
+  await queue.drain();
+  const [first, second] = queue.submissions[0][0];
+  assert(scene.trySubmitScene(commands(...pass(0), ...pass(1024), ...pass(0), ...pass(1)), data, bytes));
+  assert(scene.presentTarget(0x1000, () => {}, 0));
+  await queue.drain();
+  const [hot, , repeated, evicted] = queue.submissions[1][0];
+  assert.equal(hot[1].groups[3], first[1].groups[3]);
+  assert.equal(repeated[1].groups[3], first[1].groups[3]);
+  assert.notEqual(evicted[1].groups[3], second[1].groups[3]);
+
+  // A cache miss would also mark texture 1, masking a missing update on a hit.
+  assert(scene.trySubmitScene(commands(...pass(0)), data, bytes));
+  assert.equal(queue.submissions.length, 2);
+  assert(scene.trySubmitScene(commands(...upload), empty, bytes));
+  const rewrite = queue.writes.findLast(([kind]) => kind === 'texture');
+  assert.equal(rewrite[2], 3, 'a hit alone orders the rewrite after the draw');
+  assert.equal(queue.submissions[2][0][0][1].groups[3], first[1].groups[3]);
+  await scene.terminate();
+  await queue.drain();
+});
+
 test('compact GXS2 layouts bind eight converted attributes or one shared direct stream', async () => {
   // guest_gxm_tests.h checks the producer's packed and sparse inputs.
   const { scene, device, commands, queue } = await sceneFixture();

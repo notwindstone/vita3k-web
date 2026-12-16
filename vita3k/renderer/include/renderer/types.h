@@ -184,6 +184,7 @@ struct ShaderProgram {
     virtual ~ShaderProgram() = default;
 #endif
     Sha256Hash hash;
+    uint16_t used_uniform_buffers = 0;
     UniformBufferSizes uniform_buffer_sizes; // Size of the buffer in 4-bytes unit
     UniformBufferSizes uniform_buffer_data_offsets; // Offset of the buffer in 4-bytes unit
     size_t max_total_uniform_buffer_storage;

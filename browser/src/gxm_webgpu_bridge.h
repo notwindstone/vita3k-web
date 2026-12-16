@@ -21,6 +21,8 @@ inline constexpr uint32_t gxm_submission_protocol = 2;
 void set_gxm_failure_callback(void (*callback)());
 void abort_gxm_waits(EmuEnvState &env);
 void drain_gxm_scenes(EmuEnvState &env);
+// Uniform bytes can be reused once copied, before the GPU ring drains.
+void gxm_drain_scene_thread();
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
 void close_gxm_session();
 #endif

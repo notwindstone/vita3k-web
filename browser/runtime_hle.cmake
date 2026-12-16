@@ -39,8 +39,7 @@ set(_hle_exports
     # sceKernelWaitThreadEndCB (host wait_thread_end, needs a DelayThreadCB-
     # style cooperative mirror), AudioIn open/input/release (needs host mic
     # capture; SDL AUDIO is off), Motion ×7 (motion.cpp needs SDL_OpenSensor,
-    # absent from the browser SDL build), sceGxmDisplayQueueFinish (host
-    # wait_empty), sceIoChstatByFd/sceGxmSetYuvProfile/sceImeSetText/
+    # absent from the browser SDL build), sceIoChstatByFd/sceGxmSetYuvProfile/sceImeSetText/
     # sceSblDmac5HashTransform (bare stubs with no truth argument; crypto
     # fake-success is dangerous), taiGetModuleInfo (TU defines LIBRARY_INIT),
     # ksceSblACMgr* (no upstream EXPORT exists), egl×20 + PVRSRV×2 (covered
@@ -355,12 +354,6 @@ set(_hle_exports
     sceGxmPadHeartbeat
     # Parks the fiber until the (synchronously written) notification matches.
     sceGxmNotificationWait
-    # Display queue (imports=45189 missing_nids=1 RenderThread PC=8126c330):
-    # the frame presentation entry point. Production body; under
-    # VITA3K_BROWSER_GXM it drains the queue inline (guest display callback on
-    # the SceGxmDisplayQueue thread, whose sceDisplaySetFrameBuf presents) since
-    # the browser execution host has no display host thread. Limbo does not
-    # import sceGxmDisplayQueueFinish.
     sceGxmDisplayQueueAddEntry
     # Controller poll (imports=616715 missing_nids=1 PC=8126af30): the 600 s
     # headless run presented 43 frames then stopped here — the game finished
@@ -627,6 +620,11 @@ set(_hle_exports
     sceNgsVoiceResume sceNgsVoiceSetModuleCallback sceNgsVoiceUnlockParams
     sceVideodecInitLibraryWithUnmapMem sceVideodecQueryMemSize sceVideodecTermLibrary
 )
+
+# Only the threaded host has a concurrent consumer for wait_empty().
+if(VITA3K_WEB_THREADS)
+    list(APPEND _hle_exports sceGxmDisplayQueueFinish)
+endif()
 
 # Take NID values from the one authoritative database, never a second resolver.
 set(_hle_generated "${CMAKE_CURRENT_BINARY_DIR}/runtime-hle-generated")

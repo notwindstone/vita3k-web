@@ -92,7 +92,7 @@ if(EMSCRIPTEN)
         target_link_libraries(vita3k_threaded_jit_tests PRIVATE vita3k_web_runtime_hle vita3k_wasm_jit vita3k_web_mspace)
         target_compile_definitions(vita3k_threaded_jit_tests PRIVATE VITA3K_USE_WASM_JIT=1)
         target_include_directories(vita3k_threaded_jit_tests PRIVATE src)
-        target_link_options(vita3k_threaded_jit_tests PRIVATE -Wl,--wrap=emscripten_proxy_async
+        target_link_options(vita3k_threaded_jit_tests PRIVATE -Wl,--wrap=emscripten_proxy_async -Wl,--wrap=pthread_cond_wait
             -sPROXY_TO_PTHREAD=1 -sPTHREAD_POOL_SIZE=8 -sEXIT_RUNTIME=1)
         set(_gtest "${EXT_ROOT}/googletest/googletest")
         add_executable(advance_vblank_tests EXCLUDE_FROM_ALL

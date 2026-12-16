@@ -54,7 +54,7 @@ import { resolve } from 'node:path';
 import { existsSync, readFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import assert from 'node:assert/strict';
-import { readRuntimeFile, runtimeRoot, sendStageFile, stageFiles, stageManifest } from './runtime_routes.mjs';
+import { readRuntimeFile, runtimeBuildFile, sendStageFile, stageFiles, stageManifest } from './runtime_routes.mjs';
 
 const stage = resolve(process.env.LIMBO_STAGE || '.limbo_work/stage');
 const title = process.env.LIMBO_TITLE || 'PCSE00268';
@@ -186,21 +186,21 @@ function crc32(buffer) {
 const symbolMaps = new Map();
 function wasmFunctionName(url, name) {
   const index = /^wasm-function\[(\d+)\]$/.exec(name)?.[1];
-  const module = /\/(vita3k_web(?:_jit)?)\.wasm$/.exec(url)?.[1];
+  const module = /\/(vita3k_web(?:_jit(?:_mt)?)?)\.wasm$/.exec(url)?.[1];
   if (index === undefined || !module) return name;
-  if (!symbolMaps.has(module)) {
+  if (!symbolMaps.has(url)) {
     const names = new Map();
-    const file = resolve(runtimeRoot, '../browser', `${module}.js.symbols`);
-    if (existsSync(file)) {
+    const file = runtimeBuildFile(`${module}.js.symbols`, url.includes('/wasm64/'));
+    if (file) {
       for (const line of readFileSync(file, 'utf8').split('\n')) {
         const colon = line.indexOf(':');
         if (colon > 0) names.set(line.slice(0, colon),
           line.slice(colon + 1).replace(/\\([0-9a-f]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))));
       }
     }
-    symbolMaps.set(module, names);
+    symbolMaps.set(url, names);
   }
-  return symbolMaps.get(module).get(index) ?? name;
+  return symbolMaps.get(url).get(index) ?? name;
 }
 function categorize(frame) {
   const { url } = frame;
@@ -218,7 +218,7 @@ function categorize(frame) {
     return null; // libc and helpers: attributed to the caller
   }
   if (url.endsWith('gxm_scene.js')) return 'js-webgpu';
-  if (/vita3k_web_jit\.js|vita3k_web\.js/.test(url)) {
+  if (/vita3k_web(?:_jit(?:_mt)?)?\.js/.test(url)) {
     if (/^invoke_/.test(name)) return 'js-invoke';
     if (/Asyncify|handleSleep|handleAsync|fiber|Rewind|Unwind|trampoline|maybeStopUnwind/i.test(name)) return 'js-asyncify';
     return 'js-glue';

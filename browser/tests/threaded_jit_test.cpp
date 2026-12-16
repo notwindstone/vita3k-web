@@ -31,7 +31,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <semaphore>
 #include <thread>
+#include <vector>
 
 extern "C" struct mallinfo mallinfo(void);
 
@@ -123,21 +125,85 @@ static void setter_intrinsics(EmuEnvState &env, WasmJitCPU::AotBuildSpec &spec, 
     REQUIRE(export_sceGxmSetDeferredContextFragmentBuffer(env, 1, "test", context, Ptr<void>(data + 12288), 4096) == 0);
     const auto layout = browser::gxm_context_intrinsic_layout();
     const Address texture = data + 2048;
-    const auto dirty = Ptr<uint8_t>(data + layout.depth_dirty).get(mem);
+    const auto dirty = Ptr<uint8_t>(data + layout.dirty_state_mask).get(mem);
     const auto mode = Ptr<uint32_t>(data + layout.depth).get(mem);
-    constexpr uint32_t nids[] = {0xfa695fd7, 0x416764e3, 0x1ca9fe0b, 0xb65ee6f7, 0x29c34df5, 0xf32cbf34};
-    struct Case { unsigned id; Address arg0; uint32_t arg1; bool slow = false; bool null_source = false; bool strided = false; };
-    const Case cases[] = {
-        {0, texture, 6}, {0, 0, 1, true}, {0, texture, 3, false, false, true},
-        {1, texture, 5}, {1, 0, 1, true}, {1, texture, 3, true, false, true},
-        {2, texture, 0}, {2, texture, 0x200}, {2, texture, 2}, {2, 0, 1, true}, {2, texture, 0, true, false, true},
-        {3, texture, 0}, {3, texture, 63}, {3, texture, 64, true}, {3, 0, 1, true}, {3, texture, 1, true, false, true},
+    const Address output = texture + 16, program = data + 2304, gxp = data + 2560;
+    constexpr uint32_t nids[] = {
+        0xfa695fd7, 0x416764e3, 0x1ca9fe0b, 0xb65ee6f7, 0x29c34df5, 0xf32cbf34,
+        0x895df2e9, 0xc697cae5, 0xa824eb24, 0xc68015e4, 0xea0fc310,
+        0x4281763e, 0x126cdaa3, 0x8699ecf4, 0xfa22f6cc, 0xb79e43dd, 0x855814c4,
+        0xe1ca72ae, 0x14bd831f, 0xfd93209d, 0x814f61eb, 0x97118913, 0x7b1fabb6
+    };
+    struct Case {
+        unsigned id;
+        Address arg0;
+        uint32_t arg1;
+        bool slow = false, null_source = false;
+        uint32_t type = 1;
+        bool deferred = false, active = true;
+        size_t used = 4;
+        uint32_t count = 4;
+    };
+    std::vector<Case> cases = {
+        {0, texture, 6}, {0, 0, 1, true}, {0, texture, 3, false, false, 6},
+        {1, texture, 5}, {1, 0, 1, true}, {1, texture, 3, true, false, 6},
+        {2, texture, 0}, {2, texture, 0x200}, {2, texture, 2}, {2, 0, 1, true}, {2, texture, 0, true, false, 6},
+        {3, texture, 0}, {3, texture, 63}, {3, texture, 64, true}, {3, 0, 1, true}, {3, texture, 1, true, false, 6},
         {4, data, 0}, {4, data, 15}, {4, data, 16, true}, {4, 0, 1, true}, {4, data, 1, true, true},
         {5, data, SCE_GXM_DEPTH_WRITE_ENABLED}, {5, 0, SCE_GXM_DEPTH_WRITE_DISABLED, true},
         {5, data, SCE_GXM_DEPTH_WRITE_DISABLED},
     };
-    struct Result { std::array<uint8_t, 2064> bytes; uint32_t r0; };
-    std::array<Result, std::size(cases)> reference;
+    for (unsigned id : {6, 9, 10}) {
+        const unsigned limit = id == 6 ? 16 : 14;
+        cases.insert(cases.end(), {{id, data, 0}, {id, data, limit - 1}, {id, data, limit, true},
+            {id, 0, limit, true}, {id, data, limit, true, true}, {id, data, 0, true, true}});
+    }
+    for (unsigned id : {7, 8})
+        cases.insert(cases.end(), {{id, data, texture}, {id, data, 0, true}, {id, 0, texture, true}});
+    for (unsigned id : {11, 12, 13, 14}) {
+        cases.push_back({id, 0, 0, true});
+        for (unsigned type = 0; type < 8; ++type) {
+            for (unsigned value : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, UINT32_MAX}) {
+                const bool cube = type == 2 || type == 7;
+                const bool slow = cube ? value != 2 : type && (value == 1 || (value >= 4 && value <= 7));
+                cases.push_back({id, texture, value, slow, false, type});
+            }
+        }
+    }
+    cases.insert(cases.end(), {{15, 0, 2, true}, {15, texture, 3, true, false, 6},
+        {16, 0, data, true}, {16, texture, 0}, {16, texture, 0x1234567b}});
+    for (unsigned value = 0; value < 32; ++value)
+        cases.push_back({15, texture, value});
+    for (unsigned id : {17, 18, 19, 20}) {
+        cases.insert(cases.end(), {{id, 0, 1, true}, {id, data, 1, true, false, 1, true},
+            {id, data, 0}, {id, data, 1}});
+    }
+    cases.push_back({20, data, 1, true, false, 1, false, false});
+    for (unsigned id : {21, 22}) {
+        cases.insert(cases.end(), {{id, 0, output, true}, {id, data, 0, true}, {id, data, output},
+            {id, data, output, true, false, 1, true}});
+        const auto reserve = [&](size_t used, uint32_t count, bool slow) {
+            cases.push_back({id, data, output, slow, false, 1, false, true, used, count});
+        };
+        reserve(4080, 4, false);
+        reserve(4084, 4, true);
+        reserve(1, 4, true);
+        reserve(8, 0, true);
+        reserve(4, 0x40000000, true);
+        reserve(0xfffffffc, 4, true);
+        if constexpr (sizeof(size_t) == 8) reserve(uint64_t{1} << 32, 4, true);
+    }
+    struct Result { std::array<uint8_t, 2068> bytes; uint32_t r0; };
+    std::vector<Result> reference(cases.size());
+    const auto set = [&](uint32_t off, uint32_t value) { *Ptr<uint32_t>(data + off).get(mem) = value; };
+    const auto set_stage = [&](const browser::GxmUniformLayout &u, const Case &c) {
+        set(u.program, c.id >= 21 ? program : 0);
+        *Ptr<uint32_t>(program + u.gxp).get(mem) = gxp;
+        *Ptr<uint32_t>(gxp + layout.uniform_count).get(mem) = c.count;
+        *Ptr<size_t>(data + u.used).get(mem) = c.used;
+        *Ptr<uint8_t>(data + u.reserved).get(mem) = 0;
+        std::memset(Ptr<void>(data + u.buffers).get(mem), 0, sizeof(UniformBuffers));
+    };
     browser::HleTrampolines page;
     enum Backend { Hle, Interpreter, Lazy, Aot };
     for (auto backend : {Hle, Interpreter, Lazy, Aot}) {
@@ -189,11 +255,21 @@ static void setter_intrinsics(EmuEnvState &env, WasmJitCPU::AotBuildSpec &spec, 
             const auto pc = code + c.id * 16;
             auto *t = Ptr<SceGxmTexture>(texture).get(mem);
             std::memset(t, 0xa5, sizeof(*t));
-            t->type = c.strided ? 6 : 1;
+            t->type = c.type;
+            set(layout.type, c.deferred ? SCE_GXM_CONTEXT_TYPE_DEFERRED : SCE_GXM_CONTEXT_TYPE_IMMEDIATE);
+            *Ptr<uint8_t>(data + layout.active).get(mem) = c.active;
+            set(layout.cull, 0);
+            set(layout.depth_func, 0);
+            set(layout.polygon, 0);
+            set(layout.viewport, 0);
+            set_stage(layout.vertex, c);
+            set_stage(layout.fragment, c);
+            *Ptr<uint32_t>(output).get(mem) = 0xfeedface;
+            std::memset(Ptr<void>(data + layout.streams).get(mem), 0, 16 * sizeof(StreamData));
             std::memset(Ptr<uint8_t>(data + layout.textures).get(mem), 0x33, 16 * 16);
             *Ptr<uint32_t>(data + layout.fragment_dirty).get(mem) = 0x42;
             *mode = SCE_GXM_DEPTH_WRITE_ENABLED;
-            *dirty = 0;
+            *dirty = browser::DIRTY_PROGRAMS | (c.id == 5 ? browser::DIRTY_CULL_MODE : browser::DIRTY_FRONT_DEPTH_WRITE);
             const auto r2 = c.null_source ? 0u : texture;
             write_pc(*cpu, pc);
             write_lr(*cpu, pc + 12);
@@ -203,6 +279,8 @@ static void setter_intrinsics(EmuEnvState &env, WasmJitCPU::AotBuildSpec &spec, 
             write_reg(*cpu, 2, r2);
             for (uint32_t r = 4; r <= 11; ++r) write_reg(*cpu, r, 100 + r);
             REQUIRE(run(*cpu) == 0 && cpu->svc_called);
+            if (cpu->svc != (backend == Hle || c.slow ? 0 : 0x42))
+                std::fprintf(stderr, "backend %d case %zu nid %08x arg %08x type %u svc %u\n", backend, i, nids[c.id], c.arg1, c.type, cpu->svc);
             REQUIRE(cpu->svc == (backend == Hle || c.slow ? 0 : 0x42));
             if (!cpu->svc) {
                 REQUIRE(read_reg(*cpu, 0) == c.arg0 && read_reg(*cpu, 1) == c.arg1 && read_reg(*cpu, 2) == r2);
@@ -219,10 +297,25 @@ static void setter_intrinsics(EmuEnvState &env, WasmJitCPU::AotBuildSpec &spec, 
             result.r0 = read_reg(*cpu, 0);
             if (backend == Hle) reference[i] = result;
             else REQUIRE(reference[i].r0 == result.r0 && reference[i].bytes == result.bytes);
-            if (c.id == 5) REQUIRE(result.r0 == c.arg0 && *dirty == (c.arg0 && c.arg1 != SCE_GXM_DEPTH_WRITE_ENABLED));
+            if (c.id == 5 || (c.id >= 17 && c.id <= 20)) {
+                const bool changed = c.arg0 && !c.deferred && c.active
+                    && (c.id == 5 ? c.arg1 != SCE_GXM_DEPTH_WRITE_ENABLED : c.arg1 != 0);
+                const auto bit = c.id == 5 ? 1u : 1u << (c.id - 16);
+                REQUIRE(result.r0 == c.arg0);
+                REQUIRE(*dirty == (browser::DIRTY_PROGRAMS | (c.id == 5 ? 2 : 1) | (changed ? bit : 0)));
+            }
+            if ((c.id == 6 || c.id == 9 || c.id == 10) && c.slow)
+                REQUIRE(result.r0 == uint32_t(!c.arg0 || !r2 ? SCE_GXM_ERROR_INVALID_POINTER : SCE_GXM_ERROR_INVALID_VALUE));
+            if (c.id >= 11 && c.id <= 14 && c.slow && c.arg0)
+                REQUIRE(result.r0 == uint32_t(SCE_GXM_ERROR_UNSUPPORTED));
         }
         if (backend == Aot) REQUIRE(static_cast<WasmJitCPU &>(*cpu->cpu).regions_formed() == 0);
     }
+    set(layout.type, SCE_GXM_CONTEXT_TYPE_DEFERRED);
+    *Ptr<uint8_t>(data + layout.active).get(mem) = false;
+    set(layout.vertex.program, 0);
+    set(layout.fragment.program, 0);
+    *mode = SCE_GXM_DEPTH_WRITE_DISABLED;
     REQUIRE(export_sceGxmBeginCommandList(env, 1, "test", context) == 0);
     REQUIRE(!*dirty);
     auto cpu = make_cpu(1, 0, mem);
@@ -242,7 +335,7 @@ static void setter_intrinsics(EmuEnvState &env, WasmJitCPU::AotBuildSpec &spec, 
     free(mem, data);
     free(mem, code);
     REQUIRE(browser::gxm_terminate(env) == 0);
-    std::puts("Six GXM setters: HLE, interpreter, lazy JIT, AOT and deferred depth flush passed");
+    std::puts("23 GXM setters: HLE, interpreter, lazy JIT, AOT and deferred depth flush passed");
 }
 
 static void mutex_loops(EmuEnvState &env, Address code, Address data) {
@@ -394,6 +487,16 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
     };
 
     auto epoch = mem_next_write_epoch(mem);
+    for (unsigned offset = 1; offset < 8; ++offset) {
+        const auto start = data + offset * page_size;
+        mem_mark_written(mem, start + 15 * page_size, 1);
+        for (int drained = 0; drained < 2; ++drained) {
+            REQUIRE(!mem_written_since(mem, start, 15 * page_size, epoch));
+            REQUIRE(mem_written_since(mem, start, 15 * page_size + 1, epoch));
+            if (!drained) mem_next_write_epoch(mem);
+        }
+        epoch = mem.write_epoch;
+    }
     std::barrier boundary(5);
     const auto drain = [&] {
         for (unsigned i = 0; i < rounds; ++i) {
@@ -503,7 +606,13 @@ static void busy_scene_release(EmuEnvState &env, Address storage) {
                 Atomics.sub(header, 7, 1);
                 return 1;
             }
-            if (operation === 'gxm-terminate') Atomics.sub(header, 7, 1);
+            if (operation === 'gxm-terminate') {
+                Atomics.sub(header, 7, 1);
+                if (Module['rejectTerminate']) {
+                    Module['rejectTerminate'] = false;
+                    return -1;
+                }
+            }
             if (!['gxm-init-v2', 'gxm-ring', 'gxm-terminate'].includes(operation)) throw Error(operation);
             return 0;
         };
@@ -540,6 +649,16 @@ static void busy_scene_release(EmuEnvState &env, Address storage) {
     // until after we measure, so queue-idle reclamation would fail here.
     constexpr int timeout_us = 5'000'000;
     REQUIRE(renderer::wishlist(sync, 1, timeout_us) == renderer::SyncWaitResult::Ready);
+    // The consumer is stuck at timestamp 2. A queued list must already
+    // separate writes made on opposite sides of its submission.
+    const uint32_t before = mem_next_write_epoch(env.mem);
+    mem_mark_written(env.mem, storage, 1);
+    REQUIRE(renderer::add_command(ctx.get(), renderer::CommandOpcode::Nop, nullptr, 0));
+    REQUIRE(renderer::add_command(ctx.get(), renderer::CommandOpcode::Nop, nullptr, 0));
+    renderer::submit_command_list(*env.renderer, ctx.get(), ctx->command_list);
+    REQUIRE(!mem_written_since(env.mem, storage, 1, before + 1));
+    mem_mark_written(env.mem, storage, 1);
+    REQUIRE(mem_written_since(env.mem, storage, 1, before + 1));
     first.reset();
     const auto pending = mallinfo().uordblks;
     renderer::subject_done(sync, 2);
@@ -553,6 +672,144 @@ static void busy_scene_release(EmuEnvState &env, Address storage) {
     sync->~SceGxmSyncObject();
     REQUIRE(browser::gxm_terminate(env) == 0);
     std::puts("GXM program payload reclaimed with the next list blocked");
+}
+
+DECL_EXPORT(int, sceGxmInitialize, const SceGxmInitializeParams *);
+DECL_EXPORT(int, sceGxmTerminate);
+DECL_EXPORT(int, sceGxmDisplayQueueAddEntry, Ptr<SceGxmSyncObject>, Ptr<SceGxmSyncObject>, Ptr<const void>);
+DECL_EXPORT(int, sceGxmDisplayQueueFinish);
+
+struct DisplayProbe {
+    std::binary_semaphore entered{0}, resume{0};
+    bool hold = false;
+    std::vector<uint32_t> payloads;
+};
+
+struct BlockedPush {
+    std::binary_semaphore waiting{0}, woken{0}, resume{0};
+};
+static thread_local BlockedPush *blocked_push = nullptr;
+
+extern "C" int __real_pthread_cond_wait(pthread_cond_t *, pthread_mutex_t *);
+extern "C" int __wrap_pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex) {
+    auto *probe = blocked_push;
+    if (!probe) return __real_pthread_cond_wait(cond, mutex);
+    blocked_push = nullptr;
+    // abort() needs the queue mutex, so it cannot notify before this wait.
+    probe->waiting.release();
+    const int result = __real_pthread_cond_wait(cond, mutex);
+    // Model a delayed wakeup before reacquiring the queue mutex. Only
+    // display_submit_mutex should now keep teardown from freeing our slot.
+    REQUIRE(pthread_mutex_unlock(mutex) == 0);
+    probe->woken.release();
+    probe->resume.acquire();
+    REQUIRE(pthread_mutex_lock(mutex) == 0);
+    return result;
+}
+
+static void display_callbacks(EmuEnvState &env, DisplayProbe &probe, Address stub, Address data) {
+    const uint32_t callback[] = {0xef000000, 0xe1a0f00e, 0x12345679};
+    REQUIRE(mem_write(env.mem, stub, callback, sizeof(callback)));
+    const auto wait_deleted = [&] {
+        std::unique_lock lock(env.kernel.mutex);
+        REQUIRE(env.kernel.thread_deleted_cond.wait_for(lock, std::chrono::seconds(5), [&] {
+            return env.kernel.threads.empty();
+        }));
+    };
+    wait_deleted();
+    const auto baseline = mem_available(env.mem);
+    auto &gxm = env.gxm;
+    enum Scenario { Slow, Empty, Large, AbortPush, AbortOld, AbortNew, AbortDisplay, FailedTerminate, Restart };
+    for (auto scenario : {Slow, Empty, Large, AbortPush, AbortOld, AbortNew, AbortDisplay, FailedTerminate, Restart}) {
+        env.display.abort = false;
+        browser::scene_ring.failed = 0;
+        probe.hold = scenario == Slow || scenario == AbortPush;
+        probe.payloads.clear();
+        const Ptr<SceGxmSyncObject> old(data), next(data + sizeof(SceGxmSyncObject));
+        auto *first = new (old.get(env.mem)) SceGxmSyncObject{};
+        auto *second = new (next.get(env.mem)) SceGxmSyncObject{};
+        const uint32_t size = scenario == Empty ? 0 : scenario == Slow ? 512 : scenario == Large ? 513 : 5;
+        SceGxmInitializeParams params{};
+        params.displayQueueMaxPendingCount = scenario == Large ? 0 : 1;
+        params.displayQueueCallback = Ptr<void>(stub);
+        params.displayQueueCallbackDataSize = size;
+        REQUIRE(export_sceGxmInitialize(env, 1, "test", &params) == 0);
+        const auto available = mem_available(env.mem);
+        const auto mask = size == 0 ? 0u : size == 512 ? 255u : size == 513 ? 127u : UINT32_MAX;
+        REQUIRE(gxm.display_callback_free_mask == mask);
+        REQUIRE(gxm.display_callback_slot_stride == ((size + 15) & ~15u));
+        REQUIRE(bool(gxm.display_callback_pool) == bool(size));
+        const auto submit = [&](uint32_t value) {
+            REQUIRE(mem_write(env.mem, data + 1024, &value, sizeof(value)));
+            REQUIRE(export_sceGxmDisplayQueueAddEntry(env, 1, "test", old, next, Ptr<const void>(size ? data + 1024 : 0)) == 0);
+            if (scenario != AbortPush || value == 1) REQUIRE(mem_available(env.mem) == available);
+        };
+        if (scenario == Large) {
+            REQUIRE(export_sceGxmDisplayQueueAddEntry(env, 1, "test", old, next, Ptr<const void>(UINT32_MAX - 3)) == SCE_GXM_ERROR_INVALID_POINTER);
+            REQUIRE(gxm.display_callback_free_mask == mask);
+        }
+        if (scenario == AbortOld) first->timestamp_ahead = 1;
+        if (scenario == AbortNew) second->timestamp_ahead = 1;
+        if (scenario == AbortDisplay) env.display.abort = true;
+        submit(1);
+        if (scenario == Slow || scenario == AbortPush) {
+            REQUIRE(probe.entered.try_acquire_for(std::chrono::seconds(5)));
+            BlockedPush push;
+            std::thread producer([&] {
+                blocked_push = &push;
+                submit(2);
+            });
+            REQUIRE(push.waiting.try_acquire_for(std::chrono::seconds(5)));
+            REQUIRE(gxm.display_callback_free_mask == (mask & ~3u));
+            if (scenario == AbortPush) {
+                gxm.display_queue.abort();
+                REQUIRE(push.woken.try_acquire_for(std::chrono::seconds(5)));
+                probe.resume.release();
+                gxm.display_host_thread.join();
+                std::binary_semaphore stopping{0}, stopped{0};
+                std::thread stop([&] {
+                    stopping.release();
+                    gxm.stop_display_queue(env.mem);
+                    stopped.release();
+                });
+                stopping.acquire();
+                REQUIRE(!stopped.try_acquire_for(std::chrono::milliseconds(100)));
+                REQUIRE(gxm.display_callback_free_mask == (mask & ~2u));
+                push.resume.release();
+                producer.join();
+                REQUIRE(stopped.try_acquire_for(std::chrono::seconds(5)));
+                stop.join();
+                REQUIRE(!gxm.display_callback_pool && !gxm.display_callback_free_mask);
+            } else {
+                probe.resume.release();
+                push.resume.release();
+                producer.join();
+                for (uint32_t i = 3; i <= 40; ++i) submit(i);
+            }
+        } else if (scenario == AbortOld || scenario == AbortNew) {
+            auto *gate = scenario == AbortOld ? first : second;
+            {
+                std::lock_guard lock(gate->lock);
+                gate->being_deleted = true;
+            }
+            gate->cond.notify_all();
+        }
+        REQUIRE(export_sceGxmDisplayQueueFinish(env, 1, "test") == 0);
+        if (scenario != AbortPush) REQUIRE(gxm.display_callback_free_mask == mask);
+        if (scenario == FailedTerminate) MAIN_THREAD_EM_ASM({ Module['rejectTerminate'] = true; });
+        REQUIRE(export_sceGxmTerminate(env, 1, "test") == (scenario == FailedTerminate ? SCE_GXM_ERROR_DRIVER : 0));
+        REQUIRE(!gxm.initialized && !gxm.display_host_thread.joinable() && !gxm.display_callback_pool);
+        REQUIRE(!gxm.display_callback_free_mask && !gxm.display_callback_slot_count && !gxm.display_callback_slot_stride);
+        wait_deleted();
+        REQUIRE(mem_available(env.mem) == baseline);
+        const bool skipped = scenario == AbortOld || scenario == AbortNew || scenario == AbortDisplay;
+        REQUIRE(probe.payloads.size() == (skipped ? 0 : scenario == Slow ? 40 : 1));
+        for (size_t i = 0; i < probe.payloads.size(); ++i)
+            REQUIRE(probe.payloads[i] == (size ? i + 1 : 0));
+        first->~SceGxmSyncObject();
+        second->~SceGxmSyncObject();
+    }
+    std::puts("Display callback payloads, slot reuse, cancellation, termination and reinit passed");
 }
 
 static void delayed_present(EmuEnvState &env) {
@@ -770,8 +1027,19 @@ int main() {
     cb.finish(env->mem);
     const uint32_t import[] = {0xef000000, 0xe1a0f00e, 0x12345678};
     REQUIRE(mem_write(env->mem, stub, import, sizeof(import)));
+    DisplayProbe probe;
     unsigned callbacks = 0;
     REQUIRE(env->kernel.init(env->mem, [&](CPUState &cpu, uint32_t nid, SceUID tid) {
+        if (nid == 0x12345679) {
+            if (probe.hold) {
+                probe.hold = false;
+                probe.entered.release();
+                probe.resume.acquire();
+            }
+            const auto address = read_reg(cpu, 0);
+            probe.payloads.push_back(address ? *Ptr<uint32_t>(address).get(env->mem) : 0);
+            return;
+        }
         REQUIRE(nid == 0x12345678);
         const auto thread = env->kernel.get_thread(tid);
         REQUIRE(thread);
@@ -798,6 +1066,7 @@ int main() {
     }
     REQUIRE(callbacks == 16);
     busy_scene_release(*env, data);
+    display_callbacks(*env, probe, code + 0x480, data);
     getter_intrinsics(*env, code + 0x500, data);
     mutex_loops(*env, code + 0x600, data);
     delayed_present(*env);

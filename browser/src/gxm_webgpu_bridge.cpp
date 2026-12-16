@@ -707,10 +707,7 @@ void abort_gxm_waits(EmuEnvState &env) {
             target_wait->update_status(ThreadStatus::run, ThreadStatus::wait);
     }
     gxm::invalidate_sync_objects(env.gxm);
-    {
-        const std::lock_guard lock(env.gxm.display_queue.get_mutex());
-        env.gxm.display_queue.abort();
-    }
+    env.gxm.display_queue.abort();
 }
 void wait_gxm_notification(EmuEnvState &env, const volatile uint32_t *value, uint32_t target) {
     std::unique_lock lock(notification_mutex);
@@ -3476,12 +3473,18 @@ static void consume_commands(State &state, Context *ctx, Command *&cursor, MemSt
     }
 }
 
-// Consumes one command list from `first`. `epoch` is the write epoch taken
-// when the list was submitted: guest writes after the submission belong to a
-// newer epoch, which the texture checks see even if the list is consumed later.
-static bool needs_write_epoch(Context *ctx, const Command *first) {
-    return ctx || first->next || (first->opcode != CommandOpcode::NewFrame && first->opcode != CommandOpcode::Nop
-        && first->opcode != CommandOpcode::SignalNotification);
+static bool needs_write_epoch(const Command *first) {
+    if (first->next) return true;
+    switch (first->opcode) {
+    case CommandOpcode::NewFrame:
+    case CommandOpcode::Nop:
+    case CommandOpcode::SignalNotification:
+    case CommandOpcode::WaitSyncObject:
+    case CommandOpcode::SignalSyncObject:
+        return false;
+    default:
+        return true;
+    }
 }
 
 static void consume_list(State &state, Context *ctx, Command *first, uint32_t epoch) {
@@ -3536,8 +3539,6 @@ static void consume_list(State &state, Context *ctx, Command *first, uint32_t ep
 
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
 // The scene thread: one host thread consumes submitted lists in order.
-// Submitters wait only while two lists are already queued, which keeps the
-// consumer at most about a frame behind the guest (its uniform rings).
 namespace {
 struct QueuedList {
     State *state;
@@ -3554,6 +3555,12 @@ struct SceneQueue {
     size_t inline_active = 0;
 
     bool is_idle() const { return lists.empty() && !busy && !inline_active; }
+
+    std::unique_lock<std::mutex> wait_idle() {
+        std::unique_lock lock(mutex);
+        idle.wait(lock, [&] { return is_idle(); });
+        return lock;
+    }
 
     void on_completion() {
         if (!is_idle()) return;
@@ -3589,10 +3596,8 @@ void scene_thread_main(SceneQueue &queue) {
 } // namespace
 
 void drain_scene_queue(EmuEnvState &env) {
-    auto &queue = scene_queue();
-    std::unique_lock<std::mutex> lock(queue.mutex);
-    queue.idle.wait(lock, [&] { return queue.is_idle(); });
     // Keep producers out while borrowing their single ring wait slot.
+    auto lock = scene_queue().wait_idle();
     if (env.renderer && !browser::skip_coordinator_call("gxm-submit-v2")
         && !wait_ring_tail(browser::scene_ring.head.load())) {
         lock.unlock();
@@ -3613,9 +3618,9 @@ void submit_command_list(State &state, Context *ctx, CommandList &list) {
 #endif
         return fail_commands(ctx, first);
     }
-    // Writes after this point (the guest's next scene, stream-ordered
-    // transfer fills) belong to a new epoch the next check will see.
-    const uint32_t epoch = needs_write_epoch(ctx, first) ? mem_next_write_epoch(static_cast<WebState &>(state).env.mem) : 0;
+    // Guest writes after EndScene must remain visible even if the scene thread
+    // hasn't started reading this list yet.
+    const uint32_t epoch = needs_write_epoch(first) ? mem_next_write_epoch(static_cast<WebState &>(state).env.mem) : 0;
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
     if (async_scenes()) {
         auto &queue = scene_queue();
@@ -3667,6 +3672,13 @@ void finish(State &s, Context *ctx) {
 } // namespace renderer
 
 namespace browser {
+void gxm_drain_scene_thread() {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    if (async_scenes())
+        renderer::scene_queue().wait_idle();
+#endif
+}
+
 // Presentation hook (vita_display_bridge.cpp): a frame whose base is a GPU
 // render target is shown from the GPU; otherwise the caller presents guest
 // memory.

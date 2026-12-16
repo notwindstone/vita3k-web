@@ -77,18 +77,28 @@ public:
         return std::make_unique<T>(item);
     }
 
-    void push(const T &item) {
+    // A consumer which already owns top() must retire it even after abort.
+    void discard_front() {
+        {
+            std::lock_guard lock(mutex_);
+            queue_.pop();
+        }
+        cond_.notify_all();
+    }
+
+    bool push(const T &item) {
         {
             std::unique_lock<std::mutex> mlock(mutex_);
             while (!aborted && queue_.size() == maxPendingCount_) {
                 cond_.wait(mlock);
             }
             if (aborted) {
-                return;
+                return false;
             }
             queue_.push(item);
         }
         condempty_.notify_one();
+        return true;
     }
 
     size_t size() {
@@ -100,13 +110,23 @@ public:
     }
 
     void abort() {
-        aborted = true;
+        {
+            std::lock_guard lock(mutex_);
+            aborted = true;
+        }
         condempty_.notify_all();
         cond_.notify_all();
     }
 
     bool is_aborted() const {
         return aborted.load(std::memory_order_relaxed);
+    }
+
+    std::queue<T> take_pending() {
+        std::lock_guard lock(mutex_);
+        std::queue<T> pending;
+        pending.swap(queue_);
+        return pending;
     }
 
     void reset() {
@@ -123,10 +143,6 @@ public:
     Queue() = default;
     Queue(const Queue &) = delete; // disable copying
     Queue &operator=(const Queue &) = delete; // disable assignment
-
-    std::mutex &get_mutex() {
-        return mutex_;
-    }
 
 private:
     std::condition_variable cond_;

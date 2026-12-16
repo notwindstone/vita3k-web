@@ -308,23 +308,39 @@ inline void test_gxm_lifetime(EmuEnvState &env, vita3k::web::GuestThreadRuntime 
     REQUIRE(code && data);
     std::memset(Ptr<void>(data).get(env.mem), 0, 4096);
     SceGxmInitializeParams params{};
+    constexpr uint32_t notification_wait = 0x9F448E79, add_entry = 0xEC5C26B5;
     const Address notification = data + 128, result = data + 144;
     env.kernel.call_import = [&](CPUState &cpu, uint32_t nid, SceUID tid) {
-        REQUIRE(nid == 0x9F448E79);
-        test_gxm_patcher(env, tid, data);
-        REQUIRE(export_sceGxmInitialize(env, tid, "fixture", &params) == 0);
-        *Ptr<SceGxmNotification>(notification).get(env.mem) = {env.gxm.notification_region, 1};
-        call_import(env, cpu, nid, tid);
+        REQUIRE(nid == notification_wait || nid == add_entry);
+        if (nid == notification_wait && tid != env.gxm.display_queue_thread) {
+            test_gxm_patcher(env, tid, data);
+            params.displayQueueCallback = Ptr<void>(code);
+            params.displayQueueCallbackDataSize = sizeof(SceGxmNotification);
+            params.displayQueueMaxPendingCount = 1;
+            REQUIRE(export_sceGxmInitialize(env, tid, "fixture", &params) == 0);
+            *Ptr<SceGxmNotification>(notification).get(env.mem) = {env.gxm.notification_region, 1};
+        }
+        REQUIRE(call_import(env, cpu, nid, tid));
     };
     REQUIRE(runtime.attach(env));
     EM_ASM({ Module['vita3kNullGpu'] = true; });
     REQUIRE(export_sceGxmInitialize(env, 0, "fixture", &params) == 0);
     REQUIRE(env.gxm.initialized && env.renderer && env.gxm.display_queue_thread && env.gxm.notification_region);
-    guest_sync_delete::build_call(env.mem, code, 0x9F448E79, {notification, 0, 0, 0, 0}, result);
+    guest_sync_delete::build_call(env.mem, code, notification_wait, {notification, 0, 0, 0, 0}, result);
     auto waiter = env.kernel.create_thread(env.mem, "GXM waiter", Ptr<const void>(code), SCE_KERNEL_DEFAULT_PRIORITY_USER,
         SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT, SCE_KERNEL_STACK_SIZE_USER_MAIN, nullptr);
     REQUIRE(waiter && waiter->start(0, Ptr<void>{}, false) == 0);
     REQUIRE(runtime.resume(4096).failed == 0 && waiter->status == ThreadStatus::wait);
+    // Park the inline display callback on the same notification. Its producer
+    // will return from AddEntry only after termination has reclaimed the pool.
+    const Address gate = data + 1024, submit = code + 512;
+    auto *sync = new (Ptr<SceGxmSyncObject>(gate).get(env.mem)) SceGxmSyncObject{};
+    guest_sync_delete::build_call(env.mem, submit, add_entry, {gate, gate, notification, 0, 0}, result + 4);
+    auto producer = env.kernel.create_thread(env.mem, "GXM producer", Ptr<const void>(submit), SCE_KERNEL_DEFAULT_PRIORITY_USER,
+        SCE_KERNEL_THREAD_CPU_AFFINITY_MASK_DEFAULT, SCE_KERNEL_STACK_SIZE_USER_MAIN, nullptr);
+    REQUIRE(producer && producer->start(0, Ptr<void>{}, false) == 0);
+    REQUIRE(runtime.resume(4096).failed == 0 && env.gxm.display_queue.size() == 1);
+    REQUIRE(env.kernel.get_thread(env.gxm.display_queue_thread)->status == ThreadStatus::wait);
     EM_ASM({
         Module['vita3kGxm'] = { terminate: async () => { throw new Error('fixture rejected termination'); } };
     });
@@ -332,10 +348,12 @@ inline void test_gxm_lifetime(EmuEnvState &env, vita3k::web::GuestThreadRuntime 
     REQUIRE(!env.gxm.initialized && !env.renderer && !env.gxm.display_queue_thread && !env.gxm.notification_region);
     REQUIRE(env.display.abort && export_sceGxmTerminate(env, 0, "fixture") == SCE_GXM_ERROR_UNINITIALIZED);
     const auto deadline = runtime.now_us() + 2000000;
-    while (waiter->status != ThreadStatus::dormant) {
+    while (waiter->status != ThreadStatus::dormant || producer->status != ThreadStatus::dormant) {
         REQUIRE(runtime.now_us() < deadline);
         REQUIRE(runtime.resume(64).failed == 0);
     }
+    REQUIRE(!env.gxm.display_queue.size() && !env.gxm.display_callback_pool && !sync->timestamp_current);
+    sync->~SceGxmSyncObject();
     REQUIRE(runtime.shutdown());
     std::puts("GXM failed termination: waiter released and session torn down");
 }

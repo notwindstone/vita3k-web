@@ -216,11 +216,11 @@ struct GxmContextState {
     SceGxmLastReserveStatus vertex_last_reserve_status = SceGxmLastReserveStatus::Available;
 
     Ptr<void> vertex_ring_buffer;
-    uint32_t vertex_ring_buffer_size;
+    uint32_t vertex_ring_buffer_size = 0;
     Ptr<void> fragment_ring_buffer;
-    uint32_t fragment_ring_buffer_size;
+    uint32_t fragment_ring_buffer_size = 0;
     Ptr<void> vdm_buffer;
-    uint32_t vdm_buffer_size;
+    uint32_t vdm_buffer_size = 0;
 
     // Vertex streams.
     std::array<StreamData, SCE_GXM_MAX_VERTEX_STREAMS> stream_data;

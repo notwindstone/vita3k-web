@@ -27,7 +27,7 @@ let downscaledTargets = 0;
 const textures = new Map();  // producer texture id -> { texture, view }
 const pipelines = new Map(); // pipeline words hash -> [{ words, pipeline }]
 const samplers = new Map();
-const ring = Array.from({ length: 3 }, () => ({ size: 0, groups: new Map() }));
+const ring = Array.from({ length: 3 }, () => ({ size: 0, groups: new Map(), lastKey: -1, lastGroup: null }));
 let slotIndex = 0, batchEncoder = null, batchOffset = 0, idleTimer;
 let batchId = 1, batchScenes = 0, nextGen = 1;
 let lastSceneAt = 0;
@@ -84,14 +84,14 @@ const lastGroups = [null, null, null, null];
 const lastDyn = [-1, -1, -1, -1];
 const lastVB = new Int32Array(16), lastVBSize = new Int32Array(16);
 const lastViewport = new Float32Array(4), lastScissor = new Int32Array(4);
-let lastPipeline = null, lastIndexFormat = null, lastStencil = -1;
+let lastPipeline = null, lastIndexSize = 0, lastStencil = -1;
 function resetPassState() {
   lastPipeline = null;
   lastGroups[0] = lastGroups[1] = lastGroups[2] = lastGroups[3] = null;
   lastDyn[0] = lastDyn[1] = lastDyn[2] = lastDyn[3] = -1;
   lastVB.fill(-1); lastVBSize.fill(-1);
   lastViewport.fill(-1); lastScissor.fill(-1);
-  lastIndexFormat = null; lastStencil = -1;
+  lastIndexSize = 0; lastStencil = -1;
 }
 let log = message => console.warn(message);
 let statsReportedAt = 0;
@@ -177,7 +177,7 @@ export async function init({ compilerURL, nagaURL, wasiShimURL, logger, onDevice
     releaseSession();
     for (const slot of ring) {
       slot.buffer?.destroy();
-      slot.groups.clear();
+      clearBufferGroups(slot);
     }
     if (deviceState !== 'active') return;
     deviceState = 'error';
@@ -336,7 +336,7 @@ function targetFor(encoder, address, format, width, height, scale, renderScale) 
   const texture = device.createTexture({ size: [gpuWidth, gpuHeight], format: gpuFormat,
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
       | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
-  const target = { gen: nextGen++, address, width, height, scale, renderScale, gpuWidth, gpuHeight, guestFormat: format, gpuFormat, texture,
+  const target = { gen: nextGen++, address, width, height, scale, renderScale, gpuWidth, gpuHeight, guestFormat: format, gpuFormat, formatId: formatId(gpuFormat), texture,
     view: texture.createView(), resolvedDirty: true, fresh: true };
   if (previous) {
     transientTextures.push(previous.texture);
@@ -375,7 +375,7 @@ function depthAttachmentFor(target, mode, format, depthAddress, stencilAddress, 
     let scratch = depthScratch.get(key);
     if (!scratch) {
       const texture = device.createTexture({ size: [target.gpuWidth, target.gpuHeight], format: gpuFormat, usage });
-      scratch = { texture, view: texture.createView(), format: gpuFormat };
+      scratch = { texture, view: texture.createView(), formatId: formatId(gpuFormat), format: gpuFormat };
       depthScratch.set(key, scratch);
     }
     return scratch;
@@ -386,7 +386,7 @@ function depthAttachmentFor(target, mode, format, depthAddress, stencilAddress, 
     if (surface) transientTextures.push(surface.texture);
     const texture = device.createTexture({ size: [target.gpuWidth, target.gpuHeight], format: gpuFormat,
       usage: GPUTextureUsage.RENDER_ATTACHMENT });
-    surface = { texture, view: texture.createView(), format: gpuFormat, width: target.gpuWidth, height: target.gpuHeight, fresh: true };
+    surface = { texture, view: texture.createView(), formatId: formatId(gpuFormat), format: gpuFormat, width: target.gpuWidth, height: target.gpuHeight, fresh: true };
     depthSurfaces.set(key, surface);
   }
   return surface;
@@ -448,17 +448,24 @@ function sameWords(stored, words, length) {
   for (let i = 0; i < length; ++i) if (stored[i] !== words[i]) return false;
   return true;
 }
+let lastPipelineEntry = null;
 function cachedPipeline(target, depth) {
-  pipelineWords[pipelineLength++] = formatId(target.gpuFormat);
-  pipelineWords[pipelineLength++] = depth ? formatId(depth.format) : 0;
+  pipelineWords[pipelineLength++] = target.formatId;
+  pipelineWords[pipelineLength++] = depth ? depth.formatId : 0;
+  if (lastPipelineEntry && sameWords(lastPipelineEntry.words, pipelineWords, pipelineLength))
+    return lastPipelineEntry.pipeline;
   const key = hashWords(pipelineWords, pipelineLength, 0x811c9dc5);
   let bucket = pipelines.get(key);
   if (bucket) {
     for (let i = 0; i < bucket.length; ++i)
-      if (sameWords(bucket[i].words, pipelineWords, pipelineLength)) return bucket[i].pipeline;
+      if (sameWords(bucket[i].words, pipelineWords, pipelineLength)) {
+        lastPipelineEntry = bucket[i];
+        return lastPipelineEntry.pipeline;
+      }
   } else pipelines.set(key, bucket = []);
   const pipeline = createPipeline(describePipeline(), target, depth);
-  bucket.push({ words: pipelineWords.slice(0, pipelineLength), pipeline });
+  lastPipelineEntry = { words: pipelineWords.slice(0, pipelineLength), pipeline };
+  bucket.push(lastPipelineEntry);
   return pipeline;
 }
 function describePipeline() {
@@ -528,14 +535,21 @@ function ensureSceneBuffer(slot, size) {
   slot.size = Math.min(limit, Math.max(1 << 20, 2 ** Math.ceil(Math.log2(size))));
   slot.buffer = device.createBuffer({ size: slot.size, usage: GPUBufferUsage.VERTEX
     | GPUBufferUsage.INDEX | GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+  clearBufferGroups(slot);
+}
+
+function clearBufferGroups(slot) {
   slot.groups.clear();
+  slot.lastKey = -1;
+  slot.lastGroup = null;
 }
 
 function bufferGroupFor(vsSize, fsSize) {
-  const { groups: bufferGroups, buffer: sceneBuffer } = ring[slotIndex];
-  let bySize = bufferGroups.get(vsSize);
-  if (!bySize) bufferGroups.set(vsSize, bySize = new Map());
-  let group = bySize.get(fsSize);
+  const slot = ring[slotIndex];
+  const key = vsSize * 0x1000000 + fsSize;
+  if (key === slot.lastKey) return slot.lastGroup;
+  const sceneBuffer = slot.buffer;
+  let group = slot.groups.get(key);
   if (!group) {
     ++stats.bindGroups;
     group = device.createBindGroup({ layout: layouts.buffers, entries: [
@@ -544,8 +558,10 @@ function bufferGroupFor(vsSize, fsSize) {
       { binding: 2, resource: { buffer: sceneBuffer, size: Math.max(16, vsSize) } },
       { binding: 3, resource: { buffer: sceneBuffer, size: Math.max(16, fsSize) } },
     ] });
-    bySize.set(fsSize, group);
+    slot.groups.set(key, group);
   }
+  slot.lastKey = key;
+  slot.lastGroup = group;
   return group;
 }
 
@@ -590,7 +606,7 @@ function textureResource(id) {
 // Compact the declared units in binding order. A generation identifies the
 // actual view (including resolved targets and pre-pass snapshots), even if
 // a producer id has been reused. Same-view uploads keep the binding valid.
-const unitSites = new Int32Array(32), groupWords = new Float64Array(16 * 8);
+const unitSites = new Int32Array(32), groupWords = new Uint32Array(16 * 8);
 const groupViews = new Array(16);
 const defaultSamplerWords = [0, 0, 0, 2, 2, 0];
 function textureGroupFor(stage, mask, words) {
@@ -615,12 +631,13 @@ function textureGroupFor(stage, mask, words) {
   }
   const key = hashWords(groupWords, length, stage + 1);
   const cached = textureGroups.get(key);
-  if (cached) {
-    textureGroups.delete(key);
-    if (cached.stage === stage && sameWords(cached.words, groupWords, length)) {
+  if (cached && cached.stage === stage && sameWords(cached.words, groupWords, length)) {
+    if (textureGroups.size >= groupLimit - 64 && cached.batch !== batchId) {
+      textureGroups.delete(key);
       textureGroups.set(key, cached);
-      return cached.group;
+      cached.batch = batchId;
     }
+    return cached.group;
   }
   const entries = [];
   for (let i = 0; i < length; i += textureUnitWords) {
@@ -631,8 +648,10 @@ function textureGroupFor(stage, mask, words) {
   }
   ++stats.bindGroups;
   const group = device.createBindGroup({ layout: textureLayout(stage, mask), entries });
+  // A hash collision must neither reuse nor evict the unrelated binding.
+  if (cached) return group;
   if (textureGroups.size === groupLimit) textureGroups.delete(textureGroups.keys().next().value);
-  textureGroups.set(key, { stage, words: groupWords.slice(0, length), group });
+  textureGroups.set(key, { stage, words: groupWords.slice(0, length), group, batch: batchId });
   return group;
 }
 
@@ -782,7 +801,9 @@ function releaseSession() {
   downscaledTargets = 0;
   programs.clear();
   pipelines.clear();
+  lastPipelineEntry = null;
   textureGroups.clear();
+  nextGen = 1;
   groupViews.fill(null);
   resetPassState();
 }
@@ -1050,35 +1071,40 @@ function preparePass(encoder, words, cursor, maySplit) {
   return lastSplit;
 }
 
+const floatBits = new Uint32Array(1);
+const floatValue = new Float32Array(floatBits.buffer);
+function floatWord(bits) {
+  floatBits[0] = bits;
+  return floatValue[0];
+}
+
+function setGroup(pass, index, group) {
+  if (lastGroups[index] !== group) { pass.setBindGroup(index, group); lastGroups[index] = group; }
+  else ++stats.stateSkips;
+}
+function setGroupDyn(pass, group) {
+  if (lastGroups[0] !== group || lastDyn[0] !== dynamicOffsets[0] || lastDyn[1] !== dynamicOffsets[1]
+      || lastDyn[2] !== dynamicOffsets[2] || lastDyn[3] !== dynamicOffsets[3]) {
+    pass.setBindGroup(0, group, dynamicOffsets, 0, 4);
+    lastGroups[0] = group;
+    lastDyn[0] = dynamicOffsets[0]; lastDyn[1] = dynamicOffsets[1];
+    lastDyn[2] = dynamicOffsets[2]; lastDyn[3] = dynamicOffsets[3];
+  } else ++stats.stateSkips;
+}
+
 function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
-  // State filter, rebound per pass below (pass is recreated by BEGIN_PASS).
-  const setGroup = (index, group) => {
-    if (lastGroups[index] !== group) { pass.setBindGroup(index, group); lastGroups[index] = group; }
-    else ++stats.stateSkips;
-  };
-  const setGroupDyn = (group) => {
-    if (lastGroups[0] !== group || lastDyn[0] !== dynamicOffsets[0] || lastDyn[1] !== dynamicOffsets[1]
-        || lastDyn[2] !== dynamicOffsets[2] || lastDyn[3] !== dynamicOffsets[3]) {
-      pass.setBindGroup(0, group, dynamicOffsets, 0, 4);
-      lastGroups[0] = group;
-      lastDyn[0] = dynamicOffsets[0]; lastDyn[1] = dynamicOffsets[1];
-      lastDyn[2] = dynamicOffsets[2]; lastDyn[3] = dynamicOffsets[3];
-    } else ++stats.stateSkips;
-  };
-  const floats = new Float32Array(words.buffer, words.byteOffset, words.length);
   let cursor = 1;
-  const word = () => words[cursor++];
   let pass = null, target = null, depth = null, depthMode = 0, lastSplit = -1;
   while (cursor < words.length) {
-    const command = word();
+    const command = words[cursor++];
     switch (command) {
     case 1: { // BEGIN_PASS
-      const address = word(), format = word(), width = word(), height = word();
-      depthMode = word();
-      const depthFormat = word(), depthLoad = word();
+      const address = words[cursor++], format = words[cursor++], width = words[cursor++], height = words[cursor++];
+      depthMode = words[cursor++];
+      const depthFormat = words[cursor++], depthLoad = words[cursor++];
       ++cursor; // force_store is already reflected in depthMode
-      const clearDepth = floats[cursor++], clearStencil = word();
-      const depthAddress = word(), stencilAddress = word(), snapshot = word(), scale = word(), renderScale = word();
+      const clearDepth = floatWord(words[cursor++]), clearStencil = words[cursor++];
+      const depthAddress = words[cursor++], stencilAddress = words[cursor++], snapshot = words[cursor++], scale = words[cursor++], renderScale = words[cursor++];
       target = targetFor(encoder, address, format, width, height, scale, renderScale);
       target.batch = batchId;
       if (snapshot & 1) {
@@ -1119,31 +1145,31 @@ function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
       pipelineLength = 0;
       // vs fs cull topology blend[7] fragmentDisabled depthFunc depthWrite
       // stencilFront[4] stencilBack[4] stencilReadMask stencilWriteMask
-      for (let i = 0; i < drawStateWords; ++i) pipelineWords[pipelineLength++] = word();
-      const stencilRef = word();
-      const streamCount = word();
+      for (let i = 0; i < drawStateWords; ++i) pipelineWords[pipelineLength++] = words[cursor++];
+      const stencilRef = words[cursor++];
+      const streamCount = words[cursor++];
       pipelineWords[pipelineLength++] = streamCount;
       for (let i = 0; i < streamCount; ++i) {
-        pipelineWords[pipelineLength++] = word(); // stride
-        streamOffsets[i] = word();
-        streamSizes[i] = word();
+        pipelineWords[pipelineLength++] = words[cursor++]; // stride
+        streamOffsets[i] = words[cursor++];
+        streamSizes[i] = words[cursor++];
       }
-      const attributeCount = word();
+      const attributeCount = words[cursor++];
       pipelineWords[pipelineLength++] = attributeCount;
-      for (let i = 0; i < attributeCount * attributeWords; ++i) pipelineWords[pipelineLength++] = word();
-      const indexSize = word();
+      for (let i = 0; i < attributeCount * attributeWords; ++i) pipelineWords[pipelineLength++] = words[cursor++];
+      const indexSize = words[cursor++];
       pipelineWords[pipelineLength++] = indexSize;
-      const indexCount = word(), indexOffset = word();
-      const vx = floats[cursor++], vy = floats[cursor++], vw = floats[cursor++], vh = floats[cursor++];
-      const sx = word(), sy = word(), sw = word(), sh = word();
-      const vsInfo = word(), fsInfo = word(), vsUniforms = word(), vsUniformSize = word(),
-        fsUniforms = word(), fsUniformSize = word();
+      const indexCount = words[cursor++], indexOffset = words[cursor++];
+      const vx = floatWord(words[cursor++]), vy = floatWord(words[cursor++]), vw = floatWord(words[cursor++]), vh = floatWord(words[cursor++]);
+      const sx = words[cursor++], sy = words[cursor++], sw = words[cursor++], sh = words[cursor++];
+      const vsInfo = words[cursor++], fsInfo = words[cursor++], vsUniforms = words[cursor++], vsUniformSize = words[cursor++],
+        fsUniforms = words[cursor++], fsUniformSize = words[cursor++];
       if ((indexSize !== 2 && indexSize !== 4) || indexOffset % indexSize
           || indexOffset + indexCount * indexSize > data.byteLength)
         throw new Error('invalid GXM index range');
       const firstIndex = (base + indexOffset) / indexSize;
       unitSites.fill(0);
-      for (let n = word(); n > 0; --n) {
+      for (let n = words[cursor++]; n > 0; --n) {
         unitSites[words[cursor]] = cursor;
         cursor += textureUnitWords;
       }
@@ -1158,72 +1184,76 @@ function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
       const strip = pipelineWords[3] === 1;
       const parts = readsColor ? drawParts(data, indexOffset, indexSize, indexCount, streamOffsets) : 1;
       const pipeline = cachedPipeline(target, depth);
-      for (let part = 0; part < parts; ++part) {
-      if (readsColor) {
-        pass.end();
-        if (!target.fragColor) {
-          const texture = device.createTexture({ size: [target.gpuWidth, target.gpuHeight], format: target.gpuFormat,
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-          target.fragColor = { gen: nextGen++, texture, group: device.createBindGroup({ layout: layouts.fragColor,
-            entries: [{ binding: 0, resource: texture.createView() }] }) };
-        }
-        encoder.copyTextureToTexture({ texture: target.texture }, { texture: target.fragColor.texture },
-          [target.gpuWidth, target.gpuHeight]);
-        const stencil = depth && depth.format === 'depth24plus-stencil8';
-        const storeOp = depthMode === 1 && cursor === lastSplit && part + 1 === parts ? 'discard' : 'store';
-        pass = encoder.beginRenderPass({
-          colorAttachments: [{ view: target.view, loadOp: 'load', storeOp: 'store' }],
-          ...(depth ? { depthStencilAttachment: { view: depth.view, depthLoadOp: 'load', depthStoreOp: storeOp,
-            ...(stencil ? { stencilLoadOp: 'load', stencilStoreOp: storeOp } : {}) } } : {}),
-        });
-        resetPassState();
-        ++stats.colorSnapshots;
+      if (readsColor && !target.fragColor) {
+        const texture = device.createTexture({ size: [target.gpuWidth, target.gpuHeight], format: target.gpuFormat,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        target.fragColor = { gen: nextGen++, texture, group: device.createBindGroup({ layout: layouts.fragColor,
+          entries: [{ binding: 0, resource: texture.createView() }] }) };
       }
-      if (pipeline !== lastPipeline) { pass.setPipeline(pipeline); lastPipeline = pipeline; }
-      else ++stats.stateSkips;
       dynamicOffsets[0] = base + vsInfo; dynamicOffsets[1] = base + fsInfo;
       dynamicOffsets[2] = base + vsUniforms; dynamicOffsets[3] = base + fsUniforms;
-      setGroupDyn(bufferGroupFor(vsUniformSize, fsUniformSize));
-      setGroup(1, readsColor ? target.fragColor.group : layouts.emptyGroup);
-      setGroup(2, textureGroupFor(1, vertex.texMask, words));
-      setGroup(3, textureGroupFor(0, fragment.texMask, words));
-      for (let i = 0; i < streamCount; ++i) {
-        if (lastVB[i] !== streamOffsets[i] || lastVBSize[i] !== streamSizes[i]) {
-          pass.setVertexBuffer(i, sceneBuffer, base + streamOffsets[i], streamSizes[i]);
-          lastVB[i] = streamOffsets[i]; lastVBSize[i] = streamSizes[i];
-        } else ++stats.stateSkips;
-      }
       const indexFormat = indexSize === 2 ? 'uint16' : 'uint32';
-      if (lastIndexFormat !== indexFormat) {
-        pass.setIndexBuffer(sceneBuffer, indexFormat);
-        lastIndexFormat = indexFormat;
-      } else ++stats.stateSkips;
       const scale = target.renderScale; // viewport and scissor are render pixels
       const vpx = vx * scale, vpy = vy * scale, vpw = Math.max(vw, 0) * scale, vph = Math.max(vh, 0) * scale;
-      if (lastViewport[0] !== vpx || lastViewport[1] !== vpy || lastViewport[2] !== vpw || lastViewport[3] !== vph) {
-        pass.setViewport(vpx, vpy, vpw, vph, 0, 1);
-        lastViewport[0] = vpx; lastViewport[1] = vpy; lastViewport[2] = vpw; lastViewport[3] = vph;
-      } else ++stats.stateSkips;
       const scx = sx * scale, scy = sy * scale, scw = sw * scale, sch = sh * scale;
-      if (lastScissor[0] !== scx || lastScissor[1] !== scy || lastScissor[2] !== scw || lastScissor[3] !== sch) {
-        pass.setScissorRect(scx, scy, scw, sch);
-        lastScissor[0] = scx; lastScissor[1] = scy; lastScissor[2] = scw; lastScissor[3] = sch;
-      } else ++stats.stateSkips;
-      if (lastStencil !== stencilRef) { pass.setStencilReference(stencilRef); lastStencil = stencilRef; }
-      else ++stats.stateSkips;
-      if (parts === 1) pass.drawIndexed(indexCount, 1, firstIndex);
-      else {
-        const first = partStarts[part], end = partStarts[part + 1];
-        if (strip) pass.drawIndexed(end - first + 2, 1, firstIndex + first);
-        else pass.drawIndexed((end - first) * 3, 1, firstIndex + first * 3);
-      }
+      const buffers = bufferGroupFor(vsUniformSize, fsUniformSize);
+      const colorGroup = readsColor ? target.fragColor.group : layouts.emptyGroup;
+      const vertexGroup = textureGroupFor(1, vertex.texMask, words);
+      const fragmentGroup = textureGroupFor(0, fragment.texMask, words);
+      for (let part = 0; part < parts; ++part) {
+        if (readsColor) {
+          pass.end();
+          encoder.copyTextureToTexture({ texture: target.texture }, { texture: target.fragColor.texture },
+            [target.gpuWidth, target.gpuHeight]);
+          const stencil = depth && depth.format === 'depth24plus-stencil8';
+          const storeOp = depthMode === 1 && cursor === lastSplit && part + 1 === parts ? 'discard' : 'store';
+          pass = encoder.beginRenderPass({
+            colorAttachments: [{ view: target.view, loadOp: 'load', storeOp: 'store' }],
+            ...(depth ? { depthStencilAttachment: { view: depth.view, depthLoadOp: 'load', depthStoreOp: storeOp,
+              ...(stencil ? { stencilLoadOp: 'load', stencilStoreOp: storeOp } : {}) } } : {}),
+          });
+          resetPassState();
+          ++stats.colorSnapshots;
+        }
+        if (pipeline !== lastPipeline) { pass.setPipeline(pipeline); lastPipeline = pipeline; }
+        else ++stats.stateSkips;
+        setGroupDyn(pass, buffers);
+        setGroup(pass, 1, colorGroup);
+        setGroup(pass, 2, vertexGroup);
+        setGroup(pass, 3, fragmentGroup);
+        for (let i = 0; i < streamCount; ++i) {
+          if (lastVB[i] !== streamOffsets[i] || lastVBSize[i] !== streamSizes[i]) {
+            pass.setVertexBuffer(i, sceneBuffer, base + streamOffsets[i], streamSizes[i]);
+            lastVB[i] = streamOffsets[i]; lastVBSize[i] = streamSizes[i];
+          } else ++stats.stateSkips;
+        }
+        if (lastIndexSize !== indexSize) {
+          pass.setIndexBuffer(sceneBuffer, indexFormat);
+          lastIndexSize = indexSize;
+        } else ++stats.stateSkips;
+        if (lastViewport[0] !== vpx || lastViewport[1] !== vpy || lastViewport[2] !== vpw || lastViewport[3] !== vph) {
+          pass.setViewport(vpx, vpy, vpw, vph, 0, 1);
+          lastViewport[0] = vpx; lastViewport[1] = vpy; lastViewport[2] = vpw; lastViewport[3] = vph;
+        } else ++stats.stateSkips;
+        if (lastScissor[0] !== scx || lastScissor[1] !== scy || lastScissor[2] !== scw || lastScissor[3] !== sch) {
+          pass.setScissorRect(scx, scy, scw, sch);
+          lastScissor[0] = scx; lastScissor[1] = scy; lastScissor[2] = scw; lastScissor[3] = sch;
+        } else ++stats.stateSkips;
+        if (lastStencil !== stencilRef) { pass.setStencilReference(stencilRef); lastStencil = stencilRef; }
+        else ++stats.stateSkips;
+        if (parts === 1) pass.drawIndexed(indexCount, 1, firstIndex);
+        else {
+          const first = partStarts[part], end = partStarts[part + 1];
+          if (strip) pass.drawIndexed(end - first + 2, 1, firstIndex + first);
+          else pass.drawIndexed((end - first) * 3, 1, firstIndex + first * 3);
+        }
       }
       if (parts > 1) stats.drawParts += parts;
       ++stats.draws;
       break;
     }
     case 3: { // TEXTURE: id, width, height, levels (bit 16: RGBA float16 texels), then per level offset,size
-      const id = word(), width = word(), height = word(), levelsWord = word();
+      const id = words[cursor++], width = words[cursor++], height = words[cursor++], levelsWord = words[cursor++];
       const levels = levelsWord & 0xffff;
       const format = levelsWord & 0x10000 ? 'rgba16float' : 'rgba8unorm';
       const texelBytes = format === 'rgba16float' ? 8 : 4;
@@ -1239,7 +1269,7 @@ function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
       }
       entry.batch = batchId;
       for (let level = 0; level < levels; ++level) {
-        const offset = word(), size = word();
+        const offset = words[cursor++], size = words[cursor++];
         const w = Math.max(1, width >> level), h = Math.max(1, height >> level);
         device.queue.writeTexture({ texture: entry.texture, mipLevel: level },
           texData.subarray(offset, offset + size), { bytesPerRow: w * texelBytes }, [w, h]);
@@ -1250,7 +1280,7 @@ function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
     case 6: // REGION: id, target address, x, y, width, height (outside any pass)
     case 8: { // REGION_OPAQUE: the same, with alpha read as 1 (a 1BGR texture over RGBA8)
       const opaque = command === 8;
-      const id = word(), address = word(), x = word(), y = word(), width = word(), height = word();
+      const id = words[cursor++], address = words[cursor++], x = words[cursor++], y = words[cursor++], width = words[cursor++], height = words[cursor++];
       const source = targets.get(address);
       const scale = source?.renderScale ?? 1;
       const format = source?.gpuFormat ?? 'rgba8unorm';
@@ -1298,8 +1328,8 @@ function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
       // Guest texels of a rendered target that a transfer wrote, in the
       // target's texel format, row by row; the mask (one byte per texel,
       // 0xffffffff = none) selects the texels to replace.
-      const address = word(), x = word(), y = word(), width = word(), height = word();
-      const dataOffset = word(), maskOffset = word();
+      const address = words[cursor++], x = words[cursor++], y = words[cursor++], width = words[cursor++], height = words[cursor++];
+      const dataOffset = words[cursor++], maskOffset = words[cursor++];
       const written = targets.get(address);
       if (written) {
         written.batch = batchId;

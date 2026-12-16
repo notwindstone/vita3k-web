@@ -68,7 +68,7 @@ const hot = new Map([
   ['renderer::release_command(renderer::Context*, renderer::Command*)', 0],
   ['renderer::set_texture(renderer::State&, renderer::Context*, unsigned int, SceGxmTexture)', 0],
   ['renderer::set_vertex_stream(renderer::State&, renderer::Context*, unsigned long, unsigned long, Ptr<void const>)', 0],
-  ['gxmSetUniformBuffers(renderer::State&, GxmState&, SceGxmContext*, SceGxmProgram const&, std::__2::span<Ptr<void const>, dynamic_extent>, std::__2::array<unsigned int, 15ul> const&, MemState const&)', 0],
+  ['gxmSetUniformBuffers(renderer::State&, GxmState&, SceGxmContext*, bool, unsigned short, std::__2::span<Ptr<void const>, dynamic_extent>, std::__2::array<unsigned int, 15ul> const&, MemState const&)', 0],
 ]);
 // Functions whose invoke_* calls may only reach container growth inside
 // inlined standard-library code (an unordered_map rehash when a key is first

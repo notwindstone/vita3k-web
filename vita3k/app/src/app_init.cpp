@@ -481,7 +481,7 @@ void shutdown_app_runtime(EmuEnvState &state) {
     renderer::stop_render_thread(*state.renderer);
     gxm::destroy_all_contexts(state, true);
     gxm::destroy_all_render_targets(state, true);
-    state.gxm.deinit();
+    state.gxm.deinit(state.mem);
     state.overlay_manager.reset();
 
     state.display.deinit();

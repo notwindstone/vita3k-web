@@ -137,6 +137,7 @@ bool init(MemState &state, const bool use_page_table) {
     try {
         state.alloc_table = AllocPageTable(new AllocMemPage[PAGE_COUNT]{});
         state.page_permissions = std::make_unique<MemPerm[]>(PAGE_COUNT);
+        static_assert(__STDCPP_DEFAULT_NEW_ALIGNMENT__ >= 8);
         state.dirty_pages = std::make_unique<uint8_t[]>(PAGE_COUNT);
         state.write_epochs = std::make_unique<uint32_t[]>(PAGE_COUNT);
         state.allocator.set_maximum(PAGE_COUNT);
@@ -498,15 +499,23 @@ void mem_mark_written_host(MemState &state, const void *pointer, size_t size) {
 }
 
 template <int Order>
-static inline bool dirty_group(const uint8_t *bytes) {
-    return (__atomic_load_n(bytes, Order) | __atomic_load_n(bytes + 1, Order)
-        | __atomic_load_n(bytes + 2, Order) | __atomic_load_n(bytes + 3, Order)
-        | __atomic_load_n(bytes + 4, Order) | __atomic_load_n(bytes + 5, Order)
-        | __atomic_load_n(bytes + 6, Order) | __atomic_load_n(bytes + 7, Order)) != 0;
+static inline uint64_t dirty_group(const uint8_t *bytes) {
+#ifdef __EMSCRIPTEN__
+    // Wasm atomics operate on untyped linear memory. Native writers and
+    // readers must instead use matching byte-sized atomic objects.
+    return __atomic_load_n(reinterpret_cast<const uint64_t *>(bytes), Order);
+#else
+    uint64_t word = 0;
+    for (unsigned i = 0; i < 8; ++i)
+        word |= uint64_t{__atomic_load_n(bytes + i, Order)} << (8 * i);
+    return word;
+#endif
 }
 
 uint32_t mem_next_write_epoch(MemState &state) {
     const std::lock_guard lock(state.write_epoch_mutex);
+    uint8_t *const dirty_pages = state.dirty_pages.get();
+    uint32_t *const write_epochs = state.write_epochs.get();
     const auto old_epoch = __atomic_load_n(&state.write_epoch, __ATOMIC_RELAXED);
     for (size_t word = 0; word < state.dirty_chunk_mask.size(); ++word) {
         auto mask = state.dirty_chunk_mask[word].load(std::memory_order_acquire);
@@ -516,7 +525,8 @@ uint32_t mem_next_write_epoch(MemState &state) {
             bool published = false;
             static_assert(MemState::pages_per_chunk % 8 == 0);
             for (auto group = first; group < first + MemState::pages_per_chunk; group += 8) {
-                if (!dirty_group<__ATOMIC_RELAXED>(&state.dirty_pages[group]))
+                auto lanes = dirty_group<__ATOMIC_RELAXED>(dirty_pages + group);
+                if (!lanes)
                     continue;
                 if (!published) {
                     // After wrap, older page stamps can still exceed old_epoch.
@@ -524,12 +534,13 @@ uint32_t mem_next_write_epoch(MemState &state) {
                     bound.store(std::max(bound.load(std::memory_order_relaxed), old_epoch), std::memory_order_seq_cst);
                     published = true;
                 }
-                for (auto page = group; page < group + 8; ++page) {
-                    if (!__atomic_load_n(&state.dirty_pages[page], __ATOMIC_RELAXED))
-                        continue;
+                while (lanes) {
+                    const unsigned lane = std::countr_zero(lanes) >> 3;
+                    lanes &= ~(uint64_t{0xff} << (8 * lane));
+                    const auto page = group + lane;
                     // Publish both bounds before a reader can observe a clean byte.
-                    __atomic_store_n(&state.write_epochs[page], old_epoch, __ATOMIC_SEQ_CST);
-                    __atomic_exchange_n(&state.dirty_pages[page], uint8_t{0}, __ATOMIC_SEQ_CST);
+                    __atomic_store_n(write_epochs + page, old_epoch, __ATOMIC_SEQ_CST);
+                    __atomic_exchange_n(dirty_pages + page, uint8_t{0}, __ATOMIC_SEQ_CST);
                 }
             }
         }
@@ -573,6 +584,8 @@ bool mem_written_since(const MemState &state, Address addr, size_t size, uint32_
         // its chunk bound and page stamp, including for future-epoch queries.
         size_t page = first;
         bool dirty = false;
+        while (!dirty && page < stop && (page & 7))
+            dirty = __atomic_load_n(&state.dirty_pages[page++], __ATOMIC_SEQ_CST);
         for (; !dirty && page + 8 <= stop; page += 8)
             dirty = dirty_group<__ATOMIC_SEQ_CST>(&state.dirty_pages[page]);
         for (; !dirty && page < stop; ++page)

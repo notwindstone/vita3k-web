@@ -795,7 +795,7 @@ int main(void) {
     mixed[127].color = mixed[32767].color = mixed[65535].color = CYAN;
     CallbackDraw draw = {patcher, mixed_vp, rt64, &s_linear64, 0};
     if (sceGxmSyncObjectCreate(&draw.sync)
-        || sceGxmDisplayQueueAddEntry(draw.sync, draw.sync, &draw) || !callback_result) return 166;
+        || sceGxmDisplayQueueAddEntry(draw.sync, draw.sync, &draw) || sceGxmDisplayQueueFinish() || !callback_result) return 166;
     sceGxmFinish(context);
     if (sceGxmSyncObjectDestroy(draw.sync)) return 167;
     read_surface(linear64, SCE_GXM_TRANSFER_LINEAR, 0, 0, 64, 64, 64);

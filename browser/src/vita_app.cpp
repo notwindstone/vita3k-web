@@ -42,6 +42,7 @@
 #include <display/functions.h>
 #include <display/state.h>
 #include <emuenv/state.h>
+#include <gxm/state.h>
 #include <io/functions.h>
 #include <io/state.h>
 #include <kernel/state.h>
@@ -754,6 +755,7 @@ static int run_app_impl() {
             // reap every host thread before those captures go out of scope.
             browser::abort_gxm_waits(env);
             env.kernel.process_exit();
+            env.gxm.stop_display_queue(env.mem);
             if (env.display.vblank_thread && env.display.vblank_thread->joinable())
                 env.display.vblank_thread->join();
             browser::drain_gxm_scenes(env);
@@ -769,6 +771,7 @@ static int run_app_impl() {
             if (!runtime.shutdown()) std::terminate();
 #endif
             if (thread) { env.kernel.threads.erase(thread->id); thread.reset(); }
+            env.gxm.stop_display_queue(env.mem);
             env.kernel.deinit(env.mem);
             deinit_mem(env.mem);
         }

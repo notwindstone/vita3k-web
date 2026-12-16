@@ -42,11 +42,15 @@
 
 namespace renderer {
 
-static void layout_ssbo_offset_from_uniform_buffer_sizes(UniformBufferSizes &sizes, UniformBufferSizes &offsets, std::size_t &total_hold) {
+static void layout_uniform_buffers(ShaderProgram &shader) {
+    const auto &sizes = shader.uniform_buffer_sizes;
+    auto &offsets = shader.uniform_buffer_data_offsets;
+    static_assert(SCE_GXM_REAL_MAX_UNIFORM_BUFFER <= 16);
     std::uint32_t last_offset = 0;
 
     for (std::size_t i = 0; i < sizes.size(); i++) {
         if (sizes[i] != 0) {
+            shader.used_uniform_buffers |= 1u << i;
             // Round to vec4 unit
             offsets[i] = last_offset;
             last_offset += align(sizes[i], 4);
@@ -55,7 +59,7 @@ static void layout_ssbo_offset_from_uniform_buffer_sizes(UniformBufferSizes &siz
         }
     }
 
-    total_hold = static_cast<std::size_t>(last_offset);
+    shader.max_total_uniform_buffer_storage = last_offset;
 }
 
 #ifndef VITA3K_BROWSER_GXM
@@ -231,7 +235,7 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
     gxp_ptr_map.emplace(fp->hash, &program);
 
     fp->buffer_count = shader::usse::get_uniform_buffer_sizes(program, fp->uniform_buffer_sizes);
-    layout_ssbo_offset_from_uniform_buffer_sizes(fp->uniform_buffer_sizes, fp->uniform_buffer_data_offsets, fp->max_total_uniform_buffer_storage);
+    layout_uniform_buffers(*fp);
     fp->textures_used = gxp::get_textures_used(program);
     fp->texture_count = std::bit_width(fp->textures_used.to_ulong());
 #ifdef VITA3K_BROWSER_GXM
@@ -269,7 +273,7 @@ bool create(std::unique_ptr<VertexProgram> &vp, State &state, const SceGxmProgra
 
     vp->buffer_count = shader::usse::get_uniform_buffer_sizes(program, vp->uniform_buffer_sizes);
     shader::usse::get_attribute_informations(program, vp->attribute_infos);
-    layout_ssbo_offset_from_uniform_buffer_sizes(vp->uniform_buffer_sizes, vp->uniform_buffer_data_offsets, vp->max_total_uniform_buffer_storage);
+    layout_uniform_buffers(*vp);
     vp->textures_used = gxp::get_textures_used(program);
     vp->texture_count = std::bit_width(vp->textures_used.to_ulong());
 
