@@ -1,18 +1,31 @@
 // Real WebGPU pixel regression. Exercises the production consumer/queue under
 // saturation, including persistent partial updates to alternating targets.
-// Use fixed WGSL to isolate scene encoding from GXP translation.
+// Fixed WGSL isolates queue behavior. Blend comparisons use real GXP.
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+
+const dist = resolve(process.env.GXM_RUNTIME_DIST || 'build/web64/dist');
 
 const server = createServer(async (req, res) => {
   const path = new URL(req.url, 'http://localhost').pathname;
-  res.setHeader('Content-Type', path === '/' ? 'text/html' : 'text/javascript');
+  res.setHeader('Content-Type', path === '/' ? 'text/html' : path.endsWith('.wasm') ? 'application/wasm' : 'text/javascript');
   if (path === '/') return res.end('<!doctype html><canvas id="screen"></canvas>');
   if (path === '/gxp_shader_adapter.js')
-    return res.end('export async function createGXPShaderAdapter() { return { translate: wgsl => ({ wgsl }) }; }');
-  if (!['/gxm_scene.js', '/gpu_queue.js'].includes(path)) { res.writeHead(404); return res.end(); }
-  try { res.end(await readFile(new URL('../web' + path, import.meta.url))); }
+    return res.end(`import { createGXPShaderAdapter as create } from './adapter.js';
+      export async function createGXPShaderAdapter(options) {
+        const adapter = await create(options);
+        return { translate: (input, hints) => typeof input === 'string' ? { wgsl: input }
+          : input.reference ? adapter.translate(input.reference, { ...hints, requireSnapshot: true })
+          : adapter.translate(input, hints) };
+      }`);
+  try {
+    if (path.startsWith('/shaders/')) return res.end(await readFile(dist + path));
+    if (path === '/fixtures.js') return res.end(await readFile(new URL('./gxp_blend_lower_test.mjs', import.meta.url)));
+    if (!['/gxm_scene.js', '/gpu_queue.js', '/adapter.js'].includes(path)) { res.writeHead(404); return res.end(); }
+    res.end(await readFile(new URL('../web' + (path === '/adapter.js' ? '/gxp_shader_adapter.js' : path), import.meta.url)));
+  }
   catch { res.writeHead(404); res.end(); }
 });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -30,7 +43,8 @@ try {
   const result = await page.evaluate(async () => {
     const scene = await import('./gxm_scene.js');
     const logs = [];
-    await scene.init({ submissionProtocol: 2, logger: m => logs.push(m) });
+    await scene.init({ submissionProtocol: 2, logger: m => logs.push(m),
+      compilerURL: '/shaders/gxp_compiler.mjs', nagaURL: '/shaders/naga.wasm', wasiShimURL: '/shaders/wasi/index.js' });
     scene.attachCanvas(document.querySelector('#screen'));
     const MAGIC = 0x32535847;
     const empty = new Uint8Array();
@@ -196,10 +210,57 @@ try {
     new Uint32Array(data.buffer, 16, 10).set([...halves, ...bytes]);
     await readDraw(0xc000, { vertex: 8, fragment: 6, streams: [[0, 16, 16], [0, 32, 8], [0, 40, 16]],
       attributes: [[0, 0, 0, 10, 4], [1, 1, 0, 10, 2], [2, 2, 0, 10, 4]] });
+    const { blendFixtures } = await import('./fixtures.js');
+    await scene.registerProgram(9, `
+      @vertex fn main_vs(@location(0) pos: vec2f) -> @builtin(position) vec4f {
+        return vec4f(pos, 0, 1);
+      }`, false);
+    const quads = new Uint8Array(1040);
+    new Uint16Array(quads.buffer, 0, 12).set([0,1,2,2,1,3, 0,1,2,2,1,3]);
+    new Float32Array(quads.buffer, 24, 8).set([-1,-1, 1,-1, -1,1, 1,1]);
+    // Sweep all destination byte values in each channel, with distinct
+    // permutations so a lane mix-up cannot hide behind grayscale inputs.
+    const width = 256, initial = new Uint8Array(width * 4);
+    for (let x = 0; x < width; ++x) initial.set([x, 255 - x, x ^ 85, (x * 37) & 255], x * 4);
+    let id = 10;
+    async function render(input) {
+      const fs = id++, address = fs * 0x10000;
+      await scene.registerProgram(fs, input, true);
+      const start = target(address);
+      start[4] = width;
+      await submit(start, empty);
+      await submit(new Uint32Array([MAGIC, 7, address, 0, 0, width, 1, 0, 0xffffffff]), initial);
+      const words = new Uint32Array([MAGIC, ...start.slice(1, -1),
+        2, 9, fs, 0, 0, 15, ...Array(19).fill(0), 0,
+        1, 8, 24, 32, 1, 0, 0, 0, 9, 2, 2, 12, 0,
+        0, 0, 0x43800000, 0x3f800000, 0, 0, width, 1, 256, 512, 768, 16, 1024, 16, 0, 4]);
+      const before = scene.sceneStats();
+      while (!scene.trySubmitScene(words, quads, empty)) await scene.waitForCapacity();
+      let rgba;
+      await scene.readTarget(address, width, 1, 4, mapped => { rgba = mapped.slice(0, width * 4); });
+      await scene.waitForCapacity();
+      const after = scene.sceneStats();
+      return { rgba, copies: after.colorSnapshots - before.colorSnapshots, parts: after.drawParts - before.drawParts };
+    }
+    const comparisons = [];
+    for (const [name, bytes, state] of blendFixtures()) {
+      if (!state && name !== 'nonlinear') continue;
+      const actual = await render(bytes), reference = await render({ reference: bytes });
+      const mismatch = actual.rgba.findIndex((byte, i) => byte !== reference.rgba[i]);
+      if (mismatch >= 0) throw new Error(`${name} byte ${mismatch}: ${actual.rgba[mismatch]} vs ${reference.rgba[mismatch]}`);
+      if (reference.rgba.every((byte, i) => byte === initial[i])) throw new Error(`${name} did not draw`);
+      comparisons.push({ name, state, copies: actual.copies, parts: actual.parts,
+        referenceCopies: reference.copies, referenceParts: reference.parts });
+    }
     const device = scene.sceneStats().device;
-    return { first, second, busy, frames, surface, pixels, stats, frameSubmits, logs, device };
+    return { first, second, busy, frames, surface, pixels, stats, frameSubmits, logs, device, comparisons };
   });
   assert.deepEqual(errors, []);
+  for (const { name, state, copies, parts, referenceCopies, referenceParts } of result.comparisons) {
+    assert.deepEqual([referenceCopies, referenceParts], [2, 2], name);
+    assert.deepEqual([copies, parts], state ? [0, 0] : [2, 2], name);
+    console.log('PASS:', name, '256 RGBA pixels match, snapshots', copies, 'parts', parts);
+  }
   assert.equal(result.first, true);
   assert.equal(result.second, true);
   assert.equal(result.busy, false);

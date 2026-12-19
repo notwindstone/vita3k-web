@@ -116,7 +116,7 @@ function sceneClock() {
   };
 }
 
-async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false } = {}) {
+async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false, transient = false } = {}) {
   const queue = fakeQueue();
   let lose;
   const buffers = [], textures = [];
@@ -181,7 +181,7 @@ async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false } = {}
       requestDevice: async () => device }),
       getPreferredCanvasFormat: () => 'bgra8unorm' } },
     GPUShaderStage: { VERTEX: 1, FRAGMENT: 2 },
-    GPUTextureUsage: { TEXTURE_BINDING: 1, COPY_DST: 2, COPY_SRC: 4, RENDER_ATTACHMENT: 8 },
+    GPUTextureUsage: { TEXTURE_BINDING: 1, COPY_DST: 2, COPY_SRC: 4, RENDER_ATTACHMENT: 8, TRANSIENT_ATTACHMENT: transient ? 16 : 0 },
     GPUBufferUsage: { VERTEX: 1, INDEX: 2, UNIFORM: 4, STORAGE: 8, COPY_DST: 16, MAP_READ: 32 },
     GPUMapMode: { READ: 1 },
     vita3kWebOnGxmDevice: info => notices.push(info),
@@ -191,7 +191,9 @@ async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false } = {}
   await module.link(async specifier => {
     if (specifier === './gxp_shader_adapter.js')
       return new vm.SourceTextModule(`export async function createGXPShaderAdapter() {
-        return { translate: async gxp => ({ wgsl: typeof gxp === 'string' ? gxp : 'fixture' }) };
+        return { translate: async (gxp, { requireSnapshot }) => gxp.wgsl
+          ? requireSnapshot ? { wgsl: 'fragColorSnapshot' } : gxp
+          : { wgsl: typeof gxp === 'string' ? gxp : 'fixture' } };
       }`, { context });
     assert.equal(specifier, './gpu_queue.js');
     return new vm.SourceTextModule(await readFile(new URL('../web/gpu_queue.js', import.meta.url), 'utf8'), { context });
@@ -360,7 +362,7 @@ test('shader cache keys identify the compiler instantiated by the loader', { tim
   const built = existsSync(loader);
   const binary = built ? await readFile(new URL('gxp_compiler.wasm', loader)) : empty;
   const compilerURL = built ? loader.href :
-    'data:text/javascript,export default o => new Promise(resolve => o.instantiateWasm({}, resolve))%0A//compiler.mjs';
+    'data:text/javascript,export default o => new Promise(resolve => o.instantiateWasm({}, () => resolve({ _gxp_compile_snapshot() {}, _gxp_output_blend_state() { return 0; } })))%0A//compiler.mjs';
   const load = () => createGXPShaderAdapter({ compilerURL, nagaURL: 'naga', wasiShimURL: 'data:text/javascript,export {}' });
   let fetched = Uint8Array.of(1);
   t.mock.method(globalThis, 'fetch', async url => new Response(url === 'naga' ? empty : fetched));
@@ -379,7 +381,7 @@ test('shader cache keys identify the compiler instantiated by the loader', { tim
   }
   const store = { get(key) {
     keys.push(key[0]);
-    return success({ spirv: Uint8Array.of(1), wgsl: 'cached' });
+    return success({ spirv: Uint8Array.of(1), wgsl: 'cached', blendState: 1 });
   } };
   const db = { transaction: () => ({ objectStore: () => store }), close() {} };
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
@@ -395,6 +397,7 @@ test('shader cache keys identify the compiler instantiated by the loader', { tim
     assert.equal((await adapter.translate(new Uint8Array(156))).wgsl, 'cached');
   }
   assert.equal(keys.length, 3);
+  assert.match(keys[0], /^v2:/);
   assert.equal(keys[0], keys[1]);
   assert.notEqual(keys[0], keys[2]);
 });
@@ -974,10 +977,10 @@ test('a standalone scene submits on idle and device loss cancels a pending encod
 });
 
 function draw(indexOffset, id, indexSize = 2, { unit = 15, sampler = [0, 0, 0, 2, 2, 0],
-  streams = [[8, 24, 24]], attributes = [[0, 0, 0, 9, 2]], blend = Array(7).fill(0) } = {}) {
-  return [2, 1, 2, 0, 0, ...blend, ...Array(13).fill(0), 0,
+  streams = [[8, 24, 24]], attributes = [[0, 0, 0, 9, 2]], blend = Array(7).fill(0), count = 3, topology = 0 } = {}) {
+  return [2, 1, 2, 0, topology, ...blend, ...Array(13).fill(0), 0,
     streams.length, ...streams.flat(), attributes.length, ...attributes.flat(),
-    indexSize, 3, indexOffset, ...Array(8).fill(0), 256, 512, 768, 16, 1024, 16,
+    indexSize, count, indexOffset, ...Array(8).fill(0), 256, 512, 768, 16, 1024, 16,
     2, unit, id, ...sampler, 19, 3, 0, 0, 0, 2, 2, 0];
 }
 
@@ -1381,4 +1384,97 @@ test('idle submit failure releases resources and poisons future work', async () 
   assert.equal(notices.length, 1);
   await assert.rejects(scene.waitForCapacity(), /idle submit error/);
   assert.throws(() => scene.presentTarget(0x1000, () => {}, 0), /idle submit error/);
+});
+
+async function blendDraw({ fragment = 'fragColorSnapshot', stride = 8, indexSize = 2, topology = 0,
+  vertices = [[0, 0], [1, 0], [0, 1], [1, 1]], indices = [0,1,2,2,1,3, 0,1,2,2,1,3],
+  blend = [15, 0, 0, 1, 0, 1, 0], format = 0 }) {
+  const { scene, commands, queue, clock, textures } = await sceneFixture({ transient: true });
+  await scene.registerProgram(1, 'vertex', false);
+  await scene.registerProgram(2, fragment, true);
+  const base = (indices.length * indexSize + 3) & ~3;
+  const data = new Uint8Array(Math.max(1040, base + vertices.length * stride));
+  const Index = indexSize === 2 ? Uint16Array : Uint32Array;
+  new Index(data.buffer, 0, indices.length).set(indices);
+  const view = new DataView(data.buffer);
+  vertices.forEach(([x, y], i) => {
+    view.setFloat32(base + stride * i, x, true);
+    view.setFloat32(base + stride * i + 4, y, true);
+  });
+  const pass = colorPass(0x1000, 1, 1, 2).slice(0, -1);
+  pass[2] = format;
+  pass[5] = 1;
+  const words = draw(0, 1, indexSize, { blend, topology, count: indices.length, streams: [[stride, base, stride * vertices.length]] });
+  const start = textures.length;
+  assert(scene.trySubmitScene(commands(...pass, ...words, 4), data, empty));
+  clock.advance(24);
+  await queue.drain();
+  const encoded = queue.submissions[0][0];
+  const passes = encoded.filter(([name]) => name === 'pass').map(([, p]) => p);
+  return { passes, draws: passes.flatMap(p => p.draws), stats: scene.sceneStats(),
+    copies: encoded.filter(([name]) => name === 'copy').length, textures: textures.slice(start) };
+}
+
+for (const [stride, indexSize] of [[8, 2], [12, 4], [10, 2], [14, 4]]) {
+  test(`snapshot quads split at the overlap, stride ${stride}, index bytes ${indexSize}`, async () => {
+    const { draws, copies, stats } = await blendDraw({ stride, indexSize });
+    assert.deepEqual(draws, [[6, 1, 0], [6, 1, 6]]);
+    assert.equal(copies, 2);
+    assert.equal(stats.drawParts, 2);
+  });
+}
+
+test('disjoint triangle bounds grow in both directions and retain the first triangle', async () => {
+  const vertices = [];
+  for (let i = 0; i < 200; ++i) {
+    const x = i & 1 ? i * 2 : -i * 2;
+    vertices.push([x, 0], [x + 1, 0], [x, 1]);
+  }
+  const indices = vertices.map((_, i) => i);
+  assert.deepEqual((await blendDraw({ vertices, indices })).draws, [[600, 1, 0]]);
+  indices.push(0, 1, 2);
+  assert.deepEqual((await blendDraw({ vertices, indices })).draws, [[600, 1, 0], [3, 1, 600]]);
+});
+
+test('strip restarts at an even triangle and retains the two connecting indices', async () => {
+  const { draws } = await blendDraw({ topology: 1, indices: [0,1,2,3,0,1] });
+  assert.deepEqual(draws, [[4, 1, 0], [4, 1, 2]]);
+});
+
+const lowered = { wgsl: 'source', blendState: 0x10000002 | 7 << 2 | 1 << 6 | 1 << 9 | 4 << 12 | 5 << 16 | 1 << 20 | 5 << 24 };
+test('hardware blending intersects guest and SOP masks and keeps transient depth in one pass', async () => {
+  const { passes, copies, stats, textures } = await blendDraw({ fragment: lowered, blend: [11, 0, 0, 1, 0, 1, 0] });
+  assert.equal(passes.length, 1);
+  assert.equal(copies, 0);
+  assert.equal(stats.colorSnapshots, 0);
+  assert.equal(stats.drawParts, 0);
+  assert.equal(textures.length, 2);
+  const depth = passes[0].descriptor.depthStencilAttachment;
+  assert.equal(depth.depthStoreOp, 'discard');
+  assert.equal(depth.view.texture.descriptor.usage, 8 | 16);
+  const target = passes[0].pipeline.descriptor.fragment.targets[0];
+  assert.equal(target.writeMask, 5);
+  assert.equal(target.blend.color.srcFactor, 'src-alpha');
+  assert.equal(target.blend.color.dstFactor, 'one-minus-src-alpha');
+  assert.equal(target.blend.alpha.srcFactor, 'one');
+  assert.equal(target.blend.alpha.dstFactor, 'one-minus-src-alpha');
+});
+
+test('incompatible targets and guest blends select the snapshot shader during lookahead and draw', async () => {
+  for (const options of [{ format: 0x01000000 }, { format: 0x60800000 }, { blend: [15, 2, 1, 1, 1, 1, 0] }]) {
+    const { passes, copies, stats } = await blendDraw({ ...options, fragment: lowered });
+    assert.equal(copies, 2);
+    assert.equal(stats.drawParts, 2);
+    assert.equal(passes[0].descriptor.depthStencilAttachment.depthStoreOp, 'store');
+    assert.equal(passes[0].descriptor.depthStencilAttachment.view.texture.descriptor.usage, 8);
+    assert.equal(passes[2].descriptor.depthStencilAttachment.depthStoreOp, 'discard');
+    assert.equal(passes[2].pipeline.descriptor.fragment.module.code, 'fragColorSnapshot');
+  }
+});
+
+test('dead reads preserve guest blending and contradictory metadata rejects registration', async () => {
+  const { passes, copies } = await blendDraw({ fragment: { wgsl: 'dead', blendState: 1 }, blend: [15, 2, 1, 1, 1, 1, 0] });
+  assert.equal(copies, 0);
+  assert.equal(passes[0].pipeline.descriptor.fragment.targets[0].blend.color.operation, 'subtract');
+  await assert.rejects(blendDraw({ fragment: { ...lowered, wgsl: 'fragColorSnapshot' } }), /combines a color snapshot/);
 });

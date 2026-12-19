@@ -18,6 +18,7 @@
 
 #include <shader/spirv_recompiler.h>
 #include <shader/webgpu_spirv.h>
+#include "webgpu_blend_lower.h"
 #include <shader/uniform_block.h>
 #include <shader/usse_disasm.h>
 #include <shader/usse_program_analyzer.h>
@@ -105,6 +106,7 @@ struct VarToReg {
 };
 
 struct TranslationState {
+    WebGPUBlend blend;
     std::string hash;
     spv::Id last_frag_data_id = spv::NoResult;
     spv::Id color_attachment_id = spv::NoResult;
@@ -697,7 +699,7 @@ static void create_fragment_inputs(spv::Builder &b, SpirvShaderParameters &param
         }
     }
 
-    if (program.is_frag_color_used()) {
+    if (program.is_frag_color_used() && !translation_state.blend.state) {
         // There might be a chance that this shader also reads from OUTPUT bank. We will load last state frag data
         spv::Id source = spv::NoResult;
 
@@ -1448,9 +1450,8 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
 
 static void generate_shader_body(spv::Builder &b, const SpirvShaderParameters &parameters, const SceGxmProgram &program,
     const FeatureState &features, utils::SpirvUtilFunctions &utils, spv::Function *begin_hook_func, spv::Function *end_hook_func,
-    const NonDependentTextureQueryCallInfos &texture_queries, const spv::Id render_info_id, spv::Function *spv_func_main, std::vector<spv::Id> &interfaces) {
-    // Do texture queries
-    usse::convert_gxp_usse_to_spirv(b, program, features, parameters, utils, begin_hook_func, end_hook_func, texture_queries, render_info_id, spv_func_main, interfaces);
+    const NonDependentTextureQueryCallInfos &texture_queries, TranslationState &state, spv::Function *spv_func_main) {
+    usse::convert_gxp_usse_to_spirv(b, program, features, parameters, utils, begin_hook_func, end_hook_func, texture_queries, state.render_info_id, spv_func_main, state.interfaces, state.blend);
 }
 
 static spv::Function *make_frag_finalize_function(spv::Builder &b, const SpirvShaderParameters &parameters,
@@ -1976,7 +1977,7 @@ static SpirvCode convert_gxp_to_spirv_impl(const SceGxmProgram &program, const s
             std::stringstream *previous;
             ~RestoreDisasmStorage() { disasm::disasm_storage = previous; }
         } restore{ std::exchange(disasm::disasm_storage, dumper ? &disasm_dump.emplace() : nullptr) };
-        generate_shader_body(b, parameters, program, features, utils, begin_hook_func, end_hook_func, texture_queries, translation_state.render_info_id, spv_func_main, translation_state.interfaces);
+        generate_shader_body(b, parameters, program, features, utils, begin_hook_func, end_hook_func, texture_queries, translation_state, spv_func_main);
     } else {
         generate_update_mask_body(b, translation_state);
     }
@@ -2120,6 +2121,11 @@ GeneratedShader convert_gxp(const SceGxmProgram &program, const std::string &sha
     }
 
     GeneratedShader shader{};
+    if (target == Target::SpirVWebGPU && features.sampled_fragcolor && program.is_fragment() && program.is_frag_color_used()
+        && !hints.require_color_snapshot && !maskupdate && gxm::get_base_format(hints.color_format) != SCE_GXM_COLOR_BASE_FORMAT_F32F32) {
+        translation_state.blend = analyze_webgpu_blend(program);
+        shader.webgpu_blend_state = translation_state.blend.state;
+    }
     shader.spirv = convert_gxp_to_spirv_impl(program, shader_hash, features, translation_state, force_shader_debug, dumper);
 
     if (target == Target::SpirVWebGPU)

@@ -196,13 +196,15 @@ bool create(std::unique_ptr<FragmentProgram> &fp, State &state, const SceGxmProg
     switch (state.current_backend) {
 #ifdef VITA3K_BROWSER_GXM
     case Backend::WebGPU: {
-        // The guest descriptor is retained verbatim in guest units and packed
-        // into every draw that binds this program; only shapes no WebGPU
-        // pipeline can express are rejected, at creation time, exactly like the
-        // previous all-or-nothing rejection.
         auto fragment = std::make_unique<browser::WebGPUFragmentProgram>();
         auto &data = *fragment->data;
         data.blend = browser::webgpu_blend_state_from_guest(blend);
+        if (program.is_native_color()) {
+            // As on Vulkan, native color already includes the guest blend.
+            const auto mask = data.blend.color_mask;
+            data.blend = browser::webgpu_default_blend_state();
+            data.blend.color_mask = mask;
+        }
         if (!browser::webgpu_blend_state_supported(data.blend)) {
             LOG_ERROR("WebGPU GXM unsupported fragment blend state: colorMask={:#x} colorFunc={} alphaFunc={} colorSrc={} colorDst={} alphaSrc={} alphaDst={}",
                 data.blend.color_mask, data.blend.color_func, data.blend.alpha_func,

@@ -261,7 +261,17 @@ export async function registerProgram(id, gxp, fragment) {
   if (programs.has(id)) return;
   if (deviceState !== 'active') throw new Error('WebGPU device lost; restart the run');
   const textureFormats = new Uint32Array(32).fill(0x0c000000); // RGBA8 after producer decode
-  const { wgsl } = await compiler.translate(gxp, { textureFormats });
+  const program = await compileProgram(id, gxp, fragment, textureFormats, false);
+  // Submission is synchronous and the same program can target multiple formats.
+  if (program.loweredBlend) {
+    program.snapshot = await compileProgram(id, gxp, fragment, textureFormats, true);
+    if (!program.snapshot.readsColor) throw new Error(`GXP ${id} missing snapshot variant`);
+  }
+  programs.set(id, program);
+}
+
+async function compileProgram(id, gxp, fragment, textureFormats, requireSnapshot) {
+  const { wgsl, blendState = 0 } = await compiler.translate(gxp, { textureFormats, requireSnapshot });
   // ?gxmTrace=N (gxm_webgpu_bridge.cpp): also print each translated program.
   if (traceShaders) log(`[gxm-trace] program ${id} ${fragment ? 'fragment' : 'vertex'} WGSL:\n${wgsl}`);
   // Translation failures are local to this program. Keep shader validation
@@ -287,7 +297,25 @@ export async function registerProgram(id, gxp, fragment) {
   }
   if (readsColor && texMask === 0xffff && device.limits.maxSampledTexturesPerShaderStage < 17)
     throw new Error('GXP requires 16 fragment textures plus a color snapshot');
-  programs.set(id, { module, fragment, readsColor, texMask });
+  const loweredBlend = fragment && (blendState & 3) === 2 ? {
+    writeMask: blendState >>> 2 & 15,
+    unormOnly: !!(blendState & (1 << 28)),
+    blend: {
+      color: blendComponent(blendState >>> 6 & 7, blendState >>> 12 & 15, blendState >>> 16 & 15),
+      alpha: blendComponent(blendState >>> 9 & 7, blendState >>> 20 & 15, blendState >>> 24 & 15),
+    },
+  } : null;
+  if (readsColor && loweredBlend) throw new Error(`GXP ${id} combines a color snapshot with hardware blending`);
+  return { module, fragment, readsColor, texMask, loweredBlend };
+}
+
+function fragmentFor(target, fs, colorFunc, alphaFunc) {
+  const program = programs.get(fs);
+  // SOP quantizes both the snapshot and the result to eight bits. Even
+  // rgb10a2unorm would retain different values between overlapping draws.
+  if (program?.loweredBlend && (colorFunc || alphaFunc || (program.loweredBlend.unormOnly && target.gpuFormat !== 'rgba8unorm')))
+    return program.snapshot;
+  return program;
 }
 
 export function attachCanvas(offscreen) {
@@ -449,7 +477,7 @@ function sameWords(stored, words, length) {
   return true;
 }
 let lastPipelineEntry = null;
-function cachedPipeline(target, depth) {
+function cachedPipeline(target, depth, fragment) {
   pipelineWords[pipelineLength++] = target.formatId;
   pipelineWords[pipelineLength++] = depth ? depth.formatId : 0;
   if (lastPipelineEntry && sameWords(lastPipelineEntry.words, pipelineWords, pipelineLength))
@@ -463,7 +491,7 @@ function cachedPipeline(target, depth) {
         return lastPipelineEntry.pipeline;
       }
   } else pipelines.set(key, bucket = []);
-  const pipeline = createPipeline(describePipeline(), target, depth);
+  const pipeline = createPipeline(describePipeline(), target, depth, fragment);
   lastPipelineEntry = { words: pipelineWords.slice(0, pipelineLength), pipeline };
   bucket.push(lastPipelineEntry);
   return pipeline;
@@ -489,8 +517,8 @@ function blendComponent(func, src, dst) {
   return { operation, srcFactor: blendFactors[src], dstFactor: blendFactors[dst] };
 }
 
-function createPipeline(d, target, depth) {
-  const vertex = programs.get(d.vs), fragment = programs.get(d.fs);
+function createPipeline(d, target, depth, fragment) {
+  const vertex = programs.get(d.vs);
   if (!vertex || !fragment) throw new Error(`draw with unregistered program ${d.vs}/${d.fs}`);
   const buffers = d.streams.map(stream => ({ arrayStride: stream.stride, stepMode: 'vertex', attributes: [] }));
   for (const a of d.attributes) {
@@ -499,12 +527,13 @@ function createPipeline(d, target, depth) {
     buffers[a.stream].attributes.push({ shaderLocation: a.location, offset: a.offset, format });
   }
   const colorMask = d.blend[0];
-  const writeMask = (colorMask & 2 ? 1 : 0) | (colorMask & 4 ? 2 : 0) | (colorMask & 8 ? 4 : 0) | (colorMask & 1 ? 8 : 0);
+  let writeMask = (colorMask & 2 ? 1 : 0) | (colorMask & 4 ? 2 : 0) | (colorMask & 8 ? 4 : 0) | (colorMask & 1 ? 8 : 0);
   const [, colorFunc, alphaFunc, colorSrc, colorDst, alphaSrc, alphaDst] = d.blend;
+  if (fragment.loweredBlend) writeMask &= fragment.loweredBlend.writeMask;
   const blend = colorFunc || alphaFunc ? {
     color: blendComponent(colorFunc, colorSrc, colorDst),
     alpha: blendComponent(alphaFunc, alphaSrc, alphaDst),
-  } : undefined;
+  } : fragment.loweredBlend?.blend;
   const face = s => ({ compare: compareFuncs[s[0]], failOp: stencilOps[s[1]],
     depthFailOp: stencilOps[s[2]], passOp: stencilOps[s[3]] });
   const hasStencil = depth && depth.format === 'depth24plus-stencil8';
@@ -910,9 +939,15 @@ function drawParts(data, indexOffset, indexSize, indexCount, streamOffsets) {
   if (position < 0) return 1;
   const stream = w[position + 1], stride = w[strides + stream], base = streamOffsets[stream] + w[position + 2];
   const flat = w[position + 4] < 3;
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-  const index = k => indexSize === 2 ? view.getUint16(indexOffset + k * 2, true) : view.getUint32(indexOffset + k * 4, true);
+  const start = data.byteOffset + base, indexStart = data.byteOffset + indexOffset;
+  const positions = ((start | stride) & 3) === 0
+    ? new Float32Array(data.buffer, start, Math.floor((data.byteLength - base) / 4)) : null;
+  const indices = indexStart % indexSize ? null : indexSize === 2
+    ? new Uint16Array(data.buffer, indexStart, indexCount) : new Uint32Array(data.buffer, indexStart, indexCount);
+  const view = positions && indices ? null : new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const p = partTriangles;
   let parts = 0, inPart = 0, z = NaN;
+  let partMinX = Infinity, partMinY = Infinity, partMaxX = -Infinity, partMaxY = -Infinity;
   partStarts[0] = 0;
   for (let t = 0; t < triangles; ++t) {
     const k = topology === 0 ? t * 3 : t;
@@ -923,49 +958,80 @@ function drawParts(data, indexOffset, indexSize, indexCount, streamOffsets) {
       partStarts[++parts] = t - keep;
       partTriangles.copyWithin(0, (inPart - keep) * triangleStride, inPart * triangleStride);
       inPart = keep;
+      partMinX = partMinY = Infinity; partMaxX = partMaxY = -Infinity;
     }
     const at = inPart * triangleStride;
     for (let v = 0; v < 3; ++v) {
-      const offset = base + index(k + v) * stride;
-      partTriangles[at + v * 2] = view.getFloat32(offset, true);
-      partTriangles[at + v * 2 + 1] = view.getFloat32(offset + 4, true);
-      if (flat) continue;
-      const vz = view.getFloat32(offset + 8, true);
+      const index = indices ? indices[k + v] : indexSize === 2
+        ? view.getUint16(indexOffset + (k + v) * 2, true) : view.getUint32(indexOffset + (k + v) * 4, true);
+      const offset = index * stride;
+      let vz;
+      if (positions) {
+        const word = offset / 4;
+        if (word + (flat ? 2 : 3) > positions.length) throw new RangeError('invalid GXM position range');
+        p[at + v * 2] = positions[word];
+        p[at + v * 2 + 1] = positions[word + 1];
+        if (flat) continue;
+        vz = positions[word + 2];
+      } else {
+        p[at + v * 2] = view.getFloat32(base + offset, true);
+        p[at + v * 2 + 1] = view.getFloat32(base + offset + 4, true);
+        if (flat) continue;
+        vz = view.getFloat32(base + offset + 8, true);
+      }
       if (t === 0 && v === 0) z = vz;
       else if (vz !== z) return 1;
     }
-    const p = partTriangles;
-    p[at + 6] = Math.min(p[at], p[at + 2], p[at + 4]);
-    p[at + 7] = Math.min(p[at + 1], p[at + 3], p[at + 5]);
-    p[at + 8] = Math.max(p[at], p[at + 2], p[at + 4]);
-    p[at + 9] = Math.max(p[at + 1], p[at + 3], p[at + 5]);
+    let minX = p[at], minY = p[at + 1], maxX = minX, maxY = minY;
+    for (let j = at + 2; j < at + 6; j += 2) {
+      const x = p[j], y = p[j + 1];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    p[at + 6] = minX; p[at + 7] = minY;
+    p[at + 8] = maxX; p[at + 9] = maxY;
     let overlaps = false;
-    for (let other = 0; other < inPart && !overlaps; ++other)
-      overlaps = boundsOverlap(p, at, other * triangleStride);
+    if (inPart) {
+      // Keep the most recent triangle outside the running bounds. A quad's
+      // second triangle shares the first one's box, even in a disjoint row.
+      const first = minX < partMaxX && maxX > partMinX && minY < partMaxY && maxY > partMinY ? 0 : at - triangleStride;
+      for (let other = first; other < at; other += triangleStride) {
+        if (minX < p[other + 8] && maxX > p[other + 6] && minY < p[other + 9] && maxY > p[other + 7]
+            && trianglesOverlap(p, at, other)) {
+          overlaps = true;
+          break;
+        }
+      }
+    }
     if (overlaps && topology === 1 && (t & 1)) {
       // An odd strip triangle starts no part: the new part begins one
       // triangle early, so that triangle must not overlap this one.
-      if (inPart < 2 || boundsOverlap(p, at - triangleStride, at)) return 1;
+      if (inPart < 2 || trianglesOverlap(p, at - triangleStride, at)) return 1;
       if (parts + 1 >= partStarts.length - 1) return 1;
       partStarts[++parts] = t - 1;
       p.copyWithin(0, at - triangleStride, at + triangleStride);
-      inPart = 2;
-      continue;
-    }
-    if (overlaps) {
+      inPart = 1;
+      partMinX = partMinY = Infinity; partMaxX = partMaxY = -Infinity;
+    } else if (overlaps) {
       if (parts + 1 >= partStarts.length - 1) return 1;
       partStarts[++parts] = t;
       p.copyWithin(0, at, at + triangleStride);
       inPart = 0;
+      partMinX = partMinY = Infinity; partMaxX = partMaxY = -Infinity;
+    }
+    if (inPart) {
+      const prev = (inPart - 1) * triangleStride;
+      if (p[prev + 6] < partMinX) partMinX = p[prev + 6];
+      if (p[prev + 7] < partMinY) partMinY = p[prev + 7];
+      if (p[prev + 8] > partMaxX) partMaxX = p[prev + 8];
+      if (p[prev + 9] > partMaxY) partMaxY = p[prev + 9];
     }
     ++inPart;
   }
   partStarts[++parts] = triangles;
   return parts;
-}
-function boundsOverlap(t, a, b) {
-  return t[a + 6] < t[b + 8] && t[a + 8] > t[b + 6]
-    && t[a + 7] < t[b + 9] && t[a + 9] > t[b + 7] && trianglesOverlap(t, a, b);
 }
 // Whether two triangles (x, y triples at a and b) share interior area:
 // separating axis test on their six edge normals. Shared edges, degenerate
@@ -975,16 +1041,20 @@ function trianglesOverlap(t, a, b) {
     const s = side ? b : a;
     for (let e = 0; e < 3; ++e) {
       const x0 = t[s + e * 2], y0 = t[s + e * 2 + 1];
-      const x1 = t[s + ((e + 1) % 3) * 2], y1 = t[s + ((e + 1) % 3) * 2 + 1];
+      const next = e === 2 ? s : s + e * 2 + 2;
+      const x1 = t[next], y1 = t[next + 1];
       const nx = y0 - y1, ny = x1 - x0;
-      const length = Math.hypot(nx, ny);
-      if (!(length > 1e-6)) return false;
+      const lenSq = nx * nx + ny * ny;
+      if (!(lenSq > 1e-12)) return false;
       let minA = Infinity, maxA = -Infinity, minB = Infinity, maxB = -Infinity;
       for (let v = 0; v < 3; ++v) {
         const pa = t[a + v * 2] * nx + t[a + v * 2 + 1] * ny, pb = t[b + v * 2] * nx + t[b + v * 2 + 1] * ny;
-        minA = Math.min(minA, pa); maxA = Math.max(maxA, pa); minB = Math.min(minB, pb); maxB = Math.max(maxB, pb);
+        if (pa < minA) minA = pa;
+        if (pa > maxA) maxA = pa;
+        if (pb < minB) minB = pb;
+        if (pb > maxB) maxB = pb;
       }
-      const epsilon = 1e-3 * length; // a thousandth of a unit along the normal
+      const epsilon = 1e-3 * Math.sqrt(lenSq); // a thousandth of a unit along the normal
       if (!(maxA > minB + epsilon && maxB > minA + epsilon)) return false;
     }
   }
@@ -1042,7 +1112,7 @@ function conflicts(words) {
 // GXS2 can interleave mip uploads and draws. Resolve direct surface aliases
 // before opening the pass, even on a texture group cache hit. The final
 // color read also tells us when scratch depth can be discarded.
-function preparePass(encoder, words, cursor, maySplit) {
+function preparePass(encoder, words, cursor, target, maySplit) {
   if (!maySplit && !downscaledTargets) return -1;
   let lastSplit = -1;
   while (cursor < words.length) {
@@ -1055,7 +1125,7 @@ function preparePass(encoder, words, cursor, maySplit) {
       continue;
     }
     if (command !== 2) throw new Error(`unexpected GXM command ${command} in pass`);
-    const fs = words[cursor + 1];
+    const split = maySplit && fragmentFor(target, words[cursor + 1], words[cursor + 5], words[cursor + 6])?.readsColor;
     cursor = drawUnitsAt(words, cursor);
     const units = words[cursor++];
     const end = cursor + units * textureUnitWords;
@@ -1066,7 +1136,7 @@ function preparePass(encoder, words, cursor, maySplit) {
       if (source) ensureResolved(encoder, source);
     }
     cursor = end;
-    if (maySplit && programs.get(fs)?.readsColor) lastSplit = cursor;
+    if (split) lastSplit = cursor;
   }
   return lastSplit;
 }
@@ -1119,7 +1189,7 @@ function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
         encoder.copyTextureToTexture({ texture: sampled(target).texture }, { texture: target.snapshot.texture },
           [width, height]);
       }
-      lastSplit = preparePass(encoder, words, cursor, depthMode === 1 && (snapshot & 2) !== 0);
+      lastSplit = preparePass(encoder, words, cursor, target, depthMode === 1 && (snapshot & 2) !== 0);
       const passSplits = lastSplit !== -1;
       depth = depthMode ? depthAttachmentFor(target, depthMode, depthFormat, depthAddress, stencilAddress, passSplits) : null;
       // Guest depth contents exist only once this surface was stored.
@@ -1179,11 +1249,11 @@ function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
       // the target is copied and the pass resumes with everything loaded.
       // Where the draw's own triangles overlap, it is drawn in parts, each
       // with a new copy: a later triangle blends over an earlier one.
-      const vertex = programs.get(pipelineWords[0]), fragment = programs.get(pipelineWords[1]);
+      const vertex = programs.get(pipelineWords[0]), fragment = fragmentFor(target, pipelineWords[1], pipelineWords[5], pipelineWords[6]);
       const readsColor = fragment?.readsColor;
       const strip = pipelineWords[3] === 1;
       const parts = readsColor ? drawParts(data, indexOffset, indexSize, indexCount, streamOffsets) : 1;
-      const pipeline = cachedPipeline(target, depth);
+      const pipeline = cachedPipeline(target, depth, fragment);
       if (readsColor && !target.fragColor) {
         const texture = device.createTexture({ size: [target.gpuWidth, target.gpuHeight], format: target.gpuFormat,
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });

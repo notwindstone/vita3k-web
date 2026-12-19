@@ -16,6 +16,7 @@ add_library(
 	src/usse_translator_entry.cpp
 	src/usse_utilities.cpp
 	src/spirv_recompiler.cpp
+	src/webgpu_blend_lower.cpp
 )
 
 target_include_directories(shader PUBLIC include)

@@ -61,11 +61,13 @@ struct Hints {
     // - when sampling, we need to know the component count of a texture
     SceGxmTextureFormat vertex_textures[SCE_GXM_MAX_TEXTURE_UNITS];
     SceGxmTextureFormat fragment_textures[SCE_GXM_MAX_TEXTURE_UNITS];
+    bool require_color_snapshot = false;
 };
 
 struct GeneratedShader {
     std::string glsl;
     usse::SpirvCode spirv;
+    uint32_t webgpu_blend_state = 0;
 };
 
 // Dump generated SPIR-V disassembly up to this point

@@ -13,13 +13,13 @@
 #define EXPORT
 #endif
 
-static shader::usse::SpirvCode output;
+static shader::GeneratedShader result;
 static std::string error;
 extern "C" {
 // Formats is either null (RGBA8), or 32 uint32 values: vertex[16], fragment[16].
 // Return 0 on success. Output/error remain owned here until the next compile.
-EXPORT int gxp_compile(const uint8_t *bytes, uint32_t size, const uint32_t *formats) {
-    output.clear(); error.clear();
+static int compile(const uint8_t *bytes, uint32_t size, const uint32_t *formats, bool require_snapshot) {
+    result = {}; error.clear();
     try {
         if (!bytes || size < sizeof(SceGxmProgram) || size > 16*1024*1024)
             throw std::runtime_error("GXP size out of range");
@@ -31,36 +31,49 @@ EXPORT int gxp_compile(const uint8_t *bytes, uint32_t size, const uint32_t *form
         FeatureState features{};
         features.sampled_fragcolor = true;
         shader::Hints hints{};
+        hints.require_color_snapshot = require_snapshot;
         hints.color_format = SCE_GXM_COLOR_FORMAT_A8B8G8R8;
         for (size_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; ++i) {
             hints.vertex_textures[i] = formats ? static_cast<SceGxmTextureFormat>(formats[i]) : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
             hints.fragment_textures[i] = formats ? static_cast<SceGxmTextureFormat>(formats[SCE_GXM_MAX_TEXTURE_UNITS+i]) : SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
         }
-        output = shader::convert_gxp(program, "webgpu-runtime", features, shader::Target::SpirVWebGPU, hints).spirv;
-        if (output.empty()) throw std::runtime_error("Compiler produced no SPIR-V");
+        result = shader::convert_gxp(program, "webgpu-runtime", features, shader::Target::SpirVWebGPU, hints);
+        if (result.spirv.empty()) throw std::runtime_error("Compiler produced no SPIR-V");
         return 0;
     } catch (const std::exception &e) { error = e.what(); return 1; }
 }
-EXPORT const uint32_t *gxp_output_data() { return output.data(); }
-EXPORT uint32_t gxp_output_size() { return output.size()*4; }
+EXPORT int gxp_compile(const uint8_t *bytes, uint32_t size, const uint32_t *formats) {
+    return compile(bytes, size, formats, false);
+}
+EXPORT int gxp_compile_snapshot(const uint8_t *bytes, uint32_t size, const uint32_t *formats) {
+    return compile(bytes, size, formats, true);
+}
+EXPORT const uint32_t *gxp_output_data() { return result.spirv.data(); }
+EXPORT uint32_t gxp_output_size() { return result.spirv.size()*4; }
+EXPORT uint32_t gxp_output_blend_state() { return result.webgpu_blend_state; }
 EXPORT const char *gxp_error() { return error.c_str(); }
 }
 #ifndef __EMSCRIPTEN__
 int main(int argc, char **argv) {
-    if (argc != 3) { std::cerr << "usage: gxp_compile input.gxp output.spv\n"; return 2; }
+    const bool snapshot = argc > 1 && std::strcmp(argv[1], "--snapshot") == 0;
+    if (argc != (snapshot ? 4 : 3)) { std::cerr << "usage: gxp_compile [--snapshot] input.gxp output.spv\n"; return 2; }
+    if (snapshot) ++argv;
     std::ifstream in(argv[1], std::ios::binary | std::ios::ate);
     if (!in || in.tellg() < 0 || in.tellg() > 16*1024*1024) return 2;
     std::vector<uint8_t> bytes(static_cast<size_t>(in.tellg()));
     in.seekg(0); in.read(reinterpret_cast<char *>(bytes.data()), bytes.size());
-    if (!in || gxp_compile(bytes.data(), bytes.size(), nullptr)) {
+    if (!in || compile(bytes.data(), bytes.size(), nullptr, snapshot)) {
         std::cerr << error << '\n'; return 1;
     }
     std::string disassembly;
-    shader::spirv_disasm_print(output, &disassembly);
+    shader::spirv_disasm_print(result.spirv, &disassembly);
     std::ofstream(std::string(argv[2])+".txt") << disassembly;
     std::ofstream out(argv[2], std::ios::binary);
-    out.write(reinterpret_cast<const char *>(output.data()), output.size()*4);
-    std::cout << "Translated GXP to " << output.size() << " SPIR-V words\n";
+    out.write(reinterpret_cast<const char *>(result.spirv.data()), result.spirv.size()*4);
+    std::cout << "Translated GXP to " << result.spirv.size() << " SPIR-V words";
+    if (snapshot || result.webgpu_blend_state)
+        std::cout << " (blendState=0x" << std::hex << result.webgpu_blend_state << ')';
+    std::cout << '\n';
     return out ? 0 : 1;
 }
 #endif

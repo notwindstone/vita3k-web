@@ -2,8 +2,18 @@
 // No fetches to a compilation server, native executable, or shader lookup table.
 // One instance is synchronous/non-reentrant during compilation; use a Worker for
 // untrusted inputs/time limits. The native GXP decoder is not a hardened parser.
-const COMPILER_VERSION = 'v1';
+const COMPILER_VERSION = 'v2';
 const translation = 'Vita3K USSE Wasm -> SPIR-V -> Naga WASI WGSL';
+
+function validBlendState(s, requireSnapshot) {
+  if (!Number.isInteger(s) || (s >>> 0) !== s) return false;
+  if (s === 0 || s === 1) return true;
+  const cop = (s >>> 6) & 7, aop = (s >>> 9) & 7;
+  return !requireSnapshot && (s & 3) === 2 && (s >>> 28) === 1 && ((s >>> 2) & 15) !== 0
+    && cop >= 1 && cop <= 5 && aop >= 1 && aop <= 5
+    && ((s >>> 12) & 15) <= 11 && ((s >>> 16) & 15) <= 11
+    && ((s >>> 20) & 15) <= 11 && ((s >>> 24) & 15) <= 11;
+}
 
 function openShaderCache() {
   return new Promise((resolve, reject) => {
@@ -72,6 +82,12 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
     opening.then(db => db?.close());
     throw error;
   });
+  for (const name of ['_gxp_output_blend_state', '_gxp_compile_snapshot']) {
+    if (typeof compiler[name] !== 'function') {
+      opening.then(db => db?.close());
+      throw new Error(`Incompatible GXP compiler: missing ${name}`);
+    }
+  }
   const { WASI, File, OpenFile, PreopenDirectory } = shim;
   const decoder = new TextDecoder();
   cache = await opening;
@@ -91,7 +107,7 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
     } catch (error) { disableCache(error); }
   }
   return {
-    async translate(gxp, { textureFormats } = {}) {
+    async translate(gxp, { textureFormats, requireSnapshot = false } = {}) {
       if (!(gxp instanceof Uint8Array) || gxp.byteLength < 156 || gxp.byteLength > 16*1024*1024)
         throw new TypeError('Expected GXP bytes (156 bytes to 16 MiB)');
       if (textureFormats !== undefined && (!(textureFormats instanceof Uint32Array) || textureFormats.length !== 32))
@@ -103,10 +119,10 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
         textureFormats = textureFormats?.slice();
         try {
           const digest = await crypto.subtle.digest('SHA-256', gxp);
-          key = [versionKey, digest, textureFormats?.join(',') ?? ''];
+          key = [versionKey, digest, textureFormats?.join(',') ?? '', +requireSnapshot];
           const hit = await readShader(cache, key);
-          if (hit?.spirv instanceof Uint8Array && hit.spirv.length && typeof hit.wgsl === 'string' && hit.wgsl.trim())
-            return { spirv: hit.spirv, wgsl: hit.wgsl, translation };
+          if (hit?.spirv instanceof Uint8Array && hit.spirv.length && typeof hit.wgsl === 'string' && hit.wgsl.trim() && validBlendState(hit.blendState, requireSnapshot))
+            return { spirv: hit.spirv, wgsl: hit.wgsl, blendState: hit.blendState, translation };
         } catch (error) { disableCache(error); }
       }
       const ptr = compiler._malloc(gxp.length);
@@ -115,14 +131,16 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
         if (ptr) compiler._free(ptr);
         throw new Error('Shader compiler allocation failed');
       }
-      let spirv;
+      let spirv, blendState;
       try {
         compiler.HEAPU8.set(gxp, ptr);
         if (hints) compiler.HEAPU32.set(textureFormats, hints/4);
-        if (compiler._gxp_compile(ptr, gxp.length, hints))
+        const compile = requireSnapshot ? compiler._gxp_compile_snapshot : compiler._gxp_compile;
+        if (compile(ptr, gxp.length, hints))
           throw new Error(compiler.UTF8ToString(compiler._gxp_error()));
         const start = compiler._gxp_output_data(), length = compiler._gxp_output_size();
         spirv = compiler.HEAPU8.slice(start, start+length);
+        blendState = compiler._gxp_output_blend_state() >>> 0;
       } finally { compiler._free(ptr); if (hints) compiler._free(hints); }
       // Fresh, isolated in-memory filesystem and Naga instance per invocation.
       // No host filesystem, environment, or inherited WASI descriptors exposed.
@@ -141,11 +159,11 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
           const tx = cache.transaction('shaders', 'readwrite');
           tx.onerror = () => disableCache(tx.error);
           tx.onabort = () => disableCache(tx.error);
-          const putReq = tx.objectStore('shaders').put({ spirv, wgsl }, key);
+          const putReq = tx.objectStore('shaders').put({ spirv, wgsl, blendState }, key);
           putReq.onerror = () => {};
         } catch (error) { disableCache(error); }
       }
-      return { spirv, wgsl, translation };
+      return { spirv, wgsl, blendState, translation };
     },
   };
 }

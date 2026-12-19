@@ -16,6 +16,8 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include <shader/usse_translator_entry.h>
+#include <shader/usse_utilities.h>
+#include "webgpu_blend_lower.h"
 
 #include <gxm/types.h>
 #include <shader/decoder_detail.h>
@@ -866,6 +868,11 @@ static std::optional<const USSEMatcher<V>> DecodeUSSE(uint64_t instruction) {
     return iter != table.end() ? std::optional<const USSEMatcher<V>>(*iter) : std::nullopt;
 }
 
+std::string_view decoded_usse_name(uint64_t instruction) {
+    const auto decoder = DecodeUSSE<USSETranslatorVisitor>(instruction);
+    return decoder ? decoder->GetName() : "";
+}
+
 //
 // Decoder/translator usage
 //
@@ -1071,8 +1078,14 @@ spv::Function *USSERecompiler::compile_program_function() {
 
 void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, const FeatureState &features, const SpirvShaderParameters &parameters, utils::SpirvUtilFunctions &utils,
     spv::Function *begin_hook_func, spv::Function *end_hook_func, const NonDependentTextureQueryCallInfos &queries, const spv::Id render_info_id, spv::Function *spv_func_main, std::vector<spv::Id> &interfaces) {
+    convert_gxp_usse_to_spirv(b, program, features, parameters, utils, begin_hook_func, end_hook_func, queries, render_info_id, spv_func_main, interfaces, {});
+}
+
+void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, const FeatureState &features, const SpirvShaderParameters &parameters, utils::SpirvUtilFunctions &utils,
+    spv::Function *begin_hook_func, spv::Function *end_hook_func, const NonDependentTextureQueryCallInfos &queries, const spv::Id render_info_id, spv::Function *spv_func_main,
+    std::vector<spv::Id> &interfaces, const WebGPUBlend &blend) {
     const uint64_t *primary_program = program.primary_program_start();
-    const uint64_t primary_program_instr_count = program.primary_program_instr_count;
+    const uint64_t primary_program_instr_count = program.primary_program_instr_count - blend.lowered();
 
     const uint64_t *secondary_program_start = program.secondary_program_start();
     const uint64_t *secondary_program_end = program.secondary_program_end();
@@ -1105,6 +1118,23 @@ void convert_gxp_usse_to_spirv(spv::Builder &b, const SceGxmProgram &program, co
             recomp.reset(cur_phase_code.first, cur_phase_code.second);
             b.createFunctionCall(recomp.compile_program_function(), {});
         }
+    }
+
+    if (blend.lowered()) {
+        auto color = utils::load(b, parameters, utils, features, blend.source, 0xf, 0);
+        if (blend.complement) {
+            const auto type = b.getTypeId(color);
+            color = b.createBinOp(spv::OpISub, type, utils::make_uniform_vector_from_type(b, type, 255), color);
+        }
+        if (blend.separate_alpha.bank != RegisterBank::INVALID) {
+            const auto alpha = utils::load(b, parameters, utils, features, blend.separate_alpha, 8, 0);
+            color = b.createTriOp(spv::OpVectorInsertDynamic, b.getTypeId(color), color, alpha, b.makeIntConstant(3));
+        }
+        Operand output;
+        output.bank = RegisterBank::OUTPUT;
+        output.num = 0;
+        output.type = DataType::UINT8;
+        utils::store(b, parameters, utils, features, output, color, 0xf, 0);
     }
 
     // We reach the end
