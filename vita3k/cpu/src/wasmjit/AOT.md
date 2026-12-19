@@ -4,9 +4,10 @@ The lazy region JIT (REGION_ABI.md) forms, emits and installs regions while the
 guest runs, keeps them in an LRU cache, revalidates them after HLE and chains
 them through a hashed dispatch map. On a retail title that streams through tens
 of thousands of regions, that machinery costs far more than the generated code.
-AOT removes it: every function of the loaded modules is translated once, before
-the guest starts, into ONE Wasm module. The lazy JIT stays as the fallback for
-anything the module does not cover.
+The AOT builder validates blocks during discovery. It translates each member
+again with the recorded settings to emit its function body, then resolves
+static exits after choosing the final owner of each address. This last step
+only appends the dispatch tail. The lazy JIT handles uncovered code.
 
 ## Build and use
 
@@ -68,8 +69,16 @@ against the build-time hash and refuses the module on any mismatch.
 
 ## Module ABI
 
-Metadata version 10 requires rebuilding v9 images, even at the same memory
-width. This keeps cached code in sync with the transfer and store lowering.
+Metadata version 11 requires rebuilding v10 images even at the same memory
+width. A required u32 flags word follows the function spans. Bit 0
+(`kAotFlagBulkLibc`) indicates at least one emitted bulk libc prologue.
+Bit 1 (`kAotFlagSharedMemory`) indicates a shared memory import. The loader
+rejects a missing word, unknown bits or a mismatch with the runtime's
+memory sharing mode. Each Worker compares the entire `vita3k.aot` section
+with the immutable metadata published alongside the LUT. It caches the
+entry slot or rejection by module identity, metadata pointer and length,
+using the lazy JIT until a matching module arrives. The exported
+`entry(state, budget)` signature is unchanged.
 Threaded images import `env.lwmutex_fast` with signature
 `(host, i32, i32, i32) -> i32`. The table pointer in `JitState` selects
 acceleration at run time, so one threaded image serves both settings.
@@ -84,21 +93,34 @@ web64 build, 32-bit from web32; the metadata records the width and
 and the immutable global `env.aot_lut` (host pointer to the lookup table).
 Defined function indices start at the function import count. In order these
 are `entry`, the region fault helper, `transfer` and one region-shaped
-`run(state, budget)` per AOT function in table order.
+`run(state, budget, memberIndex)` per AOT function in table order.
 
-* Lookup table: one u32 per halfword of each code range;
-  `aot_lut_entry(slot, block index, thumb)` or 0. Only member blocks in the
-  default execution state (IT=0, E=0, FPSCR mode 0) are addressable.
-* `transfer(state, remaining, pc)`: all state is in memory. Returns `Budget`
-  when `remaining <= 0` (signed), `Miss` when no function owns `pc`,
-  `EntryMiss` when the live CPSR/FPSCR mode does not match the entry; otherwise
-  stores the block index in `JitState.aot_entry` and tail-calls the owner.
-  Both the host and `transfer` probe the largest range first. The metadata
-  and lookup table remain in address order. The table is published before
-  execution and retirement only clears entries.
-* A function's `Miss` exit tail-calls `transfer` with its unspent budget, so
-  guest-to-guest control flow never returns to the host. SVC, faults, budget
-  exhaustion and uncovered targets return to the host exactly like regions.
+* The lookup table begins with one retirement word per range, followed by
+  one u32 per halfword in range order. Each entry holds
+  `aot_lut_entry(slot, block index, thumb)` or zero. Only default execution
+  states (IT and E clear, default FPSCR mode) are addressable.
+* Entry checks the FPSCR mode. Only `A32SetFpscr` can change its mode bits,
+  so functions containing that operation recheck before transferring.
+  Both checks give an exhausted budget priority over a mode mismatch.
+  Functions that only change mode keep the CPSR packed. Functions that never
+  use it skip flag promotion and publication.
+* `transfer(state, remaining, pc, mode)` returns `Budget` for a nonpositive
+  signed budget, `Miss` for an unowned PC and `EntryMiss` for mismatched mode.
+  It probes the largest ranges first and passes the member index directly
+  to the owner via `return_call_indirect`.
+* Static exits can tail-call the owner directly while its range is live.
+  A verified ARM MOVW/MOVT/BX veneer through r12 can also be skipped when
+  the destination range is live and more than three ticks remain. The
+  caller publishes r12 and the interworked PC and charges all three ticks.
+  A failed guard transfers at the original address.
+* Calls to verified TLS and lightweight mutex stubs can return straight
+  to a member of the caller after two ticks. The ordinary call remains
+  available for short budgets and retired stubs. A declined probe exits
+  at SVC 0 with the stub's next PC and one tick charged for the SVC.
+* The host sets each affected range flag before clearing individual LUT
+  entries. This disables shortcuts into the range while unrelated functions
+  in it remain reachable through ordinary lookup. Shortcuts spanning
+  adjacent ranges check every range they depend on.
 
 The host normally enters AOT without a lookup. On a miss it checks the Thumb
 return sentinel, synchronizes the lazy cache with outstanding code writes,
@@ -122,6 +144,17 @@ and steps, and when releasing caches or destroying the CPU.
   unloading a module does, also retires its whole pages, so data later placed
   there stores without SMC checks (Persona 4 Golden unloads `libscemp4` after
   the movies). `VITA3K_AOT_CHECKED_MEMORY=1` keeps the probes for diagnosis.
+* Unchecked Memory64 images can replace a root entry to SceLibc memcpy,
+  memmove or memset with Wasm bulk memory operations. They mark every
+  destination page, charge `4 + (length >> 5)` ticks and return via BX LR.
+  This models the library ABI and approximates timing. Checked memory,
+  non-root entries, overlapping memcpy, wrapping ranges, nonempty accesses
+  to the first page and lengths over 32 MiB use translated instructions.
+  The full charge must fit the remaining budget before any write, even
+  for the four-tick zero-length return. Otherwise the translated body runs.
+  `VITA3K_AOT_EXACT_LIBC=1` or active differential sampling
+  (`VITA3K_AOT_DIFF` on single-Worker builds) disables bulk emission and
+  rejects cached images with the bulk libc flag.
 * Functions load only the memory bases their member blocks use. Direct stores
   with the same base and a combined span of at most 4096 bytes can share
   dirty-page marks within a block. The last store marks both ends before

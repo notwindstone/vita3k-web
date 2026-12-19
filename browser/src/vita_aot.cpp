@@ -1,6 +1,7 @@
 // Ahead-of-time image build and load for both launch paths; see vita_aot.h.
 #ifdef VITA3K_USE_WASM_JIT
 #include "vita_aot.h"
+#include "gles_webgl_bridge.h"
 #include <cpu/impl/wasm_jit_cpu.h>
 #include <kernel/state.h>
 #include <mem/functions.h>
@@ -10,11 +11,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
 
-int build_aot_image(EmuEnvState &env, const browser::HleTrampolines &page, const char *out_path) {
+int build_aot_image_to_memory(EmuEnvState &env, const browser::HleTrampolines &page, std::vector<std::uint8_t> &image) {
     WasmJitCPU::AotBuildSpec spec;
     browser::add_hle_trampolines(spec, page);
     const auto executable = [&](Address address) {
@@ -58,6 +60,19 @@ int build_aot_image(EmuEnvState &env, const browser::HleTrampolines &page, const
             continue;
         }
         spec.code.push_back({base, size});
+        if (std::strcmp(info.module_name, "SceLibc") == 0) {
+            for (const auto &[key, address] : env.kernel.export_nids_by_lib) {
+                if ((address & ~1u) - base >= size)
+                    continue;
+                switch (static_cast<uint32_t>(key)) {
+                case 0x7205BFDB: spec.memcpy_pc = address; break;
+                case 0xAF5C218D: spec.memmove_pc = address; break;
+                case 0x6DC1F0D8: spec.memset_pc = address; break;
+                }
+            }
+            std::printf("[vita3k-web] SceLibc memcpy=%08x memmove=%08x memset=%08x\n",
+                spec.memcpy_pc, spec.memmove_pc, spec.memset_pc);
+        }
         std::printf("[vita3k-web] AOT code %s [%08x,+%x)\n", info.module_name, base, size);
     }
     const auto in_code = [&](Address address) {
@@ -115,18 +130,25 @@ int build_aot_image(EmuEnvState &env, const browser::HleTrampolines &page, const
                 ++unserviced[words[i + 2]];
     }
     std::printf("[vita3k-web] AOT scan: %zu imported NIDs without an HLE implementation in this build\n", unserviced.size());
-    for (const auto &[nid, stubs] : unserviced)
-        std::printf("[vita3k-web]   unserviced NID=%08x %s\n", nid, import_name(nid));
+    for (const auto &[nid, stubs] : unserviced) {
+        const auto *name = browser::gles::import_name(nid);
+        std::printf("[vita3k-web]   unserviced NID=%08x %s\n", nid, name ? name : import_name(nid));
+    }
     std::printf("[vita3k-web] AOT roots: entries=%zu exidx=%zu relocations=%zu exports=%zu seeds=%zu\n",
         entry_roots, exidx_roots, relocation_roots, export_roots, seeds);
-    std::vector<std::uint8_t> image;
     std::string report;
     const auto started = std::chrono::steady_clock::now();
     const bool built = WasmJitCPU::build_aot(env.mem, spec, image, report);
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::printf("[vita3k-web] AOT build %s in %.1fs: %s\n", built ? "ok" : "FAILED", seconds, report.c_str());
-    if (!built)
-        return -12;
+    return built ? 0 : -12;
+}
+
+int build_aot_image(EmuEnvState &env, const browser::HleTrampolines &page, const char *out_path) {
+    std::vector<std::uint8_t> image;
+    const int result = build_aot_image_to_memory(env, page, image);
+    if (result)
+        return result;
     FILE *out = std::fopen(out_path, "wb");
     if (!out || std::fwrite(image.data(), 1, image.size(), out) != image.size() || std::fclose(out) != 0) {
         std::fprintf(stderr, "[vita3k-web] AOT image %s cannot be written\n", out_path);

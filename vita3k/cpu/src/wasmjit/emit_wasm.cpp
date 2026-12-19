@@ -266,6 +266,18 @@ constexpr uint8_t kLwMutexFastIndex = 3; // after mem_read, mem_write, fp64
 constexpr uint8_t kImportCount = kLwMutexFastIndex + shared_memory;
 constexpr uint32_t kFaultFuncIndex = kImportCount + 1;
 constexpr uint32_t kAotTransferFuncIndex = kFaultFuncIndex + 1;
+constexpr uint32_t kDirectBase = 16;
+static_assert(uint32_t(ExitReason::Exception) < kDirectBase);
+
+void ranges_live(Bytes &code, AotRangeSpan span) {
+    for (uint32_t k = span.first; k <= span.last; ++k) {
+        b_op(code, GlobalGet); uleb(code, 0);
+        b_op(code, Load); memarg(code, 2, k * 4);
+        if (k != span.first)
+            b_op(code, Or);
+    }
+    b_op(code, Eqz);
+}
 
 void append_helper_imports(Bytes &imports, Bytes &types) {
     imports.insert(imports.end(), {
@@ -300,7 +312,10 @@ public:
     // frame, so the out-of-line fault function round-trips other_psr
     // through a param/return; reference emission RMWs memory instead.
     bool uses_flag_locals() const { return options.promote_flags; }
-    uint32_t other_psr_local() const { return kOtherPsr; }
+    static constexpr uint32_t other_psr_local() { return kOtherPsr; }
+    // Record actual lowered uses, including conditional terminals and fault
+    // paths. Mode-only functions can keep the full CPSR in one local.
+    mutable bool accesses_psr = false, accesses_nzcv = false;
     // True when the emitter may drop the per-access fast-path-enabled
     // guard (T3): the host proved all bases nonzero for this module's
     // lifetime. Single-block emission always keeps the guard.
@@ -310,7 +325,11 @@ public:
     bool unchecked_memory() const { return memory64 && options.aot && options.unchecked_memory; }
     bool fast_fp() const { return options.aot && options.fast_fp; }
     void load_region_state(Bytes &c) const {
-        reload_flags(c);
+        if (!options.aot || accesses_nzcv)
+            reload_flags(c);
+        else if (options.promote_flags && accesses_psr) {
+            b_load(c, offsetof(JitState, cpsr)); b_set(c, kOtherPsr);
+        }
         if (options.promote_accounting) {
             b_load(c, kPcOffset); b_set(c, kPc);
             // Fault exits intentionally leave next_pc untouched. Initialize
@@ -328,6 +347,7 @@ public:
         b_get(c, kOtherPsr); b_imm(c, ~kNzcv); b_op(c, And); b_set(c, kOtherPsr);
     }
     void read_flag(Bytes &c, unsigned bit) const {
+        accesses_nzcv = true;
         if (options.promote_flags) {
             b_get(c, flag_local(bit));
         } else {
@@ -339,6 +359,7 @@ public:
     // NZ and NZC must not overwrite preserved C/V locals.
     template <typename Packed, typename Carry>
     void write_nzcv(Bytes &c, uint32_t bits, const Packed &packed, const Carry &carry) const {
+        accesses_nzcv = true;
         if (!options.promote_flags) {
             b_get(c, 0); b_load(c, offsetof(JitState, cpsr)); b_imm(c, ~bits); b_op(c, And);
             packed(); b_imm(c, bits == 0xe0000000 ? 0xc0000000 : bits); b_op(c, And); b_op(c, Or);
@@ -358,6 +379,7 @@ public:
     }
     template <typename Value>
     void write_psr_field(Bytes &c, uint32_t bits, const Value &value) const {
+        accesses_psr = true;
         // Modeled T/E/IT updates, the sticky Q flag and GE writes use this
         // operation. NZCV have their own representation; full CPSR writers
         // remain unsupported IR.
@@ -370,6 +392,7 @@ public:
         }
     }
     void read_dispatch_psr(Bytes &c) const {
+        accesses_psr = true;
         // Entry masks contain only T/E/IT, never arithmetic flags.
         if (options.promote_flags) b_get(c, kOtherPsr);
         else b_load(c, offsetof(JitState, cpsr));
@@ -386,6 +409,7 @@ public:
         b_store(c, offsetof(JitState, cpsr));
     }
     void read_full_cpsr(Bytes &c) const {
+        accesses_nzcv = true;
         materialize_flags(c);
         b_load(c, offsetof(JitState, cpsr));
     }
@@ -424,7 +448,11 @@ public:
         b_store(c, offsetof(JitState, dispatches));
     }
     void materialize_all_on_exit(Bytes &c) const {
-        materialize_flags(c);
+        if (!options.aot || accesses_nzcv)
+            materialize_flags(c);
+        else if (options.promote_flags && accesses_psr) {
+            b_get(c, 0); b_get(c, kOtherPsr); b_store(c, offsetof(JitState, cpsr));
+        }
         materialize_accounting(c);
     }
     void before_checked_memory_helper() const {
@@ -781,7 +809,7 @@ private:
             imm(fault_location.PC());
             imm(fault_location.CPSR().Value() & Location::CPSR_MODE_MASK);
             if (state.uses_flag_locals())
-                get(state.other_psr_local());
+                state.read_dispatch_psr(code);
             op(Call);
             uleb(code, kFaultFuncIndex);
             if (state.uses_flag_locals())
@@ -806,8 +834,16 @@ private:
     // consume memory_value, so the value must be published BEFORE the call.
     uint64_t pending_fault_location = 0;
 
-    // sceKernelGetTLSAddr intrinsic (see kGetTlsAddrNid). Success writes r0
-    // and clears the exclusive monitor exactly like the serviced SVC does.
+    void inline_stub(uint32_t nid) {
+        if (nid == kGetTlsAddrNid)
+            inline_tls_addr();
+        else if constexpr (shared_memory)
+            threaded_mutex(nid);
+        else
+            inline_mutex(nid);
+    }
+
+    // Success writes r0 and clears the exclusive monitor like the serviced SVC.
     void inline_tls_addr() {
         const auto success = next_local, key = next_local + 1;
         svc_inline_success_local = success;
@@ -825,14 +861,14 @@ private:
         end_if();
     }
 
-    void threaded_mutex() {
+    void threaded_mutex(uint32_t nid) {
         svc_inline_success_local = next_local;
         get(0);
         for (unsigned r : {0u, 1u}) {
             if (region) get(reg_base + r);
             else load(offsetof(JitState, regs) + r * 4);
         }
-        imm(hot_nid != kInlineMutexLockNid);
+        imm(nid != kInlineMutexLockNid);
         op(Call); uleb(code, kLwMutexFastIndex);
         op(Tee); uleb(code, svc_inline_success_local);
         begin_if();
@@ -846,7 +882,7 @@ private:
     // ownership, then takes the normal SVC terminal. All commit addresses
     // have been validated before the first write. No helper call can suspend
     // between the probe and commit: this is cooperative, NOT a parallel CAS.
-    void inline_mutex() {
+    void inline_mutex(uint32_t nid) {
         const auto success = next_local;
         const auto address = next_local + 1, page = next_local + 2;
         const auto backing = next_local + 3, slot_offset = next_local + 4;
@@ -923,7 +959,7 @@ private:
         get(count); imm(INT32_MAX); op(GtU); decline_if();
         entry_load(offsetof(InlineMutexEntry, owner)); set(owner);
         get(owner); work_load(0); op(Ne); decline_if();
-        if (hot_nid == kInlineMutexLockNid) {
+        if (nid == kInlineMutexLockNid) {
             get(count); op(Eqz); begin_if();
             get(owner); imm(kInlineMutexNoOwner); op(Ne); decline_if();
             op(Else);
@@ -968,7 +1004,7 @@ private:
         store_constant(offsetof(JitState, exclusive_size), 0);
         if (region) { imm(0); set(reg_base); }
         else store_constant(offsetof(JitState, regs), 0);
-        increment(hot_nid == kInlineMutexLockNid ? offsetof(JitState, mutex_fast_take)
+        increment(nid == kInlineMutexLockNid ? offsetof(JitState, mutex_fast_take)
                                                : offsetof(JitState, mutex_fast_release));
         imm(1); set(success);
         op(End); --extra_labels;
@@ -2952,7 +2988,7 @@ private:
     // with the advanced IT, so its entry bits must not be assumed to be the
     // end bits. The PC write always stays: edge Budget/Stop/Smc exits
     // publish next_pc from regs[15], and the next block consumes it.
-    // Non-member (Miss) paths keep the full location() write.
+    // The same folding applies to AOT static exits after mode validation.
     void location_member(const Location &loc) {
         constexpr uint32_t mask = Location::CPSR_MODE_MASK;
         const bool live_is_finish = end_mode_written
@@ -3566,6 +3602,56 @@ private:
         ret(ExitReason::Miss);
     }
 
+    void link_region(const Location &target, uint32_t ticks) {
+        const auto idx = member_index(target);
+        add_ticks(ticks);
+        const auto &call = (*metadata)[body_index].call;
+        if (call.nid && target.PC() == call.pc && !target.TFlag() && !target.EFlag() && !target.IT().Value()) {
+            // BL/BLX has already written architectural LR. A declined
+            // probe must exit at the SVC without probing the stub again.
+            get(1); get(2); op(Sub); imm(2); op(GtS);
+            ranges_live(code, call.ranges); op(And);
+            begin_if();
+            inline_stub(call.nid);
+            next_local += 10;
+            get(svc_inline_success_local); begin_if();
+            add_ticks(2);
+            location(Location((*members)[call.return_index]->Location()));
+            light_redispatch(call.return_index);
+            op(Else);
+            location(target.SetPC(call.pc + 4));
+            set_next_pc_runtime();
+            store_constant(offsetof(JitState, svc), 0);
+            add_ticks(1);
+            ret(ExitReason::Svc);
+            end_if();
+            end_if();
+        }
+        if (idx != kNoMember) {
+            location_member(target);
+            light_redispatch(idx);
+            return;
+        }
+        if (tail && valid_location(target))
+            location_member(target);
+        else
+            location(target);
+        if (!tail || target.IT().Value() || target.EFlag()) {
+            region_miss();
+            return;
+        }
+        const uint32_t address = target.PC() | uint32_t(target.TFlag());
+        auto &targets = tail->direct_targets;
+        const auto it = std::find_if(targets.begin(), targets.end(),
+            [&](const auto &t) { return t.address == address; });
+        const uint32_t tag = kDirectBase + (it - targets.begin());
+        if (it == targets.end())
+            targets.push_back({address});
+        imm(target.PC()); set(3);
+        imm(tag); set(6);
+        op(Br); uleb(code, body_index + extra_labels + 1);
+    }
+
     void terminal_region(const Term::Terminal &term, unsigned depth) {
         if (depth > 16 || ++terminal_nodes > 256) {
             reject("generic 517");
@@ -3573,35 +3659,9 @@ private:
         }
         const uint32_t ticks = static_cast<uint32_t>(block.CycleCount());
         if (const auto *link = boost::get<Term::LinkBlock>(&term)) {
-            const Location target(link->next);
-            // Publish PC up front (edge exits read regs[15]); fold the
-            // mode RMW when the member target provably matches end bits.
-            const uint32_t idx = member_index(target);
-            if (idx != kNoMember) {
-                location_member(target);
-            } else {
-                location(target);
-            }
-            add_ticks(ticks);
-            if (idx != kNoMember) {
-                light_redispatch(idx); // chained: constant index, no PC search
-            } else {
-                region_miss();
-            }
+            link_region(Location(link->next), ticks);
         } else if (const auto *fast = boost::get<Term::LinkBlockFast>(&term)) {
-            const Location target(fast->next);
-            const uint32_t idx = member_index(target);
-            if (idx != kNoMember) {
-                location_member(target);
-            } else {
-                location(target);
-            }
-            add_ticks(ticks);
-            if (idx != kNoMember) {
-                light_redispatch(idx);
-            } else {
-                region_miss();
-            }
+            link_region(Location(fast->next), ticks);
         } else if (const auto *test = boost::get<Term::If>(&term)) {
             condition(test->if_);
             begin_if();
@@ -3681,6 +3741,8 @@ public:
             location(fail_loc);
             if (const uint32_t fail_idx = member_index(fail_loc); fail_idx != kNoMember)
                 light_redispatch(fail_idx);
+            else if (state.aot())
+                region_miss();
             else
                 generic_redispatch();
             op(Else);
@@ -3731,6 +3793,11 @@ public:
     }
 
     bool uses_page_table = false, uses_page_perms = false, uses_code_pages = false, uses_dirty_pages = false;
+    AotTail *tail = nullptr;
+    void collect_flag_uses(RegionState &function) const {
+        function.accesses_psr |= state.accesses_psr;
+        function.accesses_nzcv |= state.accesses_nzcv;
+    }
     uint32_t ssa_words() const { return next_local - ssa_base; }
 
 private:
@@ -6142,12 +6209,7 @@ private:
                     || finish.PC() != start.PC() + 4 || block.CycleCount() != 1
                     || !inst.GetArg(0).IsImmediate() || inst.GetArg(0).GetU32() != 0)
                     return false;
-                if (hot_nid == kGetTlsAddrNid)
-                    inline_tls_addr();
-                else if constexpr (shared_memory)
-                    threaded_mutex();
-                else
-                    inline_mutex();
+                inline_stub(hot_nid);
             }
             get(0); arg(0); store(offsetof(JitState, svc));
             svc = true;
@@ -6187,14 +6249,86 @@ bool validate_region_block(const Dynarmic::IR::Block &block,
 }
 
 namespace {
+// Runs before register promotion. A declined probe reaches the ordinary
+// prologue with state and all three parameters untouched.
+void bulk_memory(Bytes &c, const AotTail &tail) {
+    constexpr uint32_t dst = 3, src = 4, len = 6, first = 7, last = kRegionRegBase;
+    constexpr uint32_t max_length = 32u << 20;
+    const auto address = [&](uint32_t local) {
+        constant64(c, vita3k::memory::guest_window_base); b_get(c, local); address_add_i32(c);
+    };
+    const auto end = [&](uint32_t local) {
+        b_get(c, local); b_op(c, ExtendU); b_get(c, len); b_op(c, ExtendU); b_op(c, Add64);
+    };
+    const auto check = [&](uint32_t local) {
+        b_get(c, local); b_imm(c, 4096); b_op(c, LtU);
+        end(local); constant64(c, vita3k::memory::guest_address_space_size); b_op(c, GtU64); b_op(c, Or);
+        b_op(c, BrIf); uleb(c, 1);
+    };
+    b_op(c, Block); b_op(c, 0x40); // fallback
+    b_get(c, 2); b_imm(c, tail.root_index); b_op(c, Ne); b_op(c, BrIf); uleb(c, 0);
+    constexpr uint32_t ticks = kRegionRegBase + 1;
+    b_load(c, offsetof(JitState, regs) + 8); b_op(c, Tee); uleb(c, len);
+    b_imm(c, max_length); b_op(c, GtU); b_op(c, BrIf); uleb(c, 0);
+    b_get(c, len); b_imm(c, 5); b_op(c, ShrU); b_imm(c, 4); b_op(c, Add); b_op(c, Tee); uleb(c, ticks);
+    b_get(c, 1); b_op(c, GtU); b_op(c, BrIf); uleb(c, 0);
+    b_op(c, Block); b_op(c, 0x40); // zero length goes straight to BX LR
+    b_get(c, len); b_op(c, Eqz); b_op(c, BrIf); uleb(c, 0);
+    b_load(c, offsetof(JitState, regs)); b_set(c, dst);
+    b_load(c, offsetof(JitState, regs) + 4); b_set(c, src);
+    check(dst);
+    if (tail.bulk != BulkMemory::Fill)
+        check(src);
+    if (tail.bulk == BulkMemory::Copy) {
+        b_get(c, dst); b_op(c, ExtendU); end(src); b_op(c, LtU64);
+        b_get(c, src); b_op(c, ExtendU); end(dst); b_op(c, LtU64);
+        b_op(c, And); b_op(c, BrIf); uleb(c, 1);
+    }
+    address(dst);
+    if (tail.bulk == BulkMemory::Fill) {
+        b_get(c, src); b_get(c, len); b_op(c, ExtendU);
+        c.insert(c.end(), {0xfc, 0x0b, 0});
+    } else {
+        address(src); b_get(c, len); b_op(c, ExtendU);
+        c.insert(c.end(), {0xfc, 0x0a, 0, 0});
+    }
+    b_get(c, dst); b_imm(c, 12); b_op(c, ShrU); b_set(c, first);
+    b_get(c, dst); b_get(c, len); b_op(c, Add); b_imm(c, 1); b_op(c, Sub);
+    b_imm(c, 12); b_op(c, ShrU); b_set(c, last);
+    b_load_host(c, offsetof(JitState, dirty_pages_base)); b_get(c, first); address_add_i32(c); b_set(c, kDirtyPagesBase);
+    b_get(c, first); b_get(c, last); b_op(c, Eq);
+    b_op(c, If); b_op(c, 0x40);
+    b_get(c, kDirtyPagesBase); b_imm(c, 1); b_op(c, Store8); memarg(c, 0, 0);
+    b_op(c, Else);
+    b_get(c, kDirtyPagesBase); b_imm(c, 1);
+    b_get(c, last); b_get(c, first); b_op(c, Sub); b_imm(c, 1); b_op(c, Add); b_op(c, ExtendU);
+    c.insert(c.end(), {0xfc, 0x0b, 0});
+    b_op(c, End);
+    b_op(c, End);
+
+    constexpr uint32_t lr = 4, mode = 6, pc = 7;
+    b_get(c, 0); b_load(c, offsetof(JitState, executed)); b_get(c, ticks); b_op(c, Add);
+    b_store(c, offsetof(JitState, executed));
+    b_load(c, offsetof(JitState, regs) + 14 * 4); b_set(c, lr);
+    b_get(c, lr); b_imm(c, 1); b_op(c, And); b_imm(c, 5); b_op(c, Shl); b_set(c, mode);
+    b_get(c, 0); b_load(c, offsetof(JitState, cpsr)); b_imm(c, ~Location::CPSR_MODE_MASK); b_op(c, And);
+    b_get(c, mode); b_op(c, Or); b_store(c, offsetof(JitState, cpsr));
+    b_get(c, 0); b_get(c, lr); b_imm(c, ~1u); b_imm(c, ~3u); b_get(c, mode); b_op(c, Select);
+    b_op(c, And); b_op(c, Tee); uleb(c, pc); b_store(c, offsetof(JitState, regs) + 15 * 4);
+    b_get(c, 0); b_get(c, 1); b_get(c, ticks); b_op(c, Sub); b_get(c, pc); b_get(c, mode);
+    b_op(c, ReturnCall); uleb(c, kAotTransferFuncIndex);
+    b_op(c, End);
+}
+
 // Function body (locals + code) of one region run(state, budget) function.
 // With `aot`, entry-search misses report EntryMiss and the shared epilogue
 // tail-calls the AOT function owning next_pc (see emit_aot_module).
 Bytes region_function_body(
     const std::vector<const Dynarmic::IR::Block *> &blocks,
-    const std::vector<RegionBlockMeta> &meta, RegionStateOptions options, bool aot) {
+    const std::vector<RegionBlockMeta> &meta, RegionStateOptions options, AotTail *tail) {
+    const bool aot = tail != nullptr;
     options.aot = aot;
-    const RegionState state(options);
+    RegionState state(options);
     constexpr size_t kMaxBlocks = 512;
     constexpr uint64_t kMaxTicks = 32768;
     const size_t n = blocks.size();
@@ -6223,6 +6357,8 @@ Bytes region_function_body(
     for (const auto *block : blocks) {
         for (const Inst &inst : *block) {
             const Op kind = inst.GetOpcode();
+            if (tail && kind == Op::A32SetFpscr)
+                tail->writes_fpscr = true;
             if (kind != Op::A32GetRegister && kind != Op::A32SetRegister)
                 continue;
             const auto reg = inst.GetArg(0);
@@ -6239,7 +6375,7 @@ Bytes region_function_body(
     // Intrinsics access argument/result registers without Get/SetRegister
     // IR nodes. Include them in the invocation-wide register cache contract.
     for (const auto &m : meta) {
-        if (m.hot_nid) {
+        if (m.hot_nid || m.call.nid) {
             used_regs[0] = used_regs[1] = true;
             written_regs[0] = true;
         }
@@ -6251,7 +6387,9 @@ Bytes region_function_body(
     bool uses_page_table = false, uses_page_perms = false, uses_code_pages = false, uses_dirty_pages = false;
     for (size_t i = 0; i < n; ++i) {
         Emitter emitter(*blocks[i], unsigned(i), blocks, meta, options);
+        emitter.tail = tail;
         bodies[i] = emitter.region_body();
+        emitter.collect_flag_uses(state);
         if (bodies[i].empty()) {
             if (std::getenv("VITA3K_WASMJIT_REJECT_TRACE"))
                 std::fprintf(stderr, "WasmJit emit_region rejected block %zu: %s\n", i, emitter.rejection.c_str());
@@ -6373,29 +6511,34 @@ Bytes region_function_body(
     };
     tree(0, n, 1); // the generic-path if is already open
     b_op(d, End); // close generic-path if
-    } // !aot: AOT entries arrive with local 6 = state.aot_entry
+    }
 
     // br_table: vec of n labels then the default. Index i -> $bI (depth n-i
     // at this position); default -> $default (depth 0, innermost).
-    b_get(d, 6);
-    b_op(d, BrTable);
-    uleb(d, static_cast<uint32_t>(n)); // vec count
-    for (size_t i = 0; i < n; ++i)
-        uleb(d, static_cast<uint32_t>(n - i));
-    uleb(d, 0);
+    const bool single = aot && n == 1;
+    if (!single) {
+        b_get(d, 6);
+        b_op(d, BrTable);
+        uleb(d, static_cast<uint32_t>(n)); // vec count
+        for (size_t i = 0; i < n; ++i)
+            uleb(d, static_cast<uint32_t>(n - i));
+        uleb(d, 0);
+    }
 
     // Function body: nested block chain, bodies in reverse label order.
     Bytes code;
+    if (tail && state.unchecked_memory() && tail->bulk != BulkMemory::None)
+        bulk_memory(code, *tail);
     state.load_region_state(code);
     // Fresh entry selects the generic path: locals are zero-initialized per
     // invocation, so the dispatch-index local must start at the sentinel
     // (a stale 0 would wrongly route the first dispatch to block 0).
-    if (aot)
-        b_load(code, offsetof(JitState, aot_entry));
-    else
-        b_imm(code, kLightDispatchSentinel);
-    b_set(code, 6);
-    b_imm(code, 0); b_set(code, 7);
+    if (aot) {
+        b_get(code, 2); b_set(code, 6);
+        b_imm(code, 0); b_set(code, 2);
+    } else {
+        b_imm(code, kLightDispatchSentinel); b_set(code, 6);
+    }
     if (uses_page_table) { b_load_host(code, offsetof(JitState, page_table_base)); b_set(code, 8); }
     if (uses_page_perms) { b_load_host(code, offsetof(JitState, page_perms_base)); b_set(code, 9); }
     if (uses_code_pages) { b_load_host(code, offsetof(JitState, code_pages_base)); b_set(code, 10); }
@@ -6410,11 +6553,11 @@ Bytes region_function_body(
     }
     b_op(code, Block); b_op(code, 0x40); // $exit: publish state once per call
     b_op(code, Loop); b_op(code, 0x40); // $outer: br here = redispatch
-    for (size_t i = 0; i < n; ++i) { b_op(code, Block); b_op(code, 0x40); } // $b0..$b(n-1)
-    b_op(code, Block); b_op(code, 0x40); // $default (innermost)
-    code.insert(code.end(), d.begin(), d.end());
-    b_op(code, End); // close $default -> miss body
-    {
+    if (!single) {
+        for (size_t i = 0; i < n; ++i) { b_op(code, Block); b_op(code, 0x40); } // $b0..$b(n-1)
+        b_op(code, Block); b_op(code, 0x40); // $default (innermost)
+        code.insert(code.end(), d.begin(), d.end());
+        b_op(code, End); // close $default -> miss body
         if (aot)
             state.set_next_pc_from_pc(code);
         else
@@ -6423,7 +6566,7 @@ Bytes region_function_body(
         b_op(code, Br); uleb(code, static_cast<uint32_t>(n) + 1); // $exit ($default is closed)
     }
     for (size_t i = n; i-- > 0;) { // close $b(i) -> body i
-        b_op(code, End);
+        if (!single) b_op(code, End);
         code.insert(code.end(), bodies[i].begin(), bodies[i].end());
     }
     b_op(code, End); // close loop
@@ -6436,23 +6579,17 @@ Bytes region_function_body(
         }
     }
     state.materialize_all_on_exit(code);
-    if (aot) {
-        // Miss with a published PC: continue in the AOT function that
-        // owns it (transfer), passing the unspent budget. All state is in memory.
-        b_get(code, 6); b_imm(code, static_cast<uint32_t>(ExitReason::Miss)); b_op(code, Eq);
-        b_op(code, If); b_op(code, 0x40);
-        b_get(code, 0); b_get(code, 1); state.read_executed(code); b_op(code, Sub);
-        b_get(code, 3);
-        b_op(code, ReturnCall); uleb(code, kAotTransferFuncIndex);
+    if (tail) {
+        tail->local_psr = options.promote_flags && (state.accesses_psr || state.accesses_nzcv);
+    } else {
+        b_get(code, 0); b_get(code, 6); b_store(code, offsetof(JitState, exit_reason));
+        b_get(code, 6);
         b_op(code, End);
     }
-    b_get(code, 0); b_get(code, 6); b_store(code, offsetof(JitState, exit_reason));
-    b_get(code, 6); // function result
-    b_op(code, End); // end function body
 
     Bytes body;
     uleb(body, memory64 ? 5 : 3);
-    uleb(body, 3); body.push_back(0x7f); // locals 2,3,4: executed_call, pc, CheckBit
+    uleb(body, aot ? 2 : 3); body.push_back(0x7f); // AOT reuses param 2 for executed_call
     uleb(body, 1); body.push_back(0x7e); // local 5: i64 scratch
     if (memory64) {
         uleb(body, 2); body.push_back(0x7f); // 6,7: dispatch index and counter
@@ -6507,7 +6644,7 @@ std::vector<uint8_t> emit_region(
     const std::vector<RegionBlockMeta> &meta, RegionStateOptions options) {
     constexpr size_t kMaxModule = 4 << 20;
     const RegionState state(options);
-    const Bytes body = region_function_body(blocks, meta, options, false);
+    const Bytes body = region_function_body(blocks, meta, options, nullptr);
     if (body.empty())
         return {};
     const Bytes fault = region_fault_body(state);
@@ -6532,10 +6669,114 @@ std::vector<uint8_t> emit_region(
     return module;
 }
 
+namespace {
+void direct_call(Bytes &code, const AotTarget &target) {
+    if (!target.entry)
+        return;
+    const auto dest = target.veneer_target;
+    b_get(code, 1); b_imm(code, dest ? 3 : 0); b_op(code, GtS);
+    ranges_live(code, target.ranges); b_op(code, And);
+    if (dest && (target.destination_range < target.ranges.first || target.destination_range > target.ranges.last)) {
+        ranges_live(code, {target.destination_range, target.destination_range}); b_op(code, And);
+    }
+    b_op(code, If); b_op(code, 0x40);
+    if (dest) {
+        b_get(code, 0); b_imm(code, dest); b_store(code, offsetof(JitState, regs) + 12 * 4);
+        b_get(code, 0); b_imm(code, dest & ~1u); b_store(code, offsetof(JitState, regs) + 15 * 4);
+        if (dest & 1) {
+            b_get(code, 0); b_load(code, offsetof(JitState, cpsr)); b_imm(code, 0x20); b_op(code, Or);
+            b_store(code, offsetof(JitState, cpsr));
+        }
+        b_get(code, 0); b_load(code, offsetof(JitState, executed)); b_imm(code, 3); b_op(code, Add);
+        b_store(code, offsetof(JitState, executed));
+        b_get(code, 1); b_imm(code, 3); b_op(code, Sub); b_set(code, 1);
+    }
+    b_get(code, 0); b_get(code, 1); b_imm(code, (target.entry >> 20) & (kAotMaxBlocks - 1));
+    b_op(code, ReturnCall); uleb(code, kAotTransferFuncIndex + (target.entry & kAotMaxFunctions));
+    b_op(code, End);
+}
+
+void leave_aot(Bytes &code, uint32_t pc, ExitReason reason) {
+    b_get(code, 0); b_get(code, pc); b_store(code, offsetof(JitState, next_pc));
+    b_get(code, 0); b_imm(code, uint32_t(reason)); b_store(code, offsetof(JitState, exit_reason));
+    b_imm(code, uint32_t(reason)); b_op(code, Return);
+}
+
+void check_aot_budget(Bytes &code, uint32_t pc) {
+    b_get(code, 1); b_imm(code, 0); b_op(code, LeS);
+    b_op(code, If); b_op(code, 0x40);
+    leave_aot(code, pc, ExitReason::Budget);
+    b_op(code, End);
+}
+
+void check_fpscr_mode(Bytes &code, uint32_t pc) {
+    check_aot_budget(code, pc);
+    b_load(code, offsetof(JitState, fpscr)); b_imm(code, Location::FPSCR_MODE_MASK); b_op(code, And);
+    b_op(code, If); b_op(code, 0x40);
+    leave_aot(code, pc, ExitReason::EntryMiss);
+    b_op(code, End);
+}
+}
+
+void finish_aot_function(Bytes &code, const AotTail &tail) {
+    const auto &targets = tail.direct_targets;
+    const uint32_t n = targets.size();
+    b_get(code, 6); b_imm(code, uint32_t(ExitReason::Miss)); b_op(code, Eq);
+    if (n) {
+        b_get(code, 6); b_imm(code, kDirectBase); b_op(code, GeU); b_op(code, Or);
+    }
+    b_op(code, If); b_op(code, 0x40);
+    b_get(code, 1); b_get(code, 2); b_op(code, Sub); b_set(code, 1);
+    if (tail.writes_fpscr)
+        check_fpscr_mode(code, 3);
+    uint32_t resolved = 0, index = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (targets[i].entry) {
+            ++resolved;
+            index = i;
+        }
+    }
+    if (resolved == 1) {
+        b_get(code, 6); b_imm(code, kDirectBase + index); b_op(code, Eq);
+        b_op(code, If); b_op(code, 0x40);
+        direct_call(code, targets[index]);
+        b_op(code, End);
+    } else if (resolved > 1) {
+        for (uint32_t i = 0; i <= n; ++i) {
+            b_op(code, Block); b_op(code, 0x40);
+        }
+        b_get(code, 6); b_imm(code, kDirectBase); b_op(code, Sub);
+        b_op(code, BrTable); uleb(code, n);
+        for (uint32_t i = 0; i <= n; ++i)
+            uleb(code, i);
+        for (uint32_t i = 0; i < n; ++i) {
+            b_op(code, End);
+            direct_call(code, targets[i]);
+            b_op(code, Br); uleb(code, n - i - 1);
+        }
+        b_op(code, End);
+    }
+    b_get(code, 0); b_get(code, 1);
+    b_get(code, 3);
+    if (tail.local_psr)
+        b_get(code, RegionState::other_psr_local());
+    else
+        b_load(code, offsetof(JitState, cpsr));
+    b_imm(code, Location::CPSR_MODE_MASK); b_op(code, And);
+    b_op(code, ReturnCall); uleb(code, kAotTransferFuncIndex);
+    b_op(code, End);
+    b_get(code, 0); b_get(code, 6); b_store(code, offsetof(JitState, exit_reason));
+    b_get(code, 6); b_op(code, End);
+}
+
 std::vector<uint8_t> emit_aot_function(
     const std::vector<const Dynarmic::IR::Block *> &blocks,
-    const std::vector<RegionBlockMeta> &meta, RegionStateOptions options) {
-    return region_function_body(blocks, meta, options, true);
+    const std::vector<RegionBlockMeta> &meta, RegionStateOptions options, AotTail *tail) {
+    AotTail standalone;
+    auto body = region_function_body(blocks, meta, options, tail ? tail : &standalone);
+    if (!tail && !body.empty())
+        finish_aot_function(body, standalone);
+    return body;
 }
 
 std::vector<size_t> aot_range_order(const std::vector<AotRange> &ranges) {
@@ -6549,7 +6790,7 @@ std::vector<size_t> aot_range_order(const std::vector<AotRange> &ranges) {
 }
 
 uint64_t aot_lut_offset_words(const std::vector<AotRange> &ranges, size_t index) {
-    uint64_t words = 0;
+    uint64_t words = ranges.size();
     for (size_t i = 0; i < index && i < ranges.size(); ++i)
         words += ranges[i].size / 2;
     return words;
@@ -6569,37 +6810,30 @@ std::vector<uint8_t> assemble_aot_module(
 
     // entry(state, budget): continue at regs[15].
     Bytes entry;
-    uleb(entry, 0);
-    b_get(entry, 0); b_get(entry, 1);
-    b_load(entry, offsetof(JitState, regs) + 15 * sizeof(uint32_t));
+    entry.insert(entry.end(), {1, 1, 0x7f});
+    b_load(entry, offsetof(JitState, regs) + 15 * sizeof(uint32_t)); b_set(entry, 2);
+    check_fpscr_mode(entry, 2);
+    b_get(entry, 0); b_get(entry, 1); b_get(entry, 2);
+    b_load(entry, offsetof(JitState, cpsr)); b_imm(entry, Location::CPSR_MODE_MASK); b_op(entry, And);
     b_op(entry, ReturnCall); uleb(entry, kAotTransferFuncIndex);
     b_op(entry, End);
 
-    // transfer(state, remaining, pc): all guest state is in memory. Tail-call
+    // transfer(state, remaining, pc, mode): all guest state is in memory. Tail-call
     // the function owning pc at its member block, or return to the host.
     Bytes transfer;
-    uleb(transfer, 1); uleb(transfer, 1); transfer.push_back(0x7f); // local 3: lookup entry
-    const auto leave = [&](ExitReason reason) {
-        b_get(transfer, 0); b_get(transfer, 2); b_store(transfer, offsetof(JitState, next_pc));
-        b_get(transfer, 0); b_imm(transfer, static_cast<uint32_t>(reason));
-        b_store(transfer, offsetof(JitState, exit_reason));
-        b_imm(transfer, static_cast<uint32_t>(reason));
-        b_op(transfer, Return);
-    };
-    // Budget spent (signed: the last function may overrun by its forward path).
-    b_get(transfer, 1); b_imm(transfer, 0); b_op(transfer, LeS);
-    b_op(transfer, If); b_op(transfer, 0x40); leave(ExitReason::Budget); b_op(transfer, End);
+    uleb(transfer, 1); uleb(transfer, 1); transfer.push_back(0x7f); // local 4: lookup entry
+    check_aot_budget(transfer, 2);
     // Publication precedes entry. Retirement only clears aligned LUT words.
     b_op(transfer, Block); b_op(transfer, 0x7f);
     for (size_t k : aot_range_order(ranges)) {
         if (!ranges[k].size || (ranges[k].size & 1) || (ranges[k].base & 1))
             return {};
         b_get(transfer, 2); b_imm(transfer, ranges[k].base); b_op(transfer, Sub);
-        b_op(transfer, Tee); uleb(transfer, 3);
+        b_op(transfer, Tee); uleb(transfer, 4);
         b_imm(transfer, ranges[k].size); b_op(transfer, LtU);
         b_op(transfer, If); b_op(transfer, 0x40);
         b_op(transfer, GlobalGet); uleb(transfer, 0);
-        b_get(transfer, 3); b_imm(transfer, 1); b_op(transfer, ShrU); b_imm(transfer, 2); b_op(transfer, Shl);
+        b_get(transfer, 4); b_imm(transfer, 1); b_op(transfer, ShrU); b_imm(transfer, 2); b_op(transfer, Shl);
         address_add_i32(transfer);
         b_op(transfer, Load); memarg(transfer, 2, aot_lut_offset_words(ranges, k) * 4);
         b_op(transfer, Br); uleb(transfer, 1);
@@ -6608,21 +6842,17 @@ std::vector<uint8_t> assemble_aot_module(
     b_imm(transfer, 0);
     b_op(transfer, End);
 
-    b_op(transfer, Tee); uleb(transfer, 3); b_op(transfer, Eqz);
-    b_op(transfer, If); b_op(transfer, 0x40); leave(ExitReason::Miss); b_op(transfer, End);
+    b_op(transfer, Tee); uleb(transfer, 4); b_op(transfer, Eqz);
+    b_op(transfer, If); b_op(transfer, 0x40); leave_aot(transfer, 2, ExitReason::Miss); b_op(transfer, End);
     // Entries are recorded for IT=0, E=0 and the default FPSCR mode only.
-    b_load(transfer, offsetof(JitState, cpsr)); b_imm(transfer, Location::CPSR_MODE_MASK); b_op(transfer, And);
-    b_get(transfer, 3); b_imm(transfer, 30); b_op(transfer, ShrU); b_imm(transfer, 5); b_op(transfer, Shl);
+    b_get(transfer, 3);
+    b_get(transfer, 4); b_imm(transfer, 30); b_op(transfer, ShrU); b_imm(transfer, 5); b_op(transfer, Shl);
     b_op(transfer, Ne);
-    b_load(transfer, offsetof(JitState, fpscr)); b_imm(transfer, Location::FPSCR_MODE_MASK); b_op(transfer, And);
-    b_op(transfer, Or);
-    b_op(transfer, If); b_op(transfer, 0x40); leave(ExitReason::EntryMiss); b_op(transfer, End);
-    b_get(transfer, 0);
-    b_get(transfer, 3); b_imm(transfer, 20); b_op(transfer, ShrU); b_imm(transfer, kAotMaxBlocks - 1); b_op(transfer, And);
-    b_store(transfer, offsetof(JitState, aot_entry));
+    b_op(transfer, If); b_op(transfer, 0x40); leave_aot(transfer, 2, ExitReason::EntryMiss); b_op(transfer, End);
     b_get(transfer, 0); b_get(transfer, 1);
-    b_get(transfer, 3); b_imm(transfer, kAotMaxFunctions); b_op(transfer, And); b_imm(transfer, 1); b_op(transfer, Sub);
-    b_op(transfer, ReturnCallIndirect); uleb(transfer, 0); uleb(transfer, 0);
+    b_get(transfer, 4); b_imm(transfer, 20); b_op(transfer, ShrU); b_imm(transfer, kAotMaxBlocks - 1); b_op(transfer, And);
+    b_get(transfer, 4); b_imm(transfer, kAotMaxFunctions); b_op(transfer, And); b_imm(transfer, 1); b_op(transfer, Sub);
+    b_op(transfer, ReturnCallIndirect); uleb(transfer, 1); uleb(transfer, 0);
     b_op(transfer, End);
 
     Bytes fault = region_fault_body(state);
@@ -6642,6 +6872,8 @@ std::vector<uint8_t> assemble_aot_module(
     Bytes module{0, 'a', 's', 'm', 1, 0, 0, 0};
     Bytes types{3};
     append_types(types, state);
+    const auto transfer_type = types.front()++;
+    types.insert(types.end(), {0x60, 4, host_type, 0x7f, 0x7f, 0x7f, 1, 0x7f});
     auto imports = memory_imports(2 + kImportCount);
     append_helper_imports(imports, types);
     section(module, 1, types);
@@ -6650,9 +6882,9 @@ std::vector<uint8_t> assemble_aot_module(
     section(module, 2, imports);
     Bytes declared;
     uleb(declared, 3 + count);
-    declared.insert(declared.end(), {0, 2, 1});
+    declared.insert(declared.end(), {0, 2, transfer_type});
     for (uint32_t i = 0; i < count; ++i)
-        declared.push_back(0);
+        declared.push_back(1);
     section(module, 3, declared);
     Bytes table{1, 0x70, 1};
     uleb(table, count); uleb(table, count);

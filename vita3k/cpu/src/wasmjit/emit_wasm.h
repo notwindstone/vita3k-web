@@ -113,9 +113,7 @@ struct JitState {
     uint32_t mutex_fast_take;    // +444 inline successes this call
     uint32_t mutex_fast_release; // +448
     uint32_t mutex_fast_fallback;// +452 declined probes this call
-    // AOT only: member block index at which the next AOT function starts
-    // (written by the transfer helper right before the tail call).
-    uint32_t aot_entry;          // +456
+    uint32_t reserved; // preserve the shared wasm32 state layout
     HostAddress dirty_pages_base = scratch_dirty_pages(); // +460
     // Private operands/result for exact FP operations unavailable in Wasm
     // (notably fused multiply-add). Generated code preserves these words.
@@ -150,7 +148,7 @@ static_assert(offsetof(JitState, mutex_table) == 440);
 static_assert(offsetof(JitState, mutex_fast_take) == 444);
 static_assert(offsetof(JitState, mutex_fast_release) == 448);
 static_assert(offsetof(JitState, mutex_fast_fallback) == 452);
-static_assert(offsetof(JitState, aot_entry) == 456);
+static_assert(offsetof(JitState, reserved) == 456);
 static_assert(offsetof(JitState, dirty_pages_base) == 460);
 static_assert(offsetof(JitState, fp_arguments) == 464);
 static_assert(sizeof(JitState) == 488);
@@ -242,6 +240,10 @@ constexpr bool is_hle_intrinsic_nid(uint32_t nid) {
     return is_inline_mutex_nid(nid) || nid == kGetTlsAddrNid;
 }
 
+struct AotRangeSpan {
+    uint32_t first = 0, last = 0;
+};
+
 // M14c region emission (REGION_ABI.md). One WebAssembly.Module per REGION:
 // many guest basic blocks with an in-module dispatch loop, so hot loops never
 // return to the host. The module exports run(state:i32, budget:i32)->i32 and
@@ -287,6 +289,10 @@ struct RegionBlockMeta {
     // A validated HLE stub NID, or 0. Caller must track its return word and
     // NID literal as code dependencies, not only the decoded SVC word.
     uint32_t hot_nid = 0;
+    struct StubCall {
+        uint32_t pc = 0, nid = 0, return_index = 0;
+        AotRangeSpan ranges;
+    } call{};
 };
 // Candidate, unvalidated state representation. Defaults preserve reference
 // emission. Options are resolved at emission time, never by guest code.
@@ -352,21 +358,33 @@ bool validate_region_block(const Dynarmic::IR::Block &block,
     const std::vector<StoreContinuation> &store_continuations = {}, std::string *rejection = nullptr,
     RegionStateOptions options = {});
 
-// Ahead-of-time module (AOT.md). Each function is a region run(state,
-// budget) body emitted like emit_region, except that a Miss exit tail-calls
-// (return_call_indirect) the AOT function owning next_pc when the lookup
-// table has one, and entry-search misses return EntryMiss to the host.
-// Empty result = at least one member is unsupported (same rules as
-// emit_region); the builder then splits or drops that function.
+// The builder emits each body once. Assembly resolves external edges after
+// all competing ARM/Thumb owners are known and appends the dispatch tail.
+struct AotTarget {
+    uint32_t address; // bit 0 selects Thumb
+    AotRangeSpan ranges{};
+    uint32_t entry = 0;
+    uint32_t veneer_target = 0, destination_range = 0;
+};
+enum class BulkMemory { None, Copy, Move, Fill };
+struct AotTail {
+    std::vector<AotTarget> direct_targets;
+    bool writes_fpscr = false, local_psr = false;
+    BulkMemory bulk = BulkMemory::None;
+    uint32_t root_index = 0;
+};
 std::vector<uint8_t> emit_aot_function(
     const std::vector<const Dynarmic::IR::Block *> &blocks,
-    const std::vector<RegionBlockMeta> &meta, RegionStateOptions options);
+    const std::vector<RegionBlockMeta> &meta, RegionStateOptions options, AotTail *tail = nullptr);
+void finish_aot_function(std::vector<uint8_t> &body, const AotTail &tail);
 // Code range covered by the AOT lookup table, one u32 word per halfword:
 // 0 = no AOT entry, else aot_lut_entry(slot, block index, thumb).
 struct AotRange {
     uint32_t base = 0;
     uint32_t size = 0; // bytes, even
 };
+constexpr uint32_t kAotFlagBulkLibc = 1u << 0;
+constexpr uint32_t kAotFlagSharedMemory = 1u << 1;
 constexpr uint32_t kAotMaxFunctions = (1u << 20) - 1;
 constexpr uint32_t kAotMaxBlocks = 1u << 10;
 constexpr uint32_t aot_lut_entry(uint32_t slot, uint32_t block_index, bool thumb) {
@@ -374,7 +392,7 @@ constexpr uint32_t aot_lut_entry(uint32_t slot, uint32_t block_index, bool thumb
 }
 // Probe large ranges first without reordering the serialized ranges or LUT.
 std::vector<size_t> aot_range_order(const std::vector<AotRange> &ranges);
-// Words preceding range `index` in the lookup table (ranges in order).
+// Includes one retirement word per range before the halfword lookup tables.
 uint64_t aot_lut_offset_words(const std::vector<AotRange> &ranges, size_t index);
 // One module: imports env.memory, env.mem_read, env.mem_write, env.fp64
 // and the immutable global env.aot_lut (host pointer to the lookup table);

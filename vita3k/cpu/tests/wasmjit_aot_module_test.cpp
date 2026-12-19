@@ -103,6 +103,27 @@ constexpr uint32_t kStubs = kVector + 0x100;
 constexpr uint32_t kPartialStubs = kStubs + 32;
 constexpr uint32_t kStub[] = {0xef000000, 0xe1a0f00e, vita3k::wasmjit::kGetTlsAddrNid};
 
+constexpr uint32_t kEdges = kVector + 0x200;
+constexpr uint32_t kEdgeProgram[] = {
+    0xeb000006, 0xe12fff1e, 0xeb000000, 0xe12fff1e, // BL veneer / BL plain
+    0xe3a0304d, 0xe12fff15, 0xeee10a10, 0xe12fff1e, // MOV r3,#77 / VMSR FPSCR,r0
+    0xe300c241, 0xe348c106, 0xe12fff1c, 0, // MOVW/MOVT r12,0x81060241 / BX r12
+    0, 0, 0, 0,
+    0xdf04, 0, 0, 0, // Thumb destination
+    0xe806f000, 0xdf05, 0, 0, // Thumb BLX TLS / SVC 5
+    0xef000000, 0xe1a0f00e, vita3k::wasmjit::kGetTlsAddrNid, 0,
+    0xeb000002, 0xef000006, 0, 0, // ARM BL lock / SVC 6
+    0xef000000, 0xe1a0f00e, vita3k::wasmjit::kInlineMutexLockNid, 0,
+    0xef000007, 0xef000008, 0, 0, 0xef000007, 0, 0, 0, 0xef000007, 0, 0, 0,
+    0x1affffd2, 0xeaffffd5, // BNE plain / B veneer
+    0xe802f000, 0xdf09, // Thumb BLX veneer / SVC 9
+    0xe300c2e0, 0xe348c106, 0xe12fff1c, 0, // MOVW/MOVT r12,0x810602e0 / BX r12
+    0xef00000a, 0, 0, 0, // ARM destination
+    0xeb000002, 0xef00000b, 0, 0, // ARM BL unlock / SVC 11
+    0xef000000, 0xe1a0f00e, vita3k::wasmjit::kInlineMutexUnlockNid, 0,
+    0xefbef7ff, 0xdf0c, // Thumb BLX memcpy / SVC 12
+};
+
 struct Fixture {
     MemState mem{};
     Fixture() {
@@ -117,6 +138,7 @@ struct Fixture {
         CHECK(mem_set_permissions(mem, kTrap, 0x1000, MemPerm::ReadExecute));
         CHECK(alloc_at(mem, kVector, 0x1000, "aot-vector") == kVector);
         CHECK(mem_write(mem, kVector, kVectorProgram, sizeof(kVectorProgram)));
+        CHECK(mem_write(mem, kEdges, kEdgeProgram, sizeof(kEdgeProgram)));
         CHECK(mem_write(mem, kUnsigned, kUnsignedProgram, sizeof(kUnsignedProgram)));
         CHECK(mem_write(mem, kStore, kStoreProgram, sizeof(kStoreProgram)));
         CHECK(mem_write(mem, kMulti, kMultiProgram, sizeof(kMultiProgram)));
@@ -220,8 +242,15 @@ Final run_lazy(uint64_t slice) {
 }
 
 EM_JS(void, aot_test_supply, (const uint8_t *bytes, size_t length), {
-    Module['vita3kAotModule'] = new WebAssembly.Module(Module["vita3kHostBytes"](bytes, Number(length)).slice());
+    Module['vita3kAotModule'] = bytes
+        ? new WebAssembly.Module(Module["vita3kHostBytes"](bytes, Number(length)).slice()) : undefined;
 });
+
+bool expect_bulk_libc(const MemState &mem) {
+    const auto *exact = std::getenv("VITA3K_AOT_EXACT_LIBC");
+    return mem.direct_host_memory && !std::getenv("VITA3K_AOT_CHECKED_MEMORY")
+        && !(exact && std::strcmp(exact, "1") == 0) && !aot_diff_every();
+}
 
 // Builds the module once from a fixture's memory; the loaded module is
 // process-wide, so later fixtures must map identical code at the same place.
@@ -314,6 +343,22 @@ void build_and_load() {
     spec.function_roots.push_back(WasmJitCPU::aot_location(kStore));
     for (auto pc : {kMulti, kMulti + 8, kMulti + 16, kMulti + 32, kMulti + 40})
         spec.function_roots.push_back(WasmJitCPU::aot_location(pc));
+    for (auto offset : {0u, 8u, 16u, 24u, 32u, 0x41u, 0x51u, 0x60u, 0x70u, 0x80u, 0x90u, 0xa0u, 0xb0u, 0xc0u,
+             0xc9u, 0xd0u, 0xe0u, 0xf0u, 0x100u, 0x111u}) {
+        const auto size = offset == 0xa0 || offset == 0xb0 || offset == 0xe0 ? 4u
+            : offset == 0x80 || offset == 0xd0 || offset == 0x100 ? 12u : 8u;
+        if (offset == 0x20 || offset == 0x60) {
+            // The final veneer instruction and stub NID are in a second range.
+            spec.code.push_back({kEdges + offset, 8});
+            spec.code.push_back({kEdges + offset + 8, 4});
+        } else {
+            spec.code.push_back({kEdges + (offset & ~1u), size});
+        }
+        spec.function_roots.push_back(WasmJitCPU::aot_location(kEdges + offset));
+    }
+    spec.memcpy_pc = kEdges + 0x90;
+    spec.memmove_pc = kEdges + 0xa0;
+    spec.memset_pc = kEdges + 0xb0;
     // The first complete stub straddles two adjacent verified ranges.
     spec.code.push_back({kStubs, 8});
     spec.code.push_back({kStubs + 8, 8 + sizeof(kStub)});
@@ -333,18 +378,25 @@ void build_and_load() {
     vita3k::wasmjit::set_ablate_flags(0);
     CHECK(WasmJitCPU::build_aot(fixture.mem, spec, image, report));
     std::printf("AOT module: %s\n", report.c_str());
+    CHECK(report.find("forwarded=3 ") != std::string::npos);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    // Threaded images select the fast path at run time via the table pointer.
+    CHECK(report.find("fused=3 tls=1") != std::string::npos);
+#else
+    CHECK(report.find(inline_mutex_enabled() ? "fused=3 tls=1" : "fused=1 tls=1") != std::string::npos);
+#endif
     // An image for the other memory width is refused by name before the
     // runtime would fail to link it (memory64 cannot import as memory32).
     std::vector<uint8_t> other = image;
     const uint8_t magic[] = { 'V', 'A', 'O', 'T' };
     const auto header = std::search(other.begin(), other.end(), std::begin(magic), std::end(magic));
-    CHECK(other.end() - header >= 12 && header[4] == 10 && header[8] == aot_memory_bits);
+    CHECK(other.end() - header >= 12 && header[4] == 11 && header[8] == aot_memory_bits);
     header[8] = aot_memory_bits == 64 ? 32 : 64;
     aot_test_supply(other.data(), other.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
     CHECK(report.find("this runtime uses wasm") != std::string::npos);
     header[8] = aot_memory_bits;
-    header[4] = 9;
+    header[4] = 10;
     aot_test_supply(other.data(), other.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
     CHECK(report == "AOT metadata has the wrong magic/version");
@@ -360,6 +412,35 @@ void build_and_load() {
     const uint32_t pairs = word(pair_count_index);
     CHECK(pairs > 0);
     const uint32_t functions = word(pair_count_index + 1 + 2 * pairs);
+    const size_t flags_index = pair_count_index + 2 + 2 * pairs + 2 * functions;
+    const bool bulk = expect_bulk_libc(fixture.mem);
+    const auto image_flags = word(flags_index);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    constexpr uint32_t memory_flag = vita3k::wasmjit::kAotFlagSharedMemory;
+#else
+    constexpr uint32_t memory_flag = 0;
+#endif
+    CHECK(image_flags == (memory_flag | (bulk ? vita3k::wasmjit::kAotFlagBulkLibc : 0)));
+    for (uint32_t bit : {vita3k::wasmjit::kAotFlagSharedMemory, 1u << 2}) {
+        header[flags_index * 4] ^= bit;
+        aot_test_supply(other.data(), other.size());
+        CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
+        CHECK(report == "invalid AOT metadata flags");
+        header[flags_index * 4] ^= bit;
+    }
+    if (bulk || aot_diff_every()) {
+        header[flags_index * 4] |= vita3k::wasmjit::kAotFlagBulkLibc;
+        aot_test_supply(other.data(), other.size());
+        const auto *old = std::getenv("VITA3K_AOT_EXACT_LIBC");
+        const auto saved = old ? std::optional<std::string>(old) : std::nullopt;
+        if (bulk)
+            CHECK(setenv("VITA3K_AOT_EXACT_LIBC", "1", 1) == 0);
+        CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
+        CHECK(report.find("bulk libc") != std::string::npos);
+        if (bulk)
+            CHECK((saved ? setenv("VITA3K_AOT_EXACT_LIBC", saved->c_str(), 1) : unsetenv("VITA3K_AOT_EXACT_LIBC")) == 0);
+        header[flags_index * 4] = image_flags;
+    }
     const size_t first_entry = pair_count_index + 2;
     const uint32_t flags = word(first_entry) & ~vita3k::wasmjit::kAotMaxFunctions;
     for (uint32_t slot : {functions + 1, 0u}) {
@@ -382,6 +463,32 @@ void build_and_load() {
     CHECK(mem_set_permissions(fixture.mem, kSwitch, switch_bytes, MemPerm::ReadExecute));
     aot_test_supply(image.data(), image.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == 1);
+    // Simulate a Worker still holding a module with a different entry table.
+    EM_ASM({
+        const extract = WebAssembly.Module.customSections;
+        Module.originalCustomSections = extract;
+        Module.sectionReads = 0;
+        WebAssembly.Module.customSections = (module, name) => {
+            if (name === 'vita3k.aot') ++Module.sectionReads;
+            return extract(module, name);
+        };
+    });
+    const auto slot = instantiate_aot();
+    CHECK(slot > 0 && uintptr_t(slot) == reinterpret_cast<uintptr_t>(g_aot_entry));
+    CHECK(EM_ASM_INT({ return Module.sectionReads; }) == 0);
+    aot_test_supply(nullptr, 0);
+    CHECK(instantiate_aot() == 0);
+    aot_test_supply(other.data(), other.size());
+    CHECK(instantiate_aot() == 0);
+    CHECK(instantiate_aot() == 0);
+    CHECK(EM_ASM_INT({ return Module.sectionReads; }) == 1);
+    aot_test_supply(image.data(), image.size());
+    const auto replacement = instantiate_aot();
+    CHECK(replacement > 0 && replacement != slot && instantiate_aot() == replacement);
+    CHECK(EM_ASM_INT({
+        WebAssembly.Module.customSections = Module.originalCustomSections;
+        return Module.sectionReads;
+    }) == 2);
     for (auto pc : {partial, adjacent}) {
         CPUState parent{};
         parent.mem = &fixture.mem;
@@ -535,6 +642,207 @@ void rewrite_retires_aot(uint32_t at, const std::array<uint8_t, 2> &code, bool b
     check_same(oracle, capture(cpu, fixture.mem, cpu.instructions_executed()));
     CHECK(cpu.regions_formed() > 0); // the retired function ran lazily
 }
+void aot_edges() {
+    using namespace vita3k::wasmjit;
+    Fixture fixture;
+    auto &mem = fixture.mem;
+    auto start = [&](uint32_t offset) {
+        JitState s{};
+        s.regs[15] = kEdges + (offset & ~1u);
+        s.cpsr = 0xa8050010 | ((offset & 1) << 5);
+        s.exclusive_size = 4;
+        s.tpidruro = 0x81123800;
+        s.memory_cookie = reinterpret_cast<uintptr_t>(&mem);
+        s.page_table_base = reinterpret_cast<uintptr_t>(mem.page_table.get());
+        s.page_perms_base = reinterpret_cast<uintptr_t>(mem.page_permissions.get());
+        s.code_pages_base = reinterpret_cast<uintptr_t>(g_code_pages.data());
+        s.dirty_pages_base = reinterpret_cast<uintptr_t>(mem.dirty_pages.get());
+        return s;
+    };
+    const auto run = [](JitState &s, uint32_t budget = 32) {
+        return static_cast<ExitReason>(g_aot_entry(&s, budget));
+    };
+    auto s = start(0xc9);
+    CHECK(run(s) == ExitReason::Svc && s.svc == 10 && s.executed == 5);
+    CHECK(s.regs[12] == kEdges + 0xe0 && s.regs[14] == kEdges + 0xcd && s.cpsr == 0xa8050010);
+    s = start(0xc0);
+    CHECK(run(s) == ExitReason::Miss && s.regs[3] == 77 && s.executed == 3);
+    s = start(0xc0);
+    s.cpsr |= 1u << 30;
+    CHECK(run(s) == ExitReason::Svc && s.svc == 4 && s.executed == 6);
+
+    s = start(8);
+    CHECK(run(s) == ExitReason::Miss && !s.next_pc && s.regs[3] == 77 && s.executed == 3);
+    CHECK(s.cpsr == 0xa8050010);
+    WasmJitCPU::retire_aot(kEdges + 16, 4);
+    s = start(8);
+    CHECK(run(s) == ExitReason::Miss && s.next_pc == kEdges + 16 && s.executed == 1);
+
+    s = start(0);
+    CHECK(run(s, 1) == ExitReason::Budget && s.next_pc == kEdges + 0x20 && s.regs[12] == 0);
+    for (uint32_t budget : {4u, 5u}) {
+        s = start(0);
+        CHECK(run(s, budget) == (budget == 4 ? ExitReason::Budget : ExitReason::Svc));
+        CHECK(s.executed == budget && s.regs[12] == kEdges + 0x41 && s.regs[14] == kEdges + 4);
+        CHECK(s.cpsr == 0xa8050030 && s.regs[15] == kEdges + (budget == 4 ? 0x40 : 0x42));
+    }
+    WasmJitCPU::retire_aot(kEdges + 0x40, 2);
+    s = start(0);
+    CHECK(run(s) == ExitReason::Miss && s.next_pc == kEdges + 0x40 && s.executed == 4);
+    CHECK(s.regs[12] == kEdges + 0x41 && s.cpsr == 0xa8050030);
+    WasmJitCPU::retire_aot(kEdges + 0x28, 4);
+    s = start(0);
+    CHECK(run(s) == ExitReason::Miss && s.next_pc == kEdges + 0x20 && s.executed == 1 && !s.regs[12]);
+
+    s = start(0x18);
+    s.regs[0] = 1u << 22;
+    CHECK(run(s) == ExitReason::EntryMiss && s.executed == 1 && s.next_pc == kEdges + 0x1c);
+    CHECK(s.fpscr == s.regs[0] && run(s) == ExitReason::EntryMiss && s.executed == 1);
+    s = start(0x18);
+    s.regs[0] = 1u << 22;
+    CHECK(run(s, 1) == ExitReason::Budget && s.executed == 1 && s.next_pc == kEdges + 0x1c);
+    CHECK(s.fpscr == s.regs[0] && run(s, 0) == ExitReason::Budget && s.executed == 1);
+    CHECK(s.exit_reason == uint32_t(ExitReason::Budget) && s.next_pc == kEdges + 0x1c);
+
+    for (uint32_t budget : {1u, 2u, 3u, 4u}) {
+        s = start(0x51);
+        s.regs[0] = 5;
+        CHECK(run(s, budget) == (budget == 4 ? ExitReason::Svc : ExitReason::Budget));
+        // At budget 2 the ordinary stub executes its forward MOV PC,LR
+        // before the next transfer checks the exhausted budget.
+        CHECK(s.executed == (budget == 2 ? 3 : budget) && s.regs[14] == kEdges + 0x55);
+        CHECK(s.regs[0] == (budget == 1 ? 5 : 0x81123014));
+        CHECK(s.exclusive_size == (budget == 1 ? 4 : 0));
+        CHECK(s.cpsr == (budget == 1 ? 0xa8050010 : 0xa8050030));
+    }
+    s = start(0x51);
+    s.regs[0] = 257;
+    CHECK(run(s) == ExitReason::Svc && !s.svc && s.executed == 2 && s.regs[0] == 257 && s.exclusive_size == 4);
+    CHECK(s.next_pc == kEdges + 0x64 && s.regs[15] == s.next_pc && s.cpsr == 0xa8050010);
+    WasmJitCPU::retire_aot(kEdges + 0x68, 4);
+    s = start(0x51);
+    CHECK(run(s) == ExitReason::Miss && s.next_pc == kEdges + 0x60 && s.executed == 1 && s.exclusive_size == 4);
+
+    s = start(0x70);
+    s.regs[0] = kData;
+    s.regs[1] = 1;
+    CHECK(run(s) == ExitReason::Svc && !s.svc && s.regs[0] == kData && s.exclusive_size == 4);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    CHECK(s.mutex_fast_fallback == 1);
+#else
+    CHECK(s.mutex_fast_fallback == uint32_t(inline_mutex_enabled()));
+#endif
+    if (inline_mutex_enabled()) {
+        const uint32_t work[] = {kInlineMutexNoOwner, 0, 0, 0, 17};
+        CHECK(mem_write(mem, kData, work, sizeof(work)));
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        auto table = std::make_unique<MtLwMutexTable>();
+        auto &slot = table->entries[mt_lwmutex_index(kData)];
+        slot.uid = 17;
+        slot.workarea = kData;
+        slot.state = 0;
+#else
+        auto table = std::make_unique<InlineMutexTable>();
+        auto &slot = table->entries[inline_mutex_index(kData)];
+        slot.uid = 17;
+        slot.workarea = kData;
+        slot.enabled = 1;
+#endif
+        const auto mutex_call = [&](uint32_t offset, uint32_t tid) {
+            auto state = start(offset);
+            state.mutex_table = reinterpret_cast<uintptr_t>(table.get());
+            state.guest_thread_id = tid;
+            state.regs[0] = kData;
+            state.regs[1] = 1;
+            state.svc = 99;
+            return state;
+        };
+        s = mutex_call(0x70, 42);
+        CHECK(run(s) == ExitReason::Svc && s.svc == 6 && s.executed == 4);
+        CHECK(!s.regs[0] && s.regs[14] == kEdges + 0x74 && !s.exclusive_size && s.mutex_fast_take == 1);
+        for (auto offset : {0x70u, 0xf0u}) {
+            s = mutex_call(offset, 43);
+            CHECK(run(s) == ExitReason::Svc && !s.svc && s.executed == 2 && s.mutex_fast_fallback == 1);
+            CHECK(s.next_pc == kEdges + offset + 0x14 && s.regs[15] == s.next_pc);
+            CHECK(s.regs[0] == kData && s.regs[1] == 1 && s.exclusive_size == 4 && s.cpsr == 0xa8050010);
+        }
+        s = mutex_call(0xf0, 42);
+        CHECK(run(s) == ExitReason::Svc && s.svc == 11 && s.executed == 4);
+        CHECK(!s.regs[0] && !s.exclusive_size && s.mutex_fast_release == 1 && !s.mutex_fast_fallback);
+    }
+    for (auto offset : {0x70u, 0xf0u}) {
+        WasmJitCPU::retire_aot(kEdges + offset + 0x10, 4);
+        s = start(offset);
+        CHECK(run(s) == ExitReason::Miss && s.next_pc == kEdges + offset + 0x10);
+        CHECK(s.executed == 1 && !s.mutex_fast_fallback);
+    }
+
+    // The real ARM bodies deliberately trap to SVC 7 so a declined probe is observable.
+    const bool bulk = expect_bulk_libc(mem);
+    const auto operation = [&](uint32_t offset, uint32_t dst, uint32_t src, uint32_t len, uint32_t lr) {
+        auto state = start(offset);
+        state.regs[0] = dst;
+        state.regs[1] = src;
+        state.regs[2] = len;
+        state.regs[14] = lr;
+        return state;
+    };
+    if (bulk) {
+        s = operation(0x111, kData + 64, kData, 64, 0);
+        CHECK(run(s) == ExitReason::Svc && s.svc == 12 && s.executed == 8);
+        CHECK(s.regs[14] == kEdges + 0x115 && (s.cpsr & 0x20));
+    }
+    s = operation(0x94, 0, 0, 0, 0);
+    CHECK(run(s) == ExitReason::Svc && s.svc == 8 && s.executed == 1);
+    for (auto args : {std::array<uint32_t, 3>{kData, kData + 1, 8}, {kData + 1, kData, 8}, {0xfffffff0, kData, 32},
+             {kData, 0xfffffff0, 32}, {0, kData, 1}, {kData, 0, 1}, {kData, kData + (64u << 20), (32u << 20) + 1}}) {
+        s = operation(0x90, args[0], args[1], args[2], 0);
+        CHECK(run(s) == ExitReason::Svc && s.svc == 7 && s.executed == 1);
+    }
+    for (auto offset : {0x90u, 0xa0u, 0xb0u}) {
+        for (auto len : {0u, 64u, 32u << 20}) {
+            const auto epoch = mem_next_write_epoch(mem);
+            s = operation(offset, kData, kData + (64u << 20), len, 0);
+            CHECK(run(s, 1) == ExitReason::Svc && s.svc == 7 && s.executed == 1);
+            CHECK(s.next_pc == kEdges + offset + 4 && s.regs[0] == kData && s.regs[2] == len);
+            CHECK(!mem_written_since(mem, kData, 64, epoch));
+        }
+        s = operation(offset, kData, kData + 64, 64, 0);
+        CHECK(run(s, 5) == ExitReason::Svc && s.svc == 7 && s.executed == 1);
+        s = operation(offset, 0xfffffff0, kData, 32, 0);
+        CHECK(run(s) == ExitReason::Svc && s.svc == 7 && s.executed == 1);
+        s = operation(offset, 0, 0, 0, 0x1003);
+        if (!bulk) {
+            CHECK(run(s) == ExitReason::Svc && s.svc == 7);
+            continue;
+        }
+        CHECK(run(s, 4) == ExitReason::Budget && s.executed == 4 && s.next_pc == 0x1002 && !s.regs[0]);
+        for (auto dst : {kData + 4090, kData + 4098, kData + 4096}) {
+            std::array<uint8_t, 8192> expected{}, actual{};
+            for (size_t i = 0; i < expected.size(); ++i)
+                expected[i] = uint8_t(i);
+            CHECK(mem_write(mem, kData, expected.data(), expected.size()));
+            const auto epoch = mem_next_write_epoch(mem);
+            const auto src = offset == 0x90 ? (dst == kData + 4096 ? dst - 64 : kData)
+                : offset == 0xa0 ? kData + 4094 : 0x1234;
+            if (offset == 0xb0)
+                std::memset(expected.data() + (dst - kData), src, 64);
+            else
+                std::memmove(expected.data() + (dst - kData), expected.data() + (src - kData), 64);
+            s = operation(offset, dst, src, 64, 0x1002);
+            CHECK(run(s) == ExitReason::Miss && s.executed == 6 && s.next_pc == 0x1000 && s.regs[15] == 0x1000);
+            CHECK(s.cpsr == 0xa8050010 && s.regs[0] == dst);
+            CHECK(mem_read(mem, kData, actual.data(), actual.size()) && actual == expected);
+            for (uint32_t page = 0; page < 3; ++page)
+                CHECK(mem_written_since(mem, kData + page * 4096, 4096, epoch)
+                    == (page == 1 || (page == 0 && dst < kData + 4096)));
+        }
+        WasmJitCPU::retire_aot(kEdges + offset, 4);
+        s = operation(offset, 0, 0, 0, 0);
+        CHECK(run(s) == ExitReason::Miss && !s.executed);
+    }
+}
+
 void stub_invalidation_retires_aot() {
     Fixture fixture;
     CHECK(mem_set_permissions(fixture.mem, kVector, 4096, MemPerm::ReadWriteExecute));
@@ -935,6 +1243,7 @@ int main() {
     vector_estimates_and_conversions(true);
     vector_min_max_flags();
     tls_addr_intrinsic();
+    aot_edges();
     invalidation_retires_aot();
     std::printf("AOT module: %u checks passed (interpreter oracle, lazy JIT, AOT with slices, write epochs, invalidation, VMIN/VMAX flags, TLS intrinsic, UDF trap)\n", checks);
     return 0;

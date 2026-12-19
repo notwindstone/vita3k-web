@@ -194,7 +194,7 @@ for (let mode = 0; mode < 4; ++mode) {
         bytes.fill(0, dirtyPages);
         const state = new Uint32Array(memory.buffer, offset, aotState.length);
         state.set(aotState);
-        new Uint32Array(memory.buffer, aotLut, 2).set([1, 0]); // slot 0, member 0, ARM
+        new Uint32Array(memory.buffer, aotLut, 3).set([0, 1, 0]); // range 0 live; slot 0, member 0, ARM
         assert.equal(entry(offset, 10), 1, `AOT mode ${mode}: SVC exit`);
         assert.equal(state[5], 0xa8800000, 'AOT fused cancellation result');
         const value = new DataView(memory.buffer).getFloat64(offset + 6 * 4, true);

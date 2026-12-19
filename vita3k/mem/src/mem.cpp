@@ -531,17 +531,27 @@ uint32_t mem_next_write_epoch(MemState &state) {
                 if (!published) {
                     // After wrap, older page stamps can still exceed old_epoch.
                     auto &bound = state.chunk_write_epochs[chunk];
-                    bound.store(std::max(bound.load(std::memory_order_relaxed), old_epoch), std::memory_order_seq_cst);
+                    bound.store(std::max(bound.load(std::memory_order_relaxed), old_epoch), std::memory_order_relaxed);
                     published = true;
                 }
+#ifdef __EMSCRIPTEN__
+                // Writers only store 1. Mask just the observed bits so a
+                // concurrent mark in a previously clean lane survives.
+                const uint64_t clear_mask = lanes;
+#endif
                 while (lanes) {
                     const unsigned lane = std::countr_zero(lanes) >> 3;
                     lanes &= ~(uint64_t{0xff} << (8 * lane));
                     const auto page = group + lane;
                     // Publish both bounds before a reader can observe a clean byte.
-                    __atomic_store_n(write_epochs + page, old_epoch, __ATOMIC_SEQ_CST);
-                    __atomic_exchange_n(dirty_pages + page, uint8_t{0}, __ATOMIC_SEQ_CST);
+                    __atomic_store_n(write_epochs + page, old_epoch, __ATOMIC_RELAXED);
+#ifndef __EMSCRIPTEN__
+                    __atomic_exchange_n(dirty_pages + page, uint8_t{0}, __ATOMIC_ACQ_REL);
+#endif
                 }
+#ifdef __EMSCRIPTEN__
+                __atomic_fetch_and(reinterpret_cast<uint64_t *>(dirty_pages + group), ~clear_mask, __ATOMIC_ACQ_REL);
+#endif
             }
         }
     }
@@ -551,7 +561,7 @@ uint32_t mem_next_write_epoch(MemState &state) {
 }
 
 static uint32_t page_write_epoch(const MemState &state, uint64_t page) {
-    const auto dirty = __atomic_load_n(&state.dirty_pages[page], __ATOMIC_SEQ_CST);
+    const auto dirty = __atomic_load_n(&state.dirty_pages[page], __ATOMIC_ACQUIRE);
     auto epoch = __atomic_load_n(&state.write_epochs[page], __ATOMIC_SEQ_CST);
     if (dirty)
         epoch = std::max(epoch, __atomic_load_n(&state.write_epoch, __ATOMIC_SEQ_CST));
@@ -585,11 +595,11 @@ bool mem_written_since(const MemState &state, Address addr, size_t size, uint32_
         size_t page = first;
         bool dirty = false;
         while (!dirty && page < stop && (page & 7))
-            dirty = __atomic_load_n(&state.dirty_pages[page++], __ATOMIC_SEQ_CST);
+            dirty = __atomic_load_n(&state.dirty_pages[page++], __ATOMIC_ACQUIRE);
         for (; !dirty && page + 8 <= stop; page += 8)
-            dirty = dirty_group<__ATOMIC_SEQ_CST>(&state.dirty_pages[page]);
+            dirty = dirty_group<__ATOMIC_ACQUIRE>(&state.dirty_pages[page]);
         for (; !dirty && page < stop; ++page)
-            dirty = __atomic_load_n(&state.dirty_pages[page], __ATOMIC_SEQ_CST);
+            dirty = __atomic_load_n(&state.dirty_pages[page], __ATOMIC_ACQUIRE);
         if (dirty && __atomic_load_n(&state.write_epoch, __ATOMIC_SEQ_CST) >= checked_epoch)
             return true;
         if (state.chunk_write_epochs[chunk].load(std::memory_order_seq_cst) >= checked_epoch) {

@@ -13,8 +13,12 @@
 // Format and policy: vita3k/cpu/src/wasmjit/AOT.md.
 #pragma once
 
+#include <cstdint>
+#include <vector>
 #include <emuenv/state.h>
 #include "hle_stub_intrinsics.h"
+
+int build_aot_image_to_memory(EmuEnvState &env, const browser::HleTrampolines &page, std::vector<std::uint8_t> &image);
 
 // Build one AOT module from the modules env has loaded. Offline: writes
 // out_path and returns 0, or a negative value on failure.

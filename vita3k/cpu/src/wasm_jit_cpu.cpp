@@ -43,8 +43,10 @@
 
 namespace {
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
+constexpr uint32_t aot_memory_flag = vita3k::wasmjit::kAotFlagSharedMemory;
 template <typename T> using SharedCounter = std::atomic<T>;
 #else
+constexpr uint32_t aot_memory_flag = 0;
 template <typename T> using SharedCounter = T;
 #endif
 // Address width of the linear memory an AOT image imports (32 or 64).
@@ -821,6 +823,7 @@ uint32_t aot_hash(const uint8_t *data, size_t size) noexcept {
 // reads through its env.aot_lut global; the host uses it to choose AOT entry.
 using AotEntry = uint32_t (*)(JitState *, uint32_t);
 struct AotRuntime {
+    std::vector<uint8_t> metadata;
     std::vector<vita3k::wasmjit::AotRange> ranges;
     std::vector<size_t> order;
     std::vector<uint64_t> offsets; // lookup-table word offset per range
@@ -927,10 +930,16 @@ struct AotTranslated {
     uint32_t end_pc = 0; // first byte after the block's guest code
 };
 
+bool exact_libc_required() {
+    const auto *exact = std::getenv("VITA3K_AOT_EXACT_LIBC");
+    return (exact && std::strcmp(exact, "1") == 0) || aot_diff_every() > 0;
+}
+
 class AotBuilder {
 public:
     AotBuilder(MemState &mem, const WasmJitCPU::AotBuildSpec &spec, vita3k::wasmjit::RegionStateOptions options)
         : mem(mem), spec(spec), options(options), validate_options(options) {
+        bulk_memory = options.unchecked_memory && !exact_libc_required();
         validate_options.aot = true; // accept exactly what emit_aot_function emits
     }
 
@@ -964,6 +973,7 @@ private:
     struct Function {
         uint64_t root = 0;
         std::vector<const AotTranslated *> members; // sorted by PC
+        vita3k::wasmjit::AotTail tail;
         std::vector<uint8_t> body;
     };
     MemState &mem;
@@ -982,6 +992,8 @@ private:
     // Member locations of successfully emitted functions (mode-exact).
     std::unordered_set<uint64_t> covered;
     size_t split_roots = 0, emit_rejects = 0, member_count = 0;
+    size_t fused_stubs = 0, fused_tls = 0;
+    bool bulk_memory;
     const bool trace = std::getenv("VITA3K_AOT_TRACE") != nullptr;
     // Diagnostic: VITA3K_AOT_LIMIT=N stops forming after N functions so a
     // profiled build finishes quickly; the module is then incomplete.
@@ -994,15 +1006,24 @@ private:
         report = why;
         return false;
     }
-    bool in_code_span(uint32_t pc, uint32_t bytes) const {
+    bool in_code_span(uint32_t pc, uint32_t bytes, vita3k::wasmjit::AotRangeSpan *span = nullptr) const {
         const uint64_t end = uint64_t(pc) + bytes;
         uint64_t cursor = pc;
-        for (const auto &range : ranges) {
+        for (uint32_t k = 0; k < ranges.size(); ++k) {
+            const auto &range = ranges[k];
             if (range.base > cursor)
                 break;
-            cursor = std::max(cursor, uint64_t(range.base) + range.size);
-            if (cursor >= end)
+            const auto next = uint64_t(range.base) + range.size;
+            if (next <= cursor)
+                continue;
+            if (span && cursor == pc)
+                span->first = k;
+            cursor = next;
+            if (cursor >= end) {
+                if (span)
+                    span->last = k;
                 return true;
+            }
         }
         return false;
     }
@@ -1026,7 +1047,7 @@ private:
 
     // One translation attempt; the same parameters reproduce the same block.
     std::optional<Dynarmic::IR::Block> translate_ir(const Dynarmic::A32::LocationDescriptor &location,
-        uint32_t limit, bool continue_stores, RegionBlock &block) {
+        uint32_t limit, bool continue_stores, RegionBlock &block, bool validate = true) {
         using Dynarmic::A32::LocationDescriptor;
         const uint32_t pc = location.PC();
         block = RegionBlock{};
@@ -1044,7 +1065,7 @@ private:
             const uint64_t ticks = ir.CycleCount() + ir.ConditionFailedCycleCount();
             if (!ticks || ticks > REGION_MAX_TICKS)
                 return std::nullopt;
-            if (!vita3k::wasmjit::validate_region_block(ir, block.store_continuations, &last_rejection, validate_options))
+            if (validate && !vita3k::wasmjit::validate_region_block(ir, block.store_continuations, &last_rejection, validate_options))
                 return std::nullopt;
             block.pc = pc;
             // load_aot verifies only the supplied code ranges, including
@@ -1336,10 +1357,39 @@ private:
         }
     }
 
+    vita3k::wasmjit::RegionBlockMeta::StubCall stub_call(const Function &function, const AotTranslated &member) {
+        if (member.returns.size() != 1 || member.targets.size() != 1)
+            return {};
+        const auto &target = member.targets.front();
+        const auto &ret = member.returns.front();
+        if (target.TFlag() || target.EFlag() || target.IT().Value() || ret.IT().Value() || ret.EFlag())
+            return {};
+        vita3k::wasmjit::AotRangeSpan span;
+        if (!in_code_span(target.PC(), 12, &span))
+            return {};
+        const auto nid = hot_stub_nid(mem, target.PC(), target.CPSR().Value());
+        if (!nid)
+            return {};
+        for (uint32_t i = 0; i < function.members.size(); ++i)
+            if (function.members[i]->location == ret.UniqueHash())
+                return {target.PC(), nid, i, span};
+        return {};
+    }
+
     void form(const Dynarmic::A32::LocationDescriptor &root) {
         using Dynarmic::A32::LocationDescriptor;
         Function function;
         function.root = root.UniqueHash();
+        if (bulk_memory) {
+            using vita3k::wasmjit::BulkMemory;
+            const uint32_t address = root.PC() | uint32_t(root.TFlag());
+            if (address && address == spec.memcpy_pc)
+                function.tail.bulk = BulkMemory::Copy;
+            else if (address && address == spec.memmove_pc)
+                function.tail.bulk = BulkMemory::Move;
+            else if (address && address == spec.memset_pc)
+                function.tail.bulk = BulkMemory::Fill;
+        }
         std::vector<LocationDescriptor> stack{root};
         std::unordered_set<uint32_t> member_pcs;
         std::vector<LocationDescriptor> overflow;
@@ -1399,20 +1449,22 @@ private:
         for (const auto *member : function.members) {
             const LocationDescriptor location{Dynarmic::IR::LocationDescriptor{member->location}};
             RegionBlock block;
-            auto ir = translate_ir(location, member->limit, member->continue_stores, block);
+            auto ir = translate_ir(location, member->limit, member->continue_stores, block, false);
             if (!ir || block.ticks != member->block.ticks) {
                 root_failures.emplace(function.root, "nondeterministic retranslation");
                 return;
             }
             ir_blocks.push_back(std::move(*ir));
             meta.push_back({block.pc, block.psr_mask, block.psr_value, block.ticks,
-                std::move(block.store_continuations), block.hot_nid});
+                std::move(block.store_continuations), block.hot_nid, stub_call(function, *member)});
+            if (member->location == function.root)
+                function.tail.root_index = meta.size() - 1;
         }
         std::vector<const Dynarmic::IR::Block *> blocks;
         blocks.reserve(ir_blocks.size());
         for (const auto &ir : ir_blocks)
             blocks.push_back(&ir);
-        function.body = vita3k::wasmjit::emit_aot_function(blocks, meta, options);
+        function.body = vita3k::wasmjit::emit_aot_function(blocks, meta, options, &function.tail);
         if (function.body.empty()) {
             ++emit_rejects;
             root_failures.emplace(function.root, "emission rejected");
@@ -1420,6 +1472,15 @@ private:
         }
         for (const auto *member : function.members)
             covered.insert(member->location);
+        for (const auto &m : meta) {
+            if (!m.call.nid)
+                continue;
+            ++fused_stubs;
+            fused_tls += m.call.nid == vita3k::wasmjit::kGetTlsAddrNid;
+            if (trace)
+                std::fprintf(stderr, "[aot] fused root=%08x block=%08x stub=%08x nid=%08x\n",
+                    root.PC(), m.entry_pc, m.call.pc, m.call.nid);
+        }
         member_count += function.members.size();
         functions.push_back(std::move(function));
         if (functions.size() % 2000 == 0)
@@ -1467,9 +1528,12 @@ private:
                     it->second = {rank, entry};
             }
         }
-        std::map<uint32_t, uint32_t> owner;
-        for (const auto &[pc, ranked] : ranked_owner)
-            owner.emplace(pc, ranked.second);
+        const auto lookup = [&](uint32_t address) -> uint32_t {
+            const auto it = ranked_owner.find(address & ~1u);
+            if (it == ranked_owner.end() || (it->second.second >> 30) != (address & 1))
+                return 0;
+            return it->second.second;
+        };
         std::vector<uint8_t> metadata;
         put(metadata, WasmJitCPU::aot_magic);
         put(metadata, WasmJitCPU::aot_version);
@@ -1483,14 +1547,17 @@ private:
             put(metadata, range.size);
             put(metadata, aot_hash(bytes.data(), bytes.size()));
         }
-        put(metadata, static_cast<uint32_t>(owner.size()));
-        for (const auto &[pc, entry] : owner) {
+        put(metadata, static_cast<uint32_t>(ranked_owner.size()));
+        for (const auto &[pc, ranked] : ranked_owner) {
             put(metadata, pc);
-            put(metadata, entry);
+            put(metadata, ranked.second);
         }
         // Guest code span of every function (slot order), for invalidation.
         put(metadata, static_cast<uint32_t>(functions.size()));
+        uint32_t flags = aot_memory_flag;
         for (const auto &function : functions) {
+            if (function.tail.bulk != vita3k::wasmjit::BulkMemory::None)
+                flags |= vita3k::wasmjit::kAotFlagBulkLibc;
             uint32_t begin = UINT32_MAX, end = 0;
             for (const auto *member : function.members) {
                 begin = std::min(begin, member->block.pc);
@@ -1499,10 +1566,43 @@ private:
             put(metadata, begin);
             put(metadata, end);
         }
+        put(metadata, flags);
         std::vector<std::vector<uint8_t>> bodies;
         bodies.reserve(functions.size());
-        for (auto &function : functions)
+        size_t direct = 0, forwarded = 0;
+        for (auto &function : functions) {
+            for (auto &target : function.tail.direct_targets) {
+                target.entry = lookup(target.address);
+                if (!target.entry)
+                    continue;
+                ++direct;
+                if (!in_code_span(target.address & ~1u, 1, &target.ranges))
+                    return fail(report, "AOT target outside code");
+                vita3k::wasmjit::AotRangeSpan veneer;
+                if ((target.address & 3) || !in_code_span(target.address, 12, &veneer))
+                    continue;
+                uint32_t words[3];
+                if (!mem_fetch(mem, target.address, words, sizeof(words))
+                    || (words[0] & 0xfff0f000) != 0xe300c000 || (words[1] & 0xfff0f000) != 0xe340c000
+                    || words[2] != 0xe12fff1c)
+                    continue;
+                const auto imm16 = [](uint32_t word) { return ((word >> 4) & 0xf000) | (word & 0xfff); };
+                const auto raw = imm16(words[0]) | (imm16(words[1]) << 16);
+                const auto destination = lookup(raw);
+                if (!destination || !raw || (raw & 3) == 2)
+                    continue;
+                target.entry = destination;
+                target.veneer_target = raw;
+                target.ranges = veneer;
+                vita3k::wasmjit::AotRangeSpan callee;
+                if (!in_code_span(raw & ~1u, 1, &callee))
+                    return fail(report, "AOT veneer destination outside code");
+                target.destination_range = callee.first;
+                ++forwarded;
+            }
+            vita3k::wasmjit::finish_aot_function(function.body, function.tail);
             bodies.push_back(std::move(function.body));
+        }
         out = vita3k::wasmjit::assemble_aot_module(bodies, ranges, metadata, options);
         if (out.empty())
             return fail(report, "AOT module assembly rejected");
@@ -1512,9 +1612,9 @@ private:
         char line[512];
         std::snprintf(line, sizeof(line),
             "functions=%zu members=%zu translated=%zu untranslatable=%zu entries=%zu split_roots=%zu "
-            "emit_rejects=%zu roots=%zu bytes=%zu",
-            functions.size(), member_count, translated.size(), untranslatable.size(), owner.size(),
-            split_roots, emit_rejects, roots.size(), out.size());
+            "emit_rejects=%zu roots=%zu bytes=%zu direct=%zu forwarded=%zu fused=%zu tls=%zu",
+            functions.size(), member_count, translated.size(), untranslatable.size(), ranked_owner.size(),
+            split_roots, emit_rejects, roots.size(), out.size(), direct, forwarded, fused_stubs, fused_tls);
         report = line;
         for (const auto &[why, count] : failures)
             report += std::string(" ") + why + "=" + std::to_string(count);
@@ -1687,14 +1787,32 @@ EM_JS(uint32_t, vita3k_aot_metadata_size, (), {
 EM_JS(void, vita3k_aot_metadata_copy, (uint8_t *dest), {
     const metadata = Module['vita3kAotMetadata'];
     Module['vita3kHostBytes'](dest, metadata.length).set(metadata);
+    delete Module['vita3kAotMetadata'];
 });
 // Returns the native function-table slot of the module's entry, so the host
 // calls it directly (wasm call_indirect, no JS) as an AotEntry pointer.
-EM_JS(int, vita3k_aot_instantiate, (const uint32_t *lut, MemoryFunction read_memory,
-    MemoryFunction write_memory, MemoryFunction arithmetic, MutexFunction mutex_fast), {
+EM_JS(int, vita3k_aot_instantiate, (const uint32_t *lut, const uint8_t *metadata, uint32_t size,
+    MemoryFunction read_memory, MemoryFunction write_memory, MemoryFunction arithmetic, MutexFunction mutex_fast), {
     try {
-        if (Module['vita3kAotEntrySlot'] !== undefined) return Module['vita3kAotEntrySlot'];
-        const instance = new WebAssembly.Instance(Module['vita3kAotModule'], {env: {
+        const module = Module['vita3kAotModule'];
+        if (!module) return 0;
+        if (Module['vita3kAotEntryModule'] === module && Module['vita3kAotEntryMetaPtr'] === metadata
+            && Module['vita3kAotEntryMetaLen'] === size) return Module['vita3kAotEntrySlot'];
+        if (Module['vita3kAotRejectedModule'] === module && Module['vita3kAotRejectedMetaPtr'] === metadata
+            && Module['vita3kAotRejectedMetaLen'] === size) return 0;
+        const reject = () => {
+            Module['vita3kAotRejectedModule'] = module;
+            Module['vita3kAotRejectedMetaPtr'] = metadata;
+            Module['vita3kAotRejectedMetaLen'] = size;
+            return 0;
+        };
+        const sections = WebAssembly.Module.customSections(module, 'vita3k.aot');
+        if (sections.length !== 1 || sections[0].byteLength !== size) return reject();
+        const actual = new Uint8Array(sections[0]);
+        const expected = Module['vita3kHostBytes'](metadata, size);
+        for (let i = 0; i < size; ++i)
+            if (actual[i] !== expected[i]) return reject();
+        const instance = new WebAssembly.Instance(module, {env: {
             memory: wasmMemory,
             mem_read: Module['vita3kNativeFunction'](read_memory),
             mem_write: Module['vita3kNativeFunction'](write_memory),
@@ -1704,13 +1822,24 @@ EM_JS(int, vita3k_aot_instantiate, (const uint32_t *lut, MemoryFunction read_mem
         }});
         const slot = Number(wasmTable.grow(Module['vita3kMemory64'] ? 1n : 1));
         setWasmTableEntry(slot, instance.exports.entry);
+        Module['vita3kAotEntryModule'] = module;
+        Module['vita3kAotEntryMetaPtr'] = metadata;
+        Module['vita3kAotEntryMetaLen'] = size;
         Module['vita3kAotEntrySlot'] = slot;
+        delete Module['vita3kAotRejectedModule'];
+        delete Module['vita3kAotRejectedMetaPtr'];
+        delete Module['vita3kAotRejectedMetaLen'];
         return slot;
     } catch (error) {
         err('[vita3k-web] AOT instantiation failed: ' + error);
         return -1;
     }
 });
+
+static int instantiate_aot() {
+    return vita3k_aot_instantiate(g_aot.lut.data(), g_aot.metadata.data(), g_aot.metadata.size(),
+        checked_memory_read, checked_memory_write, fp64_helper, mt_lwmutex_fast);
+}
 
 struct WasmJitCPU::Impl {
     using State = vita3k::wasmjit::JitState;
@@ -2370,9 +2499,11 @@ struct WasmJitCPU::Impl {
 
     int execute_regions(uint64_t remaining_budget) {
         if (!g_aot_entry && g_aot_loaded.load(std::memory_order_acquire)) {
-            const int slot = vita3k_aot_instantiate(g_aot.lut.data(), checked_memory_read, checked_memory_write, fp64_helper, mt_lwmutex_fast);
+            const int slot = instantiate_aot();
             if (slot < 0) return fail("AOT instance unavailable on guest Worker");
-            g_aot_entry = reinterpret_cast<AotEntry>(static_cast<uintptr_t>(slot));
+            // The new module may still be in the Worker message queue.
+            if (slot > 0)
+                g_aot_entry = reinterpret_cast<AotEntry>(static_cast<uintptr_t>(slot));
         }
         ++host_entries.total;
         // HLE ran between this entry and the previous one (an SVC exit was
@@ -2818,7 +2949,7 @@ int WasmJitCPU::load_aot(MemState &mem, std::string &report) {
         return -1;
     }
     AotRuntime runtime;
-    uint64_t lut_words = 0;
+    uint64_t lut_words = range_count;
     for (uint32_t i = 0; i < range_count; ++i) {
         uint32_t base = 0, bytes = 0, hash = 0;
         if (!word(base) || !word(bytes) || !word(hash)) {
@@ -2887,10 +3018,20 @@ int WasmJitCPU::load_aot(MemState &mem, std::string &report) {
             return -1;
         }
     }
+    uint32_t flags = 0;
+    if (!word(flags) || cursor != metadata.size() || (flags & ~vita3k::wasmjit::kAotFlagBulkLibc) != aot_memory_flag) {
+        report = "invalid AOT metadata flags";
+        return -1;
+    }
+    if ((flags & vita3k::wasmjit::kAotFlagBulkLibc) && exact_libc_required()) {
+        report = "bulk libc image incompatible with VITA3K_AOT_EXACT_LIBC or VITA3K_AOT_DIFF";
+        return -1;
+    }
+    runtime.metadata = std::move(metadata);
     runtime.retired_pages.resize(size_t(1) << 20);
     g_aot = std::move(runtime);
-    const int entry_slot = vita3k_aot_instantiate(g_aot.lut.data(), checked_memory_read, checked_memory_write, fp64_helper, mt_lwmutex_fast);
-    if (entry_slot < 0) {
+    const int entry_slot = instantiate_aot();
+    if (entry_slot <= 0) {
         g_aot = AotRuntime{};
         report = "AOT module instantiation failed";
         return -1;
@@ -3073,6 +3214,12 @@ void WasmJitCPU::retire_aot(Address start, size_t length) {
     const uint64_t end = uint64_t(start) + std::min<uint64_t>(length, 0x100000000ULL - start);
     const std::lock_guard<std::mutex> guard(g_aot_retire_mutex);
     if (g_aot_loaded) {
+        // Fused callers also depend on stub words that need not own a LUT slot.
+        for (size_t k = 0; k < g_aot.ranges.size(); ++k) {
+            const auto &range = g_aot.ranges[k];
+            if (range.base < end && uint64_t(range.base) + range.size > start)
+                __atomic_store_n(&g_aot.lut[k], 1u, __ATOMIC_RELEASE);
+        }
         for (uint32_t slot = 0; slot < g_aot.spans.size(); ++slot) {
             const auto [begin, span_end] = g_aot.spans[slot];
             if (begin >= end || span_end <= start)
@@ -3086,6 +3233,7 @@ void WasmJitCPU::retire_aot(Address start, size_t length) {
                     uint32_t &entry = g_aot.lut[g_aot.offsets[k] + offset / 2];
                     const uint32_t current = __atomic_load_n(&entry, __ATOMIC_ACQUIRE);
                     if (current && (current & vita3k::wasmjit::kAotMaxFunctions) == slot + 1) {
+                        __atomic_store_n(&g_aot.lut[k], 1u, __ATOMIC_RELEASE);
                         __atomic_store_n(&entry, 0u, __ATOMIC_RELEASE);
                         cleared = true;
                     }

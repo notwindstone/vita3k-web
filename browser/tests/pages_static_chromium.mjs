@@ -233,9 +233,9 @@ try {
           for (const part of ['vita3k-aot', title]) dir = await dir.getDirectoryHandle(part);
           const handle = await dir.getFileHandle(`${variant}.aot.wasm`);
           const bytes = new Uint8Array(await (await handle.getFile()).arrayBuffer());
-          // The last metadata word is a function's exclusive end PC. Its low
+          // The word before the flags is the last exclusive end PC. Its low
           // bit leaves the guest hashes, slot bounds and Wasm code intact.
-          bytes[bytes.length - 4] ^= 1;
+          bytes[bytes.length - 8] ^= 1;
           if (!WebAssembly.validate(bytes)) throw new Error('bit flip broke the Wasm module');
           const stream = await handle.createWritable();
           await stream.write(bytes);
@@ -248,9 +248,9 @@ try {
           const { bytes } = await aotCacheRead(title, variant);
           const [metadata] = WebAssembly.Module.customSections(await WebAssembly.compile(bytes), 'vita3k.aot');
           const header = new DataView(bytes.buffer, bytes.byteOffset + bytes.length - metadata.byteLength);
-          if (header.getUint32(0, true) !== 0x544f4156 || header.getUint32(4, true) !== 10)
-            throw new Error('expected a v10 AOT image');
-          header.setUint32(4, 9, true);
+          if (header.getUint32(0, true) !== 0x544f4156 || header.getUint32(4, true) !== 11)
+            throw new Error('expected a v11 AOT image');
+          header.setUint32(4, 10, true);
           await aotCacheWrite(title, variant, bytes);
         } else {
           await aotCacheWrite(title, variant, Uint8Array.of(0, 97, 115, 109));

@@ -124,6 +124,7 @@ public:
             uint32_t base = 0, size = 0; // executable guest bytes
         };
         std::vector<Range> code;
+        uint32_t memcpy_pc = 0, memmove_pc = 0, memset_pc = 0; // bit 0 selects Thumb
         std::vector<uint64_t> function_roots; // known function entries
         std::vector<uint64_t> extra_entries;  // must be covered (e.g. JIT seeds)
     };
@@ -145,7 +146,7 @@ public:
     // fp64 helper operations generated code calls (fp64.h), and when the
     // emitted semantics of already-lowered IR change (an old image would
     // keep the old results).
-    static constexpr uint32_t aot_version = 10;
+    static constexpr uint32_t aot_version = 11;
     // Translates and emits the module from the currently loaded guest code.
     static bool build_aot(MemState &mem, const AotBuildSpec &spec, std::vector<uint8_t> &out, std::string &report);
     // Loads the module the host supplied (Module.vita3kAotModule or the Node
