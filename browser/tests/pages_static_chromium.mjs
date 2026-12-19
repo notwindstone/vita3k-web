@@ -143,6 +143,14 @@ try {
     console.log('saves:', await page.evaluate(() => /Restored \d+ save file\(s\)/.exec(document.body.innerText)?.[0]));
   }
 
+  const variantFor = ({ threaded, memoryModel }, { searchParams }) => {
+    const inline = searchParams.get('inlineMutex') !== '0';
+    const runtime = threaded ? 'mt' : memoryModel + (inline ? '' : '-noinline');
+    const plain = searchParams.get('hleProfile') === '1' || searchParams.get('hleIntrinsics') === '0';
+    return plain ? runtime + '-hle' : runtime;
+  };
+  const cachedVariants = new Set();
+  let activeVariant;
   const boot = async (label, builds = false, expectFastMutex) => {
     await page.locator('#run').click();
     let frames = 0;
@@ -161,6 +169,7 @@ try {
       const probe = await page.evaluate(() => window.bootProbe);
       const log = probe.log.join('\n');
       console.log(label, JSON.stringify(probe));
+      activeVariant = variantFor(probe.runtime, new URL(page.url()));
       assert.match(log, /AOT on:/);
       if (builds) assert.ok(probe.framesAtWriteStart > 0, 'AOT write must start after the first frame');
       else assert.equal(probe.framesAtWriteStart, undefined);
@@ -174,9 +183,9 @@ try {
         assert.match(log, /AOT loaded from browser storage/);
         assert.equal(probe.compiled.source, 'storage');
         assert.equal(probe.compiled.downloadMs, 0);
-        if (probe.runtime.threaded) assert.equal(probe.compiled.path,
-          new URL(page.url()).searchParams.get('hleProfile') === '1' ? 'mt-hle.aot.wasm' : 'mt.aot.wasm');
+        assert.equal(probe.compiled.path, `${activeVariant}.aot.wasm`);
       }
+      cachedVariants.add(activeVariant);
       if (expectFastMutex !== undefined) {
         assert.equal(probe.runtime.threaded, true);
         assert.equal(probe.runtime.inlineMutex, expectFastMutex);
@@ -184,6 +193,7 @@ try {
         else assert.deepEqual(probe.mutex, { take: 0, release: 0 }, label);
       }
       if (new URL(page.url()).searchParams.get('threads') === '1') assert.equal(probe.runtime.threaded, true);
+      if (label.startsWith('changed patches')) assert.match(log, /AOT REJECTED: guest code .* differs/);
       if (label === 'stale') assert.match(log, /AOT REJECTED: .*magic\/version/);
       if (label === 'corrupt') assert.match(log, /cached AOT compile failed/);
       if (label === 'bit flip') {
@@ -201,12 +211,23 @@ try {
   await page.waitForFunction(() => self.crossOriginIsolated && !document.querySelector('#run').disabled);
   const frames = await boot('after a reload');
   if (checkAot) {
+    if (['PCSB00336', 'PCSE00268'].includes(title)) {
+      const original = page.url();
+      const alternate = new URL(original);
+      alternate.searchParams.set('patches', alternate.searchParams.get('patches') === '0' ? '1' : '0');
+      for (const url of [alternate.href, original]) {
+        await page.locator('#stop').click();
+        await page.goto(url);
+        await boot(`changed patches ${new URL(url).searchParams.get('patches') ?? 'default'}`, true);
+        await page.locator('#stop').click();
+        await page.reload();
+        await boot('healed patches');
+      }
+    }
     for (const defect of ['stale', 'corrupt', 'bit flip']) {
       await page.locator('#stop').click();
-      await page.evaluate(async ({ title, defect }) => {
-        const { aotCacheWrite } = await import('./content_cache.js');
-        const { threaded, memoryModel, inlineMutex } = window.bootProbe.runtime;
-        const variant = threaded ? 'mt' : memoryModel + (inlineMutex ? '' : '-noinline');
+      await page.evaluate(async ({ title, defect, variant }) => {
+        const { aotCacheRead, aotCacheWrite } = await import('./content_cache.js');
         if (defect === 'bit flip') {
           let dir = await navigator.storage.getDirectory();
           for (const part of ['vita3k-aot', title]) dir = await dir.getDirectoryHandle(part);
@@ -221,13 +242,20 @@ try {
           await stream.close();
           return;
         }
-        // A valid module with a vita3k.aot section carrying invalid magic
-        // and version reaches the native verifier. Truncation fails earlier.
-        const bad = defect === 'stale'
-          ? Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0, 19, 10, ...new TextEncoder().encode('vita3k.aot'), 0, 0, 0, 0, 0, 0, 0, 0)
-          : Uint8Array.of(0, 97, 115, 109);
-        await aotCacheWrite(title, variant, bad);
-      }, { title, defect });
+        if (defect === 'stale') {
+          // Keep the original module, memory width and guest hashes intact.
+          // The builder emits the metadata as the final custom section.
+          const { bytes } = await aotCacheRead(title, variant);
+          const [metadata] = WebAssembly.Module.customSections(await WebAssembly.compile(bytes), 'vita3k.aot');
+          const header = new DataView(bytes.buffer, bytes.byteOffset + bytes.length - metadata.byteLength);
+          if (header.getUint32(0, true) !== 0x544f4156 || header.getUint32(4, true) !== 10)
+            throw new Error('expected a v10 AOT image');
+          header.setUint32(4, 9, true);
+          await aotCacheWrite(title, variant, bytes);
+        } else {
+          await aotCacheWrite(title, variant, Uint8Array.of(0, 97, 115, 109));
+        }
+      }, { title, defect, variant: activeVariant });
       await page.reload();
       await boot(defect, true);
       await page.locator('#stop').click();
@@ -235,7 +263,9 @@ try {
       await boot(`healed ${defect}`);
     }
     {
-      const threaded = await page.evaluate(() => window.bootProbe.runtime.threaded);
+      const runtime = await page.evaluate(() => window.bootProbe.runtime);
+      const { threaded } = runtime;
+      const needsBuild = url => !cachedVariants.has(variantFor(runtime, url));
       const original = page.url();
       const alternate = new URL(original);
       alternate.searchParams.set('inlineMutex', alternate.searchParams.get('inlineMutex') === '0' ? '1' : '0');
@@ -243,7 +273,7 @@ try {
       if (threaded) alternate.searchParams.delete('hleProfile');
       await page.locator('#stop').click();
       await page.goto(alternate.href);
-      await boot('switched inlineMutex', !threaded, threaded ? enabled : undefined);
+      await boot('switched inlineMutex', needsBuild(alternate), threaded ? enabled : undefined);
       if (!threaded) assert.equal(await page.evaluate(() => window.bootProbe.runtime.inlineMutex), enabled);
       await page.locator('#stop').click();
       await page.reload();
@@ -254,16 +284,14 @@ try {
         profiled.searchParams.set('hleProfile', '1');
         await page.locator('#stop').click();
         await page.goto(profiled.href);
-        await boot('profiled inlineMutex', true, false);
+        await boot('profiled inlineMutex', needsBuild(profiled), false);
         await page.locator('#stop').click();
         await page.reload();
         await boot('reloaded profiled inlineMutex', false, false);
       }
       await page.locator('#stop').click();
-      const restored = new URL(original);
-      if (threaded) restored.searchParams.delete('hleProfile');
-      await page.goto(restored.href);
-      await boot('original inlineMutex', false, threaded ? !enabled : undefined);
+      await page.goto(original);
+      await boot('original inlineMutex', false, threaded ? runtime.inlineMutex : undefined);
     }
   }
   assert.deepEqual(errors, []);

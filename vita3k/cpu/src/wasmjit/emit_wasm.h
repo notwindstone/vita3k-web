@@ -372,6 +372,8 @@ constexpr uint32_t kAotMaxBlocks = 1u << 10;
 constexpr uint32_t aot_lut_entry(uint32_t slot, uint32_t block_index, bool thumb) {
     return (slot + 1) | (block_index << 20) | (uint32_t(thumb) << 30);
 }
+// Probe large ranges first without reordering the serialized ranges or LUT.
+std::vector<size_t> aot_range_order(const std::vector<AotRange> &ranges);
 // Words preceding range `index` in the lookup table (ranges in order).
 uint64_t aot_lut_offset_words(const std::vector<AotRange> &ranges, size_t index);
 // One module: imports env.memory, env.mem_read, env.mem_write, env.fp64

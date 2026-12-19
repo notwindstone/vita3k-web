@@ -19,6 +19,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <vector>
 
 namespace {
@@ -88,6 +89,16 @@ constexpr uint32_t kUnsignedProgram[] = {kVectorProgram[1], 0xef000000}; // vcvt
 constexpr uint32_t kStore = kUnsigned + sizeof(kUnsignedProgram);
 constexpr uint32_t kStoreProgram[] = {0xe5832000, 0xef000000}; // str r2,[r3]; svc #0
 
+constexpr uint32_t kMulti = kStore + sizeof(kStoreProgram);
+constexpr uint32_t kMultiProgram[] = {
+    0xe8830007, 0xef000000, // stmia r3,{r0-r2}
+    0xe1c300f0, 0xef000000, // strd r0,r1,[r3]
+    0xe5830000, 0xe1a03004, 0xe5831004, 0xef000000, // str; mov r3,r4; str
+    0xe9030007, 0xef000000, // stmdb r3,{r0-r2}
+    0xe5030008, 0xe5832000, 0xe5831ffc, 0xef000000, // str at r3-8, r3, r3+4092
+};
+constexpr uint32_t kSwitch = 0x81080000;
+
 constexpr uint32_t kStubs = kVector + 0x100;
 constexpr uint32_t kPartialStubs = kStubs + 32;
 constexpr uint32_t kStub[] = {0xef000000, 0xe1a0f00e, vita3k::wasmjit::kGetTlsAddrNid};
@@ -97,7 +108,7 @@ struct Fixture {
     Fixture() {
         CHECK(init(mem, true));
         CHECK(alloc_at(mem, kCode, 0x1000, "aot-code") == kCode);
-        CHECK(alloc_at(mem, kData, 0x2000, "aot-data") == kData);
+        CHECK(alloc_at(mem, kData, 0x3000, "aot-data") == kData);
         CHECK(alloc_at(mem, kStack, 0x1000, "aot-stack") == kStack);
         CHECK(mem_write(mem, kCode, kProgram, sizeof(kProgram)));
         CHECK(mem_set_permissions(mem, kCode, 0x1000, MemPerm::ReadExecute));
@@ -108,6 +119,7 @@ struct Fixture {
         CHECK(mem_write(mem, kVector, kVectorProgram, sizeof(kVectorProgram)));
         CHECK(mem_write(mem, kUnsigned, kUnsignedProgram, sizeof(kUnsignedProgram)));
         CHECK(mem_write(mem, kStore, kStoreProgram, sizeof(kStoreProgram)));
+        CHECK(mem_write(mem, kMulti, kMultiProgram, sizeof(kMultiProgram)));
         for (auto pc : {kStubs, kStubs + 16, kPartialStubs, kPartialStubs + 16})
             CHECK(mem_write(mem, pc, kStub, sizeof(kStub)));
         CHECK(mem_set_permissions(mem, kVector, 0x1000, MemPerm::ReadExecute));
@@ -216,14 +228,92 @@ EM_JS(void, aot_test_supply, (const uint8_t *bytes, size_t length), {
 void build_and_load() {
     Fixture fixture;
     WasmJitCPU::AotBuildSpec spec;
+    constexpr uint32_t switch_bytes = 8192;
+    CHECK(alloc_at(fixture.mem, kSwitch, switch_bytes, "switches") == kSwitch);
+    const auto table = [&](uint32_t pc, bool half, const std::vector<uint8_t> &bytes,
+                           std::initializer_list<uint16_t> prefix = {0xbf00, 0xbf00}, bool sweep = false) {
+        std::array<uint16_t, 200> program;
+        program.fill(0x4770); // bx lr keeps each case independent of its neighbours
+        auto next = std::copy(prefix.begin(), prefix.end(), program.data());
+        *next++ = 0xe8df;
+        *next++ = half ? 0xf010 : 0xf000;
+        std::memcpy(next, bytes.data(), bytes.size());
+        CHECK(mem_write(fixture.mem, pc, program.data(), sizeof(program)));
+        spec.code.push_back({pc, sizeof(program)});
+        if (!sweep)
+            spec.function_roots.push_back(WasmJitCPU::aot_location(pc | 1));
+        return pc + uint32_t(next - program.data()) * 2;
+    };
+    std::vector<uint8_t> odd(25, 13);
+    odd.back() = 14;
+    odd.push_back(0);
+    table(kSwitch, false, odd);
+    table(kSwitch + 512, false, {4, 5, 4, 4, 4, 0, 0, 0}, {0xbf00, 0x2809}); // unrelated CMP r0,#9
+    table(kSwitch + 1024, true, {4, 0, 5, 0, 4, 0, 0, 0});
+    // BX LR followed by PUSH {r4,lr} looks like a sweep root inside the table.
+    std::vector<uint8_t> mimic(32, 16);
+    mimic[0] = 0x70;
+    mimic[1] = 0x47;
+    mimic[3] = 0xb5;
+    table(kSwitch + 1536, false, mimic);
+    table(kSwitch + 2048, false, {4, 5, 0, 4, 4, 4, 4, 4}, {0xbf00, 0x2807});
+    table(kSwitch + 2560, false, {4, 5, 4, 4, 4, 0, 0, 1});
+    table(kSwitch + 3072, false, mimic, {0xbf00, 0x2801}); // unrelated CMP r0,#1
+    table(kSwitch + 3584 - 4, false, mimic, {0xbf00, 0x4770, 0xb510, 0xbf00}, true);
+    // MOV r0,r1 after CMP r0,#1 and BHI overwrites the guarded index.
+    const std::initializer_list<uint16_t> clobber{0x2801, 0xd814, 0x4608, 0xbf00};
+    const auto tbb = table(kSwitch + 4096, false, mimic, clobber);
+    // TBH reads the same BX LR and PUSH bytes as two distant case offsets.
+    auto half_mimic = mimic;
+    for (size_t i = 5; i < half_mimic.size(); i += 2)
+        half_mimic[i] = 0;
+    const auto tbh = table(kSwitch + 4608, true, half_mimic, clobber);
+    for (auto offset : {0x4770u, 0xb510u}) {
+        const auto target = tbh + 2 * offset;
+        const auto page = target & ~4095u;
+        const uint16_t ret = 0x4770;
+        CHECK(alloc_at(fixture.mem, page, 4096, "tbh-case") == page);
+        CHECK(mem_write(fixture.mem, target, &ret, sizeof(ret)));
+        CHECK(mem_set_permissions(fixture.mem, page, 4096, MemPerm::ReadExecute));
+        spec.code.push_back({target, sizeof(ret)});
+    }
+    // NOP; BX LR; PUSH {r4,lr}; BL leaf; POP {r4,pc}; leaf: TBB [pc,r0].
+    const auto leaf = table(kSwitch + 5120, false, mimic,
+        {0xbf00, 0x4770, 0xb510, 0xf000, 0xf801, 0xbd10}, true);
+    // A real bound permits a gap before the first case. Test both narrow
+    // and wide guards, and an odd count followed by a nonzero fourth entry.
+    const auto guarded = [&](uint32_t pc, uint16_t first, uint16_t second, uint16_t branch, uint16_t entries, uint16_t tail) {
+        const uint16_t code[]{0xbf00, first, second, branch, 0xe8df, 0xf000, entries, tail,
+            0x4770, 0x4770, 0x4770, 0x4770, 0x4770};
+        CHECK(mem_write(fixture.mem, pc, code, sizeof(code)));
+        spec.code.push_back({pc, sizeof(code)});
+        spec.function_roots.push_back(WasmJitCPU::aot_location(pc | 1));
+    };
+    guarded(kSwitch + 400, 0xbf00, 0x2802, 0xd207, 0x0504, 0); // BCS
+    guarded(kSwitch + 432, 0x2801, 0xf200, 0x8008, 0x0504, 0); // BHI.W
+    guarded(kSwitch + 464, 0xbf00, 0x2802, 0xdc07, 0x0303, 0x0203); // BGT
+    guarded(kSwitch + 5520, 0xf1b0, 0x0f01, 0xd807, 0x0504, 0); // CMP.W; BHI
+    constexpr uint32_t partial = kSwitch + 4000, adjacent = partial + 16;
+    constexpr uint32_t moves[] = {0xe3a00001, 0xe3a01002, 0xef000000};
+    CHECK(mem_write(fixture.mem, partial, moves, sizeof(moves)));
+    // MOV and SVC form one block across the two verified words.
+    CHECK(mem_write(fixture.mem, adjacent, moves + 1, 2 * sizeof(uint32_t)));
+    spec.code.push_back({partial, 4});
+    spec.code.push_back({adjacent, 4});
+    spec.code.push_back({adjacent + 4, 4});
+    spec.function_roots.push_back(WasmJitCPU::aot_location(partial));
+    spec.function_roots.push_back(WasmJitCPU::aot_location(adjacent));
+    CHECK(mem_set_permissions(fixture.mem, kSwitch, switch_bytes, MemPerm::ReadExecute));
     spec.code.push_back({kCode, sizeof(kProgram) & ~1u});
     spec.function_roots.push_back(WasmJitCPU::aot_location(kCode | 1));
     spec.code.push_back({kTrap, sizeof(kTrapProgram)});
     spec.function_roots.push_back(WasmJitCPU::aot_location(kTrap | 1));
-    spec.code.push_back({kVector, kStore - kVector + sizeof(kStoreProgram)});
+    spec.code.push_back({kVector, kMulti - kVector + sizeof(kMultiProgram)});
     spec.function_roots.push_back(WasmJitCPU::aot_location(kVector));
     spec.function_roots.push_back(WasmJitCPU::aot_location(kUnsigned));
     spec.function_roots.push_back(WasmJitCPU::aot_location(kStore));
+    for (auto pc : {kMulti, kMulti + 8, kMulti + 16, kMulti + 32, kMulti + 40})
+        spec.function_roots.push_back(WasmJitCPU::aot_location(pc));
     // The first complete stub straddles two adjacent verified ranges.
     spec.code.push_back({kStubs, 8});
     spec.code.push_back({kStubs + 8, 8 + sizeof(kStub)});
@@ -248,13 +338,13 @@ void build_and_load() {
     std::vector<uint8_t> other = image;
     const uint8_t magic[] = { 'V', 'A', 'O', 'T' };
     const auto header = std::search(other.begin(), other.end(), std::begin(magic), std::end(magic));
-    CHECK(other.end() - header >= 12 && header[4] == 9 && header[8] == aot_memory_bits);
+    CHECK(other.end() - header >= 12 && header[4] == 10 && header[8] == aot_memory_bits);
     header[8] = aot_memory_bits == 64 ? 32 : 64;
     aot_test_supply(other.data(), other.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
     CHECK(report.find("this runtime uses wasm") != std::string::npos);
     header[8] = aot_memory_bits;
-    header[4] = 8;
+    header[4] = 9;
     aot_test_supply(other.data(), other.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == -1);
     CHECK(report == "AOT metadata has the wrong magic/version");
@@ -286,8 +376,42 @@ void build_and_load() {
     CHECK(mem_write(fixture.mem, kPartialStubs + 8, &nop, sizeof(nop)));
     CHECK(mem_write(fixture.mem, kPartialStubs + 16 + 4, &nop, sizeof(nop)));
     CHECK(mem_set_permissions(fixture.mem, kVector, 4096, MemPerm::ReadExecute));
+    CHECK(mem_set_permissions(fixture.mem, kSwitch, switch_bytes, MemPerm::ReadWriteExecute));
+    const uint32_t changed = 0xe3a01003; // mov r1,#3 outside the verified range
+    CHECK(mem_write(fixture.mem, partial + 4, &changed, sizeof(changed)));
+    CHECK(mem_set_permissions(fixture.mem, kSwitch, switch_bytes, MemPerm::ReadExecute));
     aot_test_supply(image.data(), image.size());
     CHECK(WasmJitCPU::load_aot(fixture.mem, report) == 1);
+    for (auto pc : {partial, adjacent}) {
+        CPUState parent{};
+        parent.mem = &fixture.mem;
+        WasmJitCPU cpu(&parent, 0);
+        cpu.set_cpsr(0x10);
+        cpu.set_pc(pc);
+        run_to_svc(cpu, parent, 0);
+        CHECK(cpu.get_reg(1) == (pc == partial ? 3 : 2));
+        CHECK(g_aot.slot(pc) && !g_aot.slot(pc + 4));
+        CHECK((cpu.regions_formed() == 0) == (pc == adjacent));
+    }
+    CHECK(g_aot.slot(leaf - 4));
+    for (auto base : {tbb, tbh, leaf}) {
+        CHECK(g_aot.slot(base + 32));
+        CHECK(!g_aot.slot(base + 2));
+        if (base == tbh) {
+            CHECK(g_aot.slot(base + 2 * 0x4770));
+            CHECK(g_aot.slot(base + 2 * 0xb510));
+        } else {
+            for (auto offset : {0x70u, 0x47u, 0xb5u})
+                CHECK(g_aot.slot(base + 2 * offset));
+        }
+    }
+    for (auto offset : {400u + 20, 400u + 22, 432u + 20, 432u + 22, 464u + 16, 464u + 18, 5520u + 20, 5520u + 22})
+        CHECK(g_aot.slot(kSwitch + offset));
+    for (auto offset : {34u, 36u, 512u + 16, 512u + 18, 1024u + 16, 1024u + 18, 1536u + 40,
+             3072u + 40, 3584u, 3584u + 40, 3584u + 150, 3584u + 232, 3584u + 370})
+        CHECK(g_aot.slot(kSwitch + offset));
+    for (auto offset : {1536u + 10, 2048u + 16, 2048u + 18, 2560u + 16, 3072u + 10, 3584u + 10})
+        CHECK(!g_aot.slot(kSwitch + offset));
     for (auto pc : {kPartialStubs, kPartialStubs + 16}) {
         CPUState parent{};
         parent.mem = &fixture.mem;
@@ -316,6 +440,27 @@ Final run_aot(uint64_t slice) {
     CHECK(cpu.regions_formed() == 0);
     return capture(cpu, fixture.mem, cpu.instructions_executed());
 }
+
+void aot_return_sentinel() {
+    Fixture fixture;
+    CPUState parent{};
+    parent.mem = &fixture.mem;
+    WasmJitCPU cpu(&parent, 0);
+    cpu.set_region_mode(true);
+    constexpr uint16_t sentinel[]{0xbf00, 0xbf30};
+    CHECK(mem_write(fixture.mem, kData, sentinel, sizeof(sentinel)));
+    CHECK(mem_set_permissions(fixture.mem, kData, 4096, MemPerm::ReadExecute));
+    for (unsigned budget : {2u, 3u}) {
+        cpu.set_pc((kCode + 0x36) | 1); // muls r0,r0 then bx lr
+        cpu.set_lr(kData | 1);
+        CHECK(cpu.run_slice(budget) == 1);
+        CHECK(cpu.get_pc() == kData);
+        CHECK(cpu.run_slice(0) == 1);
+        CHECK(cpu.regions_formed() == 0);
+    }
+    CHECK(cpu.instructions_executed() == 4);
+}
+
 // VMIN/VMAX.F32 under the standard FPSCR on the lazy (exact FP) path:
 // signaling NaN -> default NaN + IOC, denormal input flushed + IDC.
 //   vldr d1, lit1; vldr d2, lit2; vmin.f32 d0,d1,d2; vmax.f32 d3,d1,d2
@@ -353,9 +498,8 @@ void vector_min_max_flags() {
 // from the module: invalidate_jit_cache retires the overlapping functions.
 // square's MULS r0,r0 (+0x36) becomes ADDS r0,r0,r0.
 // Rewrites guest code at `at` and checks that the AOT function covering it
-// retires: the run must match the interpreter on the rewritten program. A
-// launch-time rewrite (title patch) retires through the static entry point
-// before any CPU exists; a runtime one through a CPU's cache invalidation.
+// retires: the run must match the interpreter on the rewritten program. A rewrite
+// before CPU creation retires through the static entry point; a runtime one through a CPU's cache invalidation.
 void rewrite_retires_aot(uint32_t at, const std::array<uint8_t, 2> &code, bool before_cpu) {
     Final oracle;
     {
@@ -415,7 +559,7 @@ void invalidation_retires_aot() {
     stub_invalidation_retires_aot();
     // square: muls r0,r0 -> adds r0,r0,r0 (doubled, not squared)
     rewrite_retires_aot(kCode + 0x36, {0x00, 0x18}, false);
-    // tail: adds r0,#3 -> adds r0,#4, as a title patch applied at launch
+    // tail: adds r0,#3 -> adds r0,#4
     rewrite_retires_aot(kCode + 0x5e, {0x04, 0x30}, true);
 }
 // sceKernelGetTLSAddr intrinsic: an in-range key is answered in Wasm
@@ -475,6 +619,43 @@ void store_boundaries(bool aot) {
         CHECK(mem.write_epochs[page] == epoch);
         CHECK(mem.write_epochs[page + 1] == (offset == 4094 ? epoch : adjacent));
     }
+    const std::array<uint32_t, 3> words{0x12345678, 0x89abcdef, 0x76543210};
+    for (unsigned r = 0; r < words.size(); ++r)
+        cpu.set_reg(r, words[r]);
+    for (auto pc : {kMulti, kMulti + 8, kMulti + 32}) {
+        const unsigned bytes = pc == kMulti + 8 ? 8 : 12;
+        for (unsigned offset : {0u, 4084u, 4092u, 4094u}) {
+            if (pc != kMulti && offset % 4)
+                continue;
+            cpu.set_pc(pc);
+            cpu.set_reg(3, kData + offset + (pc == kMulti + 32 ? bytes : 0));
+            const auto epoch = mem_next_write_epoch(mem);
+            run_to_svc(cpu, parent, 0);
+            std::array<uint32_t, 3> actual{};
+            CHECK(mem_read(mem, kData + offset, actual.data(), bytes));
+            CHECK(std::memcmp(words.data(), actual.data(), bytes) == 0);
+            CHECK(mem_written_since(mem, kData, 1, epoch));
+            CHECK(mem_written_since(mem, kData + 4096, 1, epoch) == (offset + bytes > 4096));
+        }
+    }
+    cpu.set_pc(kMulti + 40);
+    cpu.set_reg(3, kData + 4100);
+    const auto wide_epoch = mem_next_write_epoch(mem);
+    run_to_svc(cpu, parent, 0);
+    uint32_t value;
+    CHECK(mem_read(mem, kData + 4092, &value, sizeof(value)) && value == words[0]);
+    CHECK(mem_read(mem, kData + 4100, &value, sizeof(value)) && value == words[2]);
+    CHECK(mem_read(mem, kData + 8192, &value, sizeof(value)) && value == words[1]);
+    CHECK(mem_written_since(mem, kData, 1, wide_epoch));
+    CHECK(mem_written_since(mem, kData + 4096, 1, wide_epoch));
+    CHECK(mem_written_since(mem, kData + 8192, 1, wide_epoch));
+    cpu.set_pc(kMulti + 16);
+    cpu.set_reg(3, kData);
+    cpu.set_reg(4, kStack);
+    const auto epoch = mem_next_write_epoch(mem);
+    run_to_svc(cpu, parent, 0);
+    CHECK(mem_written_since(mem, kData, 1, epoch));
+    CHECK(mem_written_since(mem, kStack + 4, 1, epoch));
     CHECK((cpu.regions_formed() == 0) == aot);
 }
 
@@ -740,6 +921,7 @@ int main() {
     CHECK(lazy_trap.pc == kTrapUdf && lazy_trap.cpsr == kTrapCpsr && lazy_trap.regions != 0);
     CHECK(lazy_trap.r0 == 7 && lazy_trap.r1 == 1 && lazy_trap.r2 == 2);
     build_and_load();
+    aot_return_sentinel();
     vector_conversion_exception_enables();
     TrapOutcome aot_trap = run_trap();
     CHECK(aot_trap.regions == 0); // the AOT function raised, not a lazy region

@@ -16,7 +16,7 @@ the implementation differs or adds detail.
 
 # Shared-memory AOT images: the threaded runtime cannot link the
 # single-Worker images (they import unshared memory)
-VITA3K_NULL_GPU=1 VITA3K_AOT_BUILD=.limbo_work/aot-mt/<TITLE>.aot.wasm \
+VITA3K_NULL_GPU=1 VITA3K_PATCH_DIR=browser/patches VITA3K_AOT_BUILD=.limbo_work/aot-mt/<TITLE>.aot.wasm \
   node build/web64-mt/browser/vita3k_web_app_bench.js .limbo_work/stage <TITLE>
 
 # Dev server: LIMBO_AOT_MT_DIR serves them as /aot-mt/<TITLE>.wasm
@@ -166,21 +166,25 @@ As built (`wasm_jit_cpu.cpp`, `emit_wasm.cpp`, `mem.cpp`):
   atomic load. The swap is a helper call rather than an inline `cmpxchg`.
   `DMB`/`DSB`/`ISB` emit `atomic.fence`.
 * Shared memory is imported with the shared flag by JIT region modules and AOT
-  images. Generated code reads code-page flags and the AOT lookup table
-  atomically. For texture tracking each inline store sets a byte in the shared
-  `dirty_pages_base` map with `i32.atomic.store8`. Checked writes set the same
-  bytes in `mem_mark_written`. Only `mem_next_write_epoch` takes the drain mutex.
-  It publishes each page's closing epoch before clearing its dirty byte, then
-  advances the current epoch. Readers load the byte first and the page epoch
-  second, including the current epoch if dirty. These accesses use sequential
-  consistency, apart from the drain's initial scan for nonzero bytes.
+  images. Code-page flags use atomic loads. AOT transfers read aligned
+  lookup entries with `i32.load` after publication. Retirement can only
+  clear an entry.
+* Generated stores mark dirty pages with a non-tearing `i32.store8` after
+  writing the guest data. Guest synchronization or same-thread program
+  order makes both writes visible to the consumer. Checked host writes use
+  atomic byte stores in `mem_mark_written`. Only `mem_next_write_epoch`
+  takes the drain mutex. It publishes the closing page epoch before
+  atomically exchanging its dirty byte to zero, then advances the current
+  epoch. Readers check the byte before the page epoch and include the
+  current epoch if dirty.
 * Dispatch epochs and versions are per core: a live guest thread owns its core
   number and only its own dispatch slice. `invalidate_jit_cache` from another
   thread sets a pending flag; the owning thread clears its caches on its next
   entry. `release_code_caches` runs on the exiting thread, because its JS
   table slots belong to its Worker.
-* `run()` executes 65,536-instruction slices so stop requests and foreign code
-  writes are seen; a slice return reports 0, not a guest return.
+* Threaded `run()` grants up to 524,288 instructions per automatic slice
+  so the host can process stop requests and foreign code writes. A slice
+  yield reports 0. Explicit `run_slice()` calls retain the scheduler budget.
 * `VITA3K_AOT_DIFF` is disabled: snapshotting all of memory is unsafe while
   other threads run.
 

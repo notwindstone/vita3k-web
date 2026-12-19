@@ -265,8 +265,7 @@ constexpr bool shared_memory = false;
 constexpr uint8_t kLwMutexFastIndex = 3; // after mem_read, mem_write, fp64
 constexpr uint8_t kImportCount = kLwMutexFastIndex + shared_memory;
 constexpr uint32_t kFaultFuncIndex = kImportCount + 1;
-constexpr uint32_t kAotLookupFuncIndex = kFaultFuncIndex + 1;
-constexpr uint32_t kAotTransferFuncIndex = kAotLookupFuncIndex + 1;
+constexpr uint32_t kAotTransferFuncIndex = kFaultFuncIndex + 1;
 
 void append_helper_imports(Bytes &imports, Bytes &types) {
     imports.insert(imports.end(), {
@@ -1017,10 +1016,15 @@ private:
         }
     }
     void memory_base(uint32_t local, uint32_t offset) {
-        if (region)
+        if (region) {
+            uses_page_table |= local == page_table_local;
+            uses_page_perms |= local == page_perms_local;
+            uses_code_pages |= local == code_pages_local;
+            uses_dirty_pages |= local == kDirtyPagesBase;
             get(local);
-        else
+        } else {
             b_load_host(code, offset);
+        }
     }
     void memory_disabled() {
         if (!memory64) {
@@ -1031,17 +1035,14 @@ private:
         memory_base(code_pages_local, offsetof(JitState, code_pages_base)); op(host_eqz); op(Or);
     }
     void mark_written(uint32_t address, uint32_t offset = 0) {
-        uses_dirty_pages = true;
         memory_base(kDirtyPagesBase, offsetof(JitState, dirty_pages_base));
         get(address);
         if (offset) { imm(offset); op(Add); }
         imm(12); op(ShrU); address_add_i32(code);
         imm(1);
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
-        op(0xfe); uleb(code, 0x19); // i32.atomic.store8
-#else
+        // A byte cannot tear. Guest synchronization orders both the data
+        // and its mark before the consumer drains the shared epoch.
         op(Store8);
-#endif
         memarg(code, 0, 0);
     }
     void guest_effective_address(uint32_t address, uint32_t backing) {
@@ -1153,6 +1154,95 @@ private:
             end_if(); // fast-path enabled
     }
 
+    struct StoreMark {
+        bool deferred = false, merged = false;
+        uint32_t first = 0, last = 0;
+    };
+    std::vector<StoreMark> store_marks;
+    size_t store_index = 0;
+
+    // Only cross instructions known to fall through without helpers. In
+    // particular, even some FP operations have mid-block exception exits.
+    void plan_store_marks() {
+        struct Address {
+            const Inst *base;
+            int64_t offset;
+        };
+        std::array<Address, 15> regs{};
+        std::unordered_map<const Inst *, Address> values;
+        const auto address = [&](const Value &v) -> Address {
+            if (v.IsImmediate())
+                return {nullptr, v.GetU32()};
+            const auto *inst = v.GetInstRecursive();
+            const auto found = values.find(inst);
+            return found == values.end() ? Address{inst, 0} : found->second;
+        };
+        bool active = false;
+        const Inst *base = nullptr;
+        int64_t begin = 0, end = 0;
+        for (const Inst &inst : block) {
+            const auto op = inst.GetOpcode();
+            unsigned width = 0;
+            switch (op) {
+            case Op::A32GetRegister:
+            case Op::A32SetRegister: {
+                const auto reg = inst.GetArg(0);
+                if (!reg.IsImmediate() || reg.GetType() != Type::A32Reg || unsigned(reg.GetA32RegRef()) >= regs.size()) {
+                    active = false;
+                    continue;
+                }
+                auto &binding = regs[unsigned(reg.GetA32RegRef())];
+                if (op == Op::A32SetRegister) {
+                    binding = address(inst.GetArg(1));
+                } else {
+                    if (!binding.base && !binding.offset)
+                        binding = {&inst, 0};
+                    values.emplace(&inst, binding);
+                }
+                continue;
+            }
+            case Op::Add32:
+            case Op::Sub32: {
+                const bool sub = op == Op::Sub32;
+                const auto imm = inst.GetArg(1), carry = inst.GetArg(2);
+                if (imm.IsImmediate() && carry.IsImmediate() && carry.GetU1() == sub) {
+                    auto value = address(inst.GetArg(0));
+                    value.offset += sub ? -int64_t(imm.GetU32()) : int64_t(imm.GetU32());
+                    values.emplace(&inst, value);
+                }
+                continue;
+            }
+            case Op::A32ReadMemory8: case Op::A32ReadMemory16:
+            case Op::A32ReadMemory32: case Op::A32ReadMemory64:
+            case Op::A32GetExtendedRegister32: case Op::A32GetExtendedRegister64:
+            case Op::Pack2x32To1x64: case Op::LeastSignificantWord: case Op::MostSignificantWord:
+            case Op::And32: case Op::Identity:
+                continue;
+            case Op::A32WriteMemory8: width = 1; break;
+            case Op::A32WriteMemory16: width = 2; break;
+            case Op::A32WriteMemory32: width = 4; break;
+            case Op::A32WriteMemory64: width = 8; break;
+            default:
+                active = false;
+                continue;
+            }
+            const auto [id, offset] = address(inst.GetArg(1));
+            const auto low = std::min(begin, offset), high = std::max(end, offset + width);
+            if (active && base == id && high - low <= 4096) {
+                begin = low;
+                end = high;
+                store_marks.back().deferred = true;
+                store_marks.push_back({false, true, uint32_t(begin - offset), uint32_t(end - 1 - offset)});
+            } else {
+                active = true;
+                base = id;
+                begin = offset;
+                end = offset + width;
+                store_marks.emplace_back();
+            }
+        }
+    }
+
     // Unchecked guest-window access (RegionStateOptions::unchecked_memory).
     // Wider accesses are consecutive little-endian words, exactly the
     // memory_value layout the checked helper produces and consumes.
@@ -1177,8 +1267,14 @@ private:
             }
         }
         if (write) {
-            mark_written(addr_local);
-            if (bytes > 1) {
+            const auto &mark = store_marks[store_index++];
+            if (mark.deferred)
+                return;
+            mark_written(addr_local, mark.first);
+            if (mark.merged) {
+                if (mark.first != mark.last)
+                    mark_written(addr_local, mark.last);
+            } else if (bytes > 1) {
                 get(addr_local); mask(0xfff); imm(4096 - bytes); op(GtU); begin_if();
                 mark_written(addr_local, bytes - 1);
                 end_if();
@@ -3457,6 +3553,19 @@ private:
         completed_store_ticks = point.completed_ticks;
     }
 
+    // Every non-member edge has already written the architectural PC.
+    // Local 3 is free in AOT (no PC search). Only transfer's host exits
+    // need to publish next_pc, and faults keep their original next_pc.
+    void region_miss() {
+        if (state.aot()) {
+            state.read_pc(code);
+            set(3);
+        } else {
+            set_next_pc_runtime();
+        }
+        ret(ExitReason::Miss);
+    }
+
     void terminal_region(const Term::Terminal &term, unsigned depth) {
         if (depth > 16 || ++terminal_nodes > 256) {
             reject("generic 517");
@@ -3477,8 +3586,7 @@ private:
             if (idx != kNoMember) {
                 light_redispatch(idx); // chained: constant index, no PC search
             } else {
-                state.set_next_pc(code, [&] { imm(target.PC()); });
-                ret(ExitReason::Miss);
+                region_miss();
             }
         } else if (const auto *fast = boost::get<Term::LinkBlockFast>(&term)) {
             const Location target(fast->next);
@@ -3492,8 +3600,7 @@ private:
             if (idx != kNoMember) {
                 light_redispatch(idx);
             } else {
-                state.set_next_pc(code, [&] { imm(target.PC()); });
-                ret(ExitReason::Miss);
+                region_miss();
             }
         } else if (const auto *test = boost::get<Term::If>(&term)) {
             condition(test->if_);
@@ -3522,15 +3629,16 @@ private:
                     location_member(finish);
                     light_redispatch(idx);
                 } else {
-                    set_next_pc_runtime();
-                    ret(ExitReason::Miss);
+                    region_miss();
                 }
                 end_if();
             }
-            set_next_pc_runtime();
-            // Non-SVC re-dispatch terminals return to the host with next_pc;
-            // Continue(0) is a single-block-only concept (REGION_ABI.md).
-            ret(svc ? ExitReason::Svc : ExitReason::Miss);
+            if (svc) {
+                set_next_pc_runtime();
+                ret(ExitReason::Svc);
+            } else {
+                region_miss();
+            }
         } else if (const auto *halt = boost::get<Term::CheckHalt>(&term)) {
             if (!boost::get<Term::ReturnToDispatch>(&halt->else_)
                 && !boost::get<Term::PopRSBHint>(&halt->else_)
@@ -3592,6 +3700,8 @@ public:
         for (const Inst &inst : block)
             has_bx |= inst.GetOpcode() == Op::A32BXWritePC;
         const auto &continuations = (*metadata)[body_index].store_continuations;
+        if (state.unchecked_memory())
+            plan_store_marks();
         size_t continuation_index = 0;
         uint32_t ir_offset = 0;
         for (const Inst &inst : block) {
@@ -3620,7 +3730,7 @@ public:
         terminal_region(block.GetTerminal(), 0);
     }
 
-    bool uses_dirty_pages = false;
+    bool uses_page_table = false, uses_page_perms = false, uses_code_pages = false, uses_dirty_pages = false;
     uint32_t ssa_words() const { return next_local - ssa_base; }
 
 private:
@@ -6138,7 +6248,7 @@ Bytes region_function_body(
     // Per-block bodies share the region local layout; SSA words are reused.
     std::vector<Bytes> bodies(n);
     uint32_t max_ssa = 0;
-    bool uses_dirty_pages = false;
+    bool uses_page_table = false, uses_page_perms = false, uses_code_pages = false, uses_dirty_pages = false;
     for (size_t i = 0; i < n; ++i) {
         Emitter emitter(*blocks[i], unsigned(i), blocks, meta, options);
         bodies[i] = emitter.region_body();
@@ -6148,6 +6258,9 @@ Bytes region_function_body(
             return {};
         }
         max_ssa = std::max(max_ssa, emitter.ssa_words());
+        uses_page_table |= emitter.uses_page_table;
+        uses_page_perms |= emitter.uses_page_perms;
+        uses_code_pages |= emitter.uses_code_pages;
         uses_dirty_pages |= emitter.uses_dirty_pages;
     }
 
@@ -6283,9 +6396,9 @@ Bytes region_function_body(
         b_imm(code, kLightDispatchSentinel);
     b_set(code, 6);
     b_imm(code, 0); b_set(code, 7);
-    if (!memory64) { b_load_host(code, offsetof(JitState, page_table_base)); b_set(code, 8); }
-    b_load_host(code, offsetof(JitState, page_perms_base)); b_set(code, 9);
-    b_load_host(code, offsetof(JitState, code_pages_base)); b_set(code, 10);
+    if (uses_page_table) { b_load_host(code, offsetof(JitState, page_table_base)); b_set(code, 8); }
+    if (uses_page_perms) { b_load_host(code, offsetof(JitState, page_perms_base)); b_set(code, 9); }
+    if (uses_code_pages) { b_load_host(code, offsetof(JitState, code_pages_base)); b_set(code, 10); }
     if (uses_dirty_pages) {
         b_load_host(code, offsetof(JitState, dirty_pages_base)); b_set(code, kDirtyPagesBase);
     }
@@ -6323,17 +6436,17 @@ Bytes region_function_body(
         }
     }
     state.materialize_all_on_exit(code);
-    b_get(code, 0); b_get(code, 6); b_store(code, offsetof(JitState, exit_reason));
     if (aot) {
-        // Miss with a published next_pc: continue in the AOT function that
+        // Miss with a published PC: continue in the AOT function that
         // owns it (transfer), passing the unspent budget. All state is in memory.
         b_get(code, 6); b_imm(code, static_cast<uint32_t>(ExitReason::Miss)); b_op(code, Eq);
         b_op(code, If); b_op(code, 0x40);
         b_get(code, 0); b_get(code, 1); state.read_executed(code); b_op(code, Sub);
-        b_load(code, offsetof(JitState, next_pc));
+        b_get(code, 3);
         b_op(code, ReturnCall); uleb(code, kAotTransferFuncIndex);
         b_op(code, End);
     }
+    b_get(code, 0); b_get(code, 6); b_store(code, offsetof(JitState, exit_reason));
     b_get(code, 6); // function result
     b_op(code, End); // end function body
 
@@ -6425,6 +6538,16 @@ std::vector<uint8_t> emit_aot_function(
     return region_function_body(blocks, meta, options, true);
 }
 
+std::vector<size_t> aot_range_order(const std::vector<AotRange> &ranges) {
+    std::vector<size_t> order;
+    for (size_t i = 0; i < ranges.size(); ++i)
+        order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return ranges[a].size > ranges[b].size;
+    });
+    return order;
+}
+
 uint64_t aot_lut_offset_words(const std::vector<AotRange> &ranges, size_t index) {
     uint64_t words = 0;
     for (size_t i = 0; i < index && i < ranges.size(); ++i)
@@ -6463,12 +6586,28 @@ std::vector<uint8_t> assemble_aot_module(
         b_imm(transfer, static_cast<uint32_t>(reason));
         b_op(transfer, Return);
     };
-    b_get(transfer, 0); b_get(transfer, 2);
-    b_store(transfer, offsetof(JitState, regs) + 15 * sizeof(uint32_t));
     // Budget spent (signed: the last function may overrun by its forward path).
     b_get(transfer, 1); b_imm(transfer, 0); b_op(transfer, LeS);
     b_op(transfer, If); b_op(transfer, 0x40); leave(ExitReason::Budget); b_op(transfer, End);
-    b_get(transfer, 2); b_op(transfer, Call); uleb(transfer, kAotLookupFuncIndex);
+    // Publication precedes entry. Retirement only clears aligned LUT words.
+    b_op(transfer, Block); b_op(transfer, 0x7f);
+    for (size_t k : aot_range_order(ranges)) {
+        if (!ranges[k].size || (ranges[k].size & 1) || (ranges[k].base & 1))
+            return {};
+        b_get(transfer, 2); b_imm(transfer, ranges[k].base); b_op(transfer, Sub);
+        b_op(transfer, Tee); uleb(transfer, 3);
+        b_imm(transfer, ranges[k].size); b_op(transfer, LtU);
+        b_op(transfer, If); b_op(transfer, 0x40);
+        b_op(transfer, GlobalGet); uleb(transfer, 0);
+        b_get(transfer, 3); b_imm(transfer, 1); b_op(transfer, ShrU); b_imm(transfer, 2); b_op(transfer, Shl);
+        address_add_i32(transfer);
+        b_op(transfer, Load); memarg(transfer, 2, aot_lut_offset_words(ranges, k) * 4);
+        b_op(transfer, Br); uleb(transfer, 1);
+        b_op(transfer, End);
+    }
+    b_imm(transfer, 0);
+    b_op(transfer, End);
+
     b_op(transfer, Tee); uleb(transfer, 3); b_op(transfer, Eqz);
     b_op(transfer, If); b_op(transfer, 0x40); leave(ExitReason::Miss); b_op(transfer, End);
     // Entries are recorded for IT=0, E=0 and the default FPSCR mode only.
@@ -6486,30 +6625,10 @@ std::vector<uint8_t> assemble_aot_module(
     b_op(transfer, ReturnCallIndirect); uleb(transfer, 0); uleb(transfer, 0);
     b_op(transfer, End);
 
-    // lookup(pc) -> slot + 1, or 0 when no AOT function owns pc.
-    Bytes lookup;
-    uleb(lookup, 1); uleb(lookup, 1); lookup.push_back(0x7f); // local 1: offset
-    for (size_t k = 0; k < ranges.size(); ++k) {
-        if (!ranges[k].size || (ranges[k].size & 1) || (ranges[k].base & 1))
-            return {};
-        b_get(lookup, 0); b_imm(lookup, ranges[k].base); b_op(lookup, Sub);
-        b_op(lookup, Tee); uleb(lookup, 1);
-        b_imm(lookup, ranges[k].size); b_op(lookup, LtU);
-        b_op(lookup, If); b_op(lookup, 0x40);
-        b_op(lookup, GlobalGet); uleb(lookup, 0);
-        b_get(lookup, 1); b_imm(lookup, 1); b_op(lookup, ShrU); b_imm(lookup, 2); b_op(lookup, Shl);
-        address_add_i32(lookup);
-        b_shared_load32(lookup); memarg(lookup, 2, aot_lut_offset_words(ranges, k) * 4);
-        b_op(lookup, Return);
-        b_op(lookup, End);
-    }
-    b_imm(lookup, 0);
-    b_op(lookup, End);
-
     Bytes fault = region_fault_body(state);
     Bytes functions;
-    uleb(functions, 4 + count);
-    for (const Bytes *body : {&entry, &fault, &lookup, &transfer}) {
+    uleb(functions, 3 + count);
+    for (const Bytes *body : {&entry, &fault, &transfer}) {
         uleb(functions, static_cast<uint32_t>(body->size()));
         functions.insert(functions.end(), body->begin(), body->end());
     }
@@ -6521,9 +6640,8 @@ std::vector<uint8_t> assemble_aot_module(
     }
 
     Bytes module{0, 'a', 's', 'm', 1, 0, 0, 0};
-    Bytes types{4};
+    Bytes types{3};
     append_types(types, state);
-    types.insert(types.end(), {0x60, 1, 0x7f, 1, 0x7f}); // type 3: lookup
     auto imports = memory_imports(2 + kImportCount);
     append_helper_imports(imports, types);
     section(module, 1, types);
@@ -6531,8 +6649,8 @@ std::vector<uint8_t> assemble_aot_module(
         3, host_type, 0});
     section(module, 2, imports);
     Bytes declared;
-    uleb(declared, 4 + count);
-    declared.insert(declared.end(), {0, 2, 3, 1});
+    uleb(declared, 3 + count);
+    declared.insert(declared.end(), {0, 2, 1});
     for (uint32_t i = 0; i < count; ++i)
         declared.push_back(0);
     section(module, 3, declared);

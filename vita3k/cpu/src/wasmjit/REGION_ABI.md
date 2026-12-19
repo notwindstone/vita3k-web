@@ -6,11 +6,11 @@ See `emit_wasm.h` for current offsets, [IR_COVERAGE.md](IR_COVERAGE.md)
 for portable lowerings and [AOT.md](AOT.md) for whole-program modules.
 
 Regions and AOT functions that store guest data hoist `JitState::dirty_pages_base`
-into a host-width local. After a successful inline store, generated code writes
-1 at `dirty_pages_base + (guest_address >> 12)` with `i32.atomic.store8` in
-shared memory or `i32.store8` otherwise. Direct multi-byte stores mark the last
-page too when `(guest_address & 4095) > 4096 - width`. Checked cross-page stores
-go through `mem_write`, which marks the whole written range.
+into a host-width local. Generated code writes 1 at
+`dirty_pages_base + (guest_address >> 12)` with `i32.store8`. A single direct
+store marks the last page too when `(guest_address & 4095) > 4096 - width`.
+AOT may mark the endpoints of a group after its last store. Checked
+cross-page stores go through `mem_write`, which marks the whole written range.
 
 Allocation and host writes register 64-page chunks for the guest's lifetime.
 At each consumer boundary, `mem_next_write_epoch` scans those chunks, publishes

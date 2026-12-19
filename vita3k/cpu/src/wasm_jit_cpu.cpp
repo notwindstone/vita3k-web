@@ -15,6 +15,9 @@
 #include <emscripten.h>
 #include <emscripten/emscripten.h>
 #include <emscripten/heap.h>
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+#include <pthread.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -589,8 +592,8 @@ void account_slow_reason(uint32_t bytes_arg) noexcept {
 }
 
 void account_fast_counters(JitState &state) noexcept {
-    g_mem_fast_reads += state.mem_fast_reads;
-    g_mem_fast_writes += state.mem_fast_writes;
+    if (state.mem_fast_reads) g_mem_fast_reads += state.mem_fast_reads;
+    if (state.mem_fast_writes) g_mem_fast_writes += state.mem_fast_writes;
     state.mem_fast_reads = 0;
     state.mem_fast_writes = 0;
 }
@@ -819,11 +822,12 @@ uint32_t aot_hash(const uint8_t *data, size_t size) noexcept {
 using AotEntry = uint32_t (*)(JitState *, uint32_t);
 struct AotRuntime {
     std::vector<vita3k::wasmjit::AotRange> ranges;
+    std::vector<size_t> order;
     std::vector<uint64_t> offsets; // lookup-table word offset per range
     std::vector<uint32_t> lut;
     std::vector<std::pair<uint32_t, uint32_t>> spans; // per slot [begin, end)
     uint32_t slot(uint32_t pc) const noexcept {
-        for (size_t k = 0; k < ranges.size(); ++k) {
+        for (size_t k : order) {
             const uint32_t offset = pc - ranges[k].base;
             if (offset < ranges[k].size)
                 return __atomic_load_n(&lut[offsets[k] + offset / 2], __ATOMIC_ACQUIRE);
@@ -865,15 +869,19 @@ struct AotDiffStats {
 };
 AotDiffStats g_aot_diff;
 uint64_t aot_diff_every() {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    return 0;
+#else
     static const uint64_t every = [] {
         const char *value = std::getenv("VITA3K_AOT_DIFF");
-#ifdef __EMSCRIPTEN_SHARED_MEMORY__
-        if (value) std::fputs("[wasmjit] AOT_DIFF requires the single-Worker build; disabled\n", stderr);
-        return 0ull;
-#endif
         return value ? std::strtoull(value, nullptr, 10) : 0ull;
     }();
     return every;
+#endif
+}
+bool trace_aot_misses() {
+    static const bool enabled = std::getenv("VITA3K_AOT_TRACE_MISSES") != nullptr;
+    return enabled;
 }
 bool is_nan32(uint32_t bits) { return (bits & 0x7fffffffu) > 0x7f800000u; }
 bool jit_timing() noexcept {
@@ -962,8 +970,9 @@ private:
     const WasmJitCPU::AotBuildSpec &spec;
     vita3k::wasmjit::RegionStateOptions options, validate_options;
     std::vector<vita3k::wasmjit::AotRange> ranges;
-    std::deque<Dynarmic::A32::LocationDescriptor> pending_roots;
-    std::unordered_set<uint64_t> roots;
+    std::deque<Dynarmic::A32::LocationDescriptor> pending_roots, speculative_roots;
+    enum class RootKind { Confirmed, Speculative };
+    std::unordered_map<uint64_t, RootKind> roots;
     std::unordered_map<uint64_t, std::unique_ptr<AotTranslated>> translated;
     std::unordered_set<uint64_t> untranslatable;
     std::unordered_map<uint64_t, std::string> root_failures;
@@ -1003,11 +1012,16 @@ private:
     bool owned(const Dynarmic::A32::LocationDescriptor &location) const {
         return covered.contains(location.UniqueHash());
     }
-    void add_root(const Dynarmic::A32::LocationDescriptor &location) {
+    void add_root(const Dynarmic::A32::LocationDescriptor &location, RootKind kind = RootKind::Confirmed) {
         if (!in_code(location.PC()))
             return;
-        if (roots.insert(location.UniqueHash()).second)
+        auto [it, inserted] = roots.emplace(location.UniqueHash(), kind);
+        if (inserted) {
+            (kind == RootKind::Confirmed ? pending_roots : speculative_roots).push_back(location);
+        } else if (kind == RootKind::Confirmed && it->second == RootKind::Speculative) {
+            it->second = kind;
             pending_roots.push_back(location);
+        }
     }
 
     // One translation attempt; the same parameters reproduce the same block.
@@ -1024,6 +1038,8 @@ private:
                 REGION_BLOCK_INSTR_LIMIT);
             const uint64_t end = LocationDescriptor(ir.EndLocation()).PC();
             if (end <= pc || end - pc > REGION_MAX_CODE_BYTES)
+                return std::nullopt;
+            if (!in_code_span(pc, static_cast<uint32_t>(end - pc)))
                 return std::nullopt;
             const uint64_t ticks = ir.CycleCount() + ir.ConditionFailedCycleCount();
             if (!ticks || ticks > REGION_MAX_TICKS)
@@ -1112,76 +1128,109 @@ private:
     // right after the instruction; each entry is a forward halfword offset.
     void thumb_jump_table_targets(const Dynarmic::A32::LocationDescriptor &location, uint32_t end_pc,
         std::vector<Dynarmic::A32::LocationDescriptor> &out) {
-        const auto halfword = [&](uint32_t address, uint16_t &value) {
-            return in_code(address) && mem_read(mem, address, &value, sizeof(value));
+        if (uint64_t(location.PC()) + 4 > end_pc)
+            return;
+        const auto read = [&](uint64_t address, auto &value) {
+            return address <= UINT32_MAX && in_code_span(address, sizeof(value))
+                && mem_read(mem, address, &value, sizeof(value));
         };
         uint16_t first = 0, second = 0;
-        if (!halfword(end_pc - 4, first) || !halfword(end_pc - 2, second))
-            return;
-        if ((first & 0xFFF0) != 0xE8D0 || (second & 0xFFE0) != 0xF000 || (first & 0xF) != 15)
+        if (!read(end_pc - 4, first) || !read(end_pc - 2, second)
+            || first != 0xE8DF || (second & 0xFFE0) != 0xF000)
             return;
         const bool half = second & 0x10;
         const uint32_t index = second & 0xF;
-        // The bound: CMP (T1, low register) or CMP.W with a plain 8-bit
-        // immediate, within the four instructions before the TBB/TBH.
-        std::optional<uint32_t> bound;
-        for (uint32_t back = 2; back <= 20 && !bound; back += 2) {
-            uint16_t h = 0, h2 = 0;
-            if (!halfword(end_pc - 4 - back, h))
-                break;
-            if ((h & 0xF800) == 0x2800 && ((h >> 8) & 7) == index)
-                bound = h & 0xFF;
-            else if (halfword(end_pc - 4 - back + 2, h2) && (h & 0xFBF0) == 0xF1B0 && (h & 0xF) == index
-                && (h2 & 0x8F00) == 0x0F00 && !(h & 0x400) && !(h2 & 0x7000))
-                bound = h2 & 0xFF;
-        }
-        if (!bound) {
-            // No bound in reach (scheduled earlier, or the index is offset after
-            // a range check elsewhere): the table ends where its first case
-            // begins, so read entries until the nearest target seen so far.
-            uint32_t nearest = 0xFFFF;
-            uint32_t k = 0;
-            for (; k < 1024 && (half ? 2 * k : k) < 2 * nearest; ++k) {
+        if (index == 13 || index == 15)
+            return;
+        // Only adjacent CMP; Bcc; TBB/TBH can rule out an intervening
+        // write to the flags or index. Decode backwards from the switch.
+        const auto guarded_count = [&]() -> std::optional<uint32_t> {
+            using Dynarmic::IR::Cond;
+            uint32_t branch = end_pc - 4;
+            uint16_t lo, hi;
+            if (branch < 2 || !read(branch - 2, lo))
+                return std::nullopt;
+            Cond cond;
+            if ((lo & 0xF000) == 0xD000) {
+                cond = Cond((lo >> 8) & 15);
+                branch -= 2;
+            } else if ((lo & 0xD000) == 0x8000 && branch >= 4
+                && read(branch - 4, hi) && (hi & 0xF800) == 0xF000) {
+                cond = Cond((hi >> 6) & 15);
+                branch -= 4;
+            } else {
+                return std::nullopt;
+            }
+            if (cond != Cond::HI && cond != Cond::GT && cond != Cond::CS)
+                return std::nullopt;
+            if (branch < 2 || !read(branch - 2, lo))
+                return std::nullopt;
+            // CMP T1 or CMP.W with an unmodified eight-bit immediate.
+            const bool narrow = (lo & 0xF800) == 0x2800 && ((lo >> 8) & 7) == index;
+            const bool wide = (lo & 0xFF00) == 0x0F00 && branch >= 4
+                && read(branch - 4, hi) && hi == (0xF1B0 | index);
+            if (!narrow && !wide)
+                return std::nullopt;
+            const uint32_t bound = lo & 0xFF;
+            if (cond == Cond::CS && !bound)
+                return std::nullopt;
+            return bound + (cond != Cond::CS);
+        }();
+        // An unguarded CMP cannot justify a gap before the nearest case.
+        // Scan to that case directly, including any alignment padding.
+        const uint64_t table = end_pc;
+        const unsigned width = half ? 2 : 1;
+        std::vector<uint32_t> targets;
+        const auto decode = [&](std::optional<uint32_t> count) {
+            targets.clear();
+            uint64_t nearest = table + 2 * UINT16_MAX;
+            uint64_t cursor = table;
+            while (count ? targets.size() < *count : cursor < nearest) {
                 uint16_t offset = 0;
                 if (half) {
-                    if (!halfword(end_pc + 2 * k, offset))
-                        return;
+                    if (!read(cursor, offset))
+                        return false;
                 } else {
                     uint8_t byte = 0;
-                    if (!in_code(end_pc + k) || !mem_read(mem, end_pc + k, &byte, 1))
-                        return;
+                    if (!read(cursor, byte))
+                        return false;
                     offset = byte;
                 }
-                if (!offset || !in_code(end_pc + 2 * uint32_t(offset)))
-                    return; // not a table this decoder understands
-                nearest = std::min<uint32_t>(nearest, offset);
+                if (!offset) {
+                    if (count || targets.empty())
+                        return false;
+                    break;
+                }
+                const uint64_t target = table + 2 * offset;
+                cursor += width;
+                nearest = std::min(nearest, target);
+                if (cursor > nearest || target > UINT32_MAX || !in_code_span(target, 2))
+                    return false;
+                targets.push_back(target);
             }
-            if (!k || k == 1024)
-                return;
-            bound = k - 1;
-        }
-        const uint32_t entries = *bound + 1;
-        // The cases follow the table: a target inside it means the bound was not
-        // this table's (decoding table bytes as code can trip translator asserts).
-        const uint32_t table_end = end_pc + ((half ? 2 * entries : entries) + 1) / 2 * 2;
-        for (uint32_t k = 0; k < entries; ++k) {
-            uint16_t offset = 0;
-            if (half) {
-                if (!halfword(end_pc + 2 * k, offset))
-                    return;
-            } else {
-                uint8_t byte = 0;
-                if (!in_code(end_pc + k) || !mem_read(mem, end_pc + k, &byte, 1))
-                    return;
-                offset = byte;
+            // Only a guarded count can leave a gap before the first case.
+            // Otherwise accept just the zero padding needed for alignment.
+            const auto table_end = count ? cursor + (cursor & 1) : nearest;
+            if (table_end > nearest || (table_end - cursor > 1
+                    && ((table_end & 3) || table_end - cursor > 3)))
+                return false;
+            for (; cursor < table_end; ++cursor) {
+                uint8_t pad;
+                if (!read(cursor, pad) || pad)
+                    return false;
             }
-            const uint32_t target = end_pc + 2 * uint32_t(offset);
-            if (target < table_end)
-                return;
-            if (in_code(target))
+            table_spans.emplace_back(end_pc, table_end);
+            return true;
+        };
+        if ((!guarded_count || !decode(guarded_count)) && !decode(std::nullopt))
+            return;
+        std::unordered_set<uint32_t> seen;
+        for (const auto target : targets)
+            if (seen.insert(target).second)
                 out.push_back(location.SetPC(target).SetIT({}));
-        }
     }
+
+    std::vector<std::pair<uint32_t, uint32_t>> table_spans;
 
     // Gap sweep: an uncovered spot of a code range that starts with a
     // function prologue (a push that saves LR) right after an instruction that
@@ -1191,7 +1240,7 @@ private:
     // bytes of a Thumb module are never translated as ARM. Returns the number
     // of roots added.
     size_t sweep() {
-        std::vector<std::pair<uint32_t, uint32_t>> spans;
+        auto spans = table_spans;
         for (const auto &function : functions)
             for (const auto *member : function.members)
                 spans.emplace_back(member->block.pc, member->end_pc);
@@ -1242,14 +1291,14 @@ private:
                     const auto location = WasmJitCPU::aot_location(p | 1);
                     if (!owned(Dynarmic::A32::LocationDescriptor{Dynarmic::IR::LocationDescriptor{location}})
                         && !roots.contains(location)) {
-                        add_root(Dynarmic::A32::LocationDescriptor{Dynarmic::IR::LocationDescriptor{location}});
+                        add_root(Dynarmic::A32::LocationDescriptor{Dynarmic::IR::LocationDescriptor{location}}, RootKind::Speculative);
                         ++added;
                     }
                 } else if (arm_range && !(p & 3) && (read32(p) & 0xFFFF4000) == 0xE92D4000 && arm_end(p)) {
                     const auto location = WasmJitCPU::aot_location(p);
                     if (!owned(Dynarmic::A32::LocationDescriptor{Dynarmic::IR::LocationDescriptor{location}})
                         && !roots.contains(location)) {
-                        add_root(Dynarmic::A32::LocationDescriptor{Dynarmic::IR::LocationDescriptor{location}});
+                        add_root(Dynarmic::A32::LocationDescriptor{Dynarmic::IR::LocationDescriptor{location}}, RootKind::Speculative);
                         ++added;
                     }
                 }
@@ -1261,11 +1310,26 @@ private:
 
     void drain() {
         using Dynarmic::A32::LocationDescriptor;
-        while (!pending_roots.empty() && functions.size() < limit) {
-            const LocationDescriptor root = pending_roots.front();
-            pending_roots.pop_front();
+        const auto known_tables = table_spans.size();
+        while ((!pending_roots.empty() || !speculative_roots.empty()) && functions.size() < limit) {
+            // A swept caller can expose a switch in a callee. Follow all
+            // confirmed edges before considering the next apparent prologue.
+            const bool speculative = pending_roots.empty();
+            auto &queue = speculative ? speculative_roots : pending_roots;
+            const LocationDescriptor root = queue.front();
+            queue.pop_front();
             if (owned(root))
                 continue;
+            if (speculative) {
+                if (roots.at(root.UniqueHash()) == RootKind::Confirmed)
+                    continue; // already promoted to pending_roots
+                // sweep() already excluded all previously known tables.
+                if (std::any_of(table_spans.begin() + known_tables, table_spans.end(),
+                        [&](auto span) { return span.first <= root.PC() && root.PC() < span.second; })) {
+                    roots.erase(root.UniqueHash());
+                    continue;
+                }
+            }
             if (trace)
                 std::fprintf(stderr, "[aot] root %08x%s\n", root.PC(), root.TFlag() ? "T" : "A");
             form(root);
@@ -1360,7 +1424,7 @@ private:
         functions.push_back(std::move(function));
         if (functions.size() % 2000 == 0)
             std::fprintf(stderr, "[aot] %zu functions, %zu members, %zu roots queued\n",
-                functions.size(), member_count, pending_roots.size());
+                functions.size(), member_count, pending_roots.size() + speculative_roots.size());
     }
 
     static void put(std::vector<uint8_t> &out, uint32_t word) {
@@ -1674,11 +1738,36 @@ struct WasmJitCPU::Impl {
     std::atomic<bool> invalidate_pending{false};
     bool breakpoint = false, log_code = false, log_mem = false;
     uint64_t budget = 1'000'000'000'000;
-    SharedCounter<uint64_t> executed = 0, compiled = 0, hits = 0, invalidated = 0;
+    // A guest CPU runs on one Worker. Only it can inspect unbatched totals.
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+    std::atomic<pthread_t> owner_thread{};
+    bool on_owner_thread() const {
+        const auto owner = owner_thread.load(std::memory_order_relaxed);
+        return owner && pthread_equal(pthread_self(), owner);
+    }
+#else
+    bool on_owner_thread() const { return true; }
+#endif
+    struct CpuCounter {
+        uint64_t total = 0;
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        std::atomic<uint64_t> snapshot{0};
+        uint64_t published() const { return snapshot.load(std::memory_order_relaxed); }
+#else
+        uint64_t published() const { return total; }
+#endif
+    };
+    auto counter_reader() const {
+        return [live = on_owner_thread()](const CpuCounter &counter) {
+            return live ? counter.total : counter.published();
+        };
+    }
+    SharedCounter<uint64_t> compiled = 0, invalidated = 0, misses = 0, capacity_evictions = 0;
+    CpuCounter executed, hits;
     // Phase profiling: milliseconds and counts for the JIT cost centers.
     SharedCounter<double> emit_ms = 0, install_ms = 0, run_js_ms = 0;
-    SharedCounter<uint64_t> js_calls = 0, misses = 0, svc_exits = 0, budget_exits = 0;
-    SharedCounter<uint64_t> mutex_fast_take = 0, mutex_fast_release = 0, mutex_fast_fallback = 0;
+    CpuCounter js_calls, svc_exits, budget_exits;
+    CpuCounter mutex_fast_take, mutex_fast_release, mutex_fast_fallback;
     // Dispatch-ownership telemetry (step-2 measurement, no behavior change).
     // host_entries: execute_regions host entries (region path only).
     // post_hle_entries: entries where svc_exits advanced since the previous
@@ -1691,28 +1780,40 @@ struct WasmJitCPU::Impl {
     //   vs regions dropped by the entry scan. select_checks/select_stale:
     //   loop-top selected-region validations vs stale drops.
     //   capacity_evictions: LRU victim removals.
-    SharedCounter<uint64_t> host_entries = 0, post_hle_entries = 0;
+    CpuCounter host_entries, post_hle_entries;
     uint64_t last_svc_at_entry = 0;
-    SharedCounter<uint64_t> version_syncs = 0, version_bumps = 0;
-    SharedCounter<uint64_t> entry_scanned = 0, entry_evicted = 0;
+    CpuCounter version_syncs, version_bumps;
+    CpuCounter entry_scanned, entry_evicted;
     // Wall time spent in the whole-cache revalidation sweep above. Diagnostic
     // only: it attributes the Memory64 entry cost that entry_scanned counts.
     SharedCounter<double> revalidate_ms = 0;
     // g_code_write_epoch as of this core's last whole-cache sweep. Zero forces
     // the first sweep, so regions formed before tracking started are checked.
     uint32_t swept_code_epoch = 0;
-    SharedCounter<uint64_t> select_checks = 0, select_stale = 0, capacity_evictions = 0;
+    CpuCounter select_checks, select_stale;
     // Region-mode profiling.
-    SharedCounter<uint64_t> regions = 0, region_misses = 0, smc_exits = 0, dispatches = 0;
+    SharedCounter<uint64_t> regions = 0, region_misses = 0;
+    CpuCounter smc_exits, dispatches;
     // M16 pump counters: in-Wasm chained transfers (tx_wasm) vs dispatcher
     // Miss returns to the host (host_miss; ~all resolve to compiled regions
     // at the loop top, true compiles are region_misses).
-    SharedCounter<uint64_t> tx_wasm = 0, host_miss = 0;
+    CpuCounter tx_wasm, host_miss;
     // AOT entries (host -> AOT module) and entry misses (PC/mode not owned).
-    SharedCounter<uint64_t> aot_calls = 0, aot_entry_misses = 0;
+    CpuCounter aot_calls, aot_entry_misses;
+    void publish_counters() {
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        for (auto *counter : {&executed, &hits, &js_calls, &svc_exits, &budget_exits,
+                 &mutex_fast_take, &mutex_fast_release, &mutex_fast_fallback,
+                 &host_entries, &post_hle_entries, &version_syncs, &version_bumps,
+                 &entry_scanned, &entry_evicted, &select_checks, &select_stale,
+                 &smc_exits, &dispatches, &tx_wasm, &host_miss, &aot_calls, &aot_entry_misses})
+            counter->snapshot.store(counter->total, std::memory_order_relaxed);
+#endif
+    }
     uint32_t aot_skip_pc = 0xffffffffu;
     bool aot_enabled = true;    // per thread (VITA3K_AOT_EXCLUDE_THREADS)
     bool diff_reference = false; // running the lazy half of a VITA3K_AOT_DIFF sample
+    const bool timing = jit_timing();
     bool dispatch_installed = false;
     // Region mode is the production path (M14c); single-block execution
     // remains for step() and the single-block module suite.
@@ -1725,22 +1826,38 @@ struct WasmJitCPU::Impl {
     Impl(CPUState *parent, std::size_t core) : parent(parent), core(core) {
         static_assert(sizeof(vita3k::wasmjit::HostAddress) == sizeof(uintptr_t), "JIT host ABI must match the runtime");
         state.memory_cookie = reinterpret_cast<uintptr_t>(parent->mem);
-        // The fast-path base arrays are allocated once in MemState init and
-        // freed only at deinit; region modules compile and run strictly
-        // inside that window, so nonzero bases observed here stay nonzero
-        // for every call into those modules. g_code_pages is process-static
-        // (std::array::data() never null). The per-call publish sites below
-        // refresh the same bases, so this predicate stays exact.
+        // MemState owns these arrays until deinit. Only sparse tables
+        // contain page pointers (native tables contain address biases).
+        const auto *mem_state = parent->mem;
+        state.page_table_base = mem_state->sparse_host_memory
+            ? reinterpret_cast<uintptr_t>(mem_state->page_table.get()) : 0;
+        state.page_perms_base = reinterpret_cast<uintptr_t>(mem_state->page_permissions.get());
+        state.code_pages_base = reinterpret_cast<uintptr_t>(g_code_pages.data());
+        state.dirty_pages_base = reinterpret_cast<uintptr_t>(mem_state->dirty_pages.get());
         region_options.assume_fast_bases = parent->mem->page_permissions != nullptr
             && (parent->mem->direct_host_memory
                 || (parent->mem->sparse_host_memory && parent->mem->page_table != nullptr));
     }
-    ~Impl() { clear(); }
+    ~Impl() {
+        publish_counters();
+        clear();
+    }
+    void begin_run() {
+        aot_skip_pc = 0xffffffffu;
+        if (stopped.load(std::memory_order_relaxed))
+            stopped.store(false, std::memory_order_relaxed);
+        parent->svc_called = false;
+        if (!error.empty())
+            error.clear();
+        if (invalidate_pending.load(std::memory_order_acquire)
+            && invalidate_pending.exchange(false, std::memory_order_acq_rel))
+            clear();
+    }
     void account_counters() {
         account_fast_counters(state);
-        mutex_fast_take += state.mutex_fast_take;
-        mutex_fast_release += state.mutex_fast_release;
-        mutex_fast_fallback += state.mutex_fast_fallback;
+        if (state.mutex_fast_take) mutex_fast_take.total += state.mutex_fast_take;
+        if (state.mutex_fast_release) mutex_fast_release.total += state.mutex_fast_release;
+        if (state.mutex_fast_fallback) mutex_fast_fallback.total += state.mutex_fast_fallback;
         state.mutex_fast_take = state.mutex_fast_release = state.mutex_fast_fallback = 0;
     }
     void clear_regions() {
@@ -1980,7 +2097,7 @@ struct WasmJitCPU::Impl {
         const vita3k::wasmjit::JitState initial = state;
         const uint32_t svc0 = parent->svc;
         const bool svc_called0 = parent->svc_called;
-        const uint64_t executed0 = executed;
+        const uint64_t executed0 = executed.total;
         const uint32_t aot_reason = g_aot_entry(&state, granted);
         const vita3k::wasmjit::JitState after_aot = state;
         const uint32_t aot_ticks = counter_delta(initial.executed, after_aot.executed);
@@ -2084,26 +2201,11 @@ struct WasmJitCPU::Impl {
             *mutex_table = *mutexes_after_aot;
         parent->svc = svc0;
         parent->svc_called = svc_called0;
-        executed = executed0;
+        executed.total = executed0;
         return aot_reason;
     }
 
-    int execute_regions(uint64_t remaining_budget) {
-        if (g_aot_loaded && !g_aot_entry) {
-            const int slot = vita3k_aot_instantiate(g_aot.lut.data(), checked_memory_read, checked_memory_write, fp64_helper, mt_lwmutex_fast);
-            if (slot < 0) return fail("AOT instance unavailable on guest Worker");
-            g_aot_entry = reinterpret_cast<AotEntry>(static_cast<uintptr_t>(slot));
-        }
-        ++host_entries;
-        // HLE ran between this entry and the previous one (an SVC exit was
-        // serviced, possibly with fiber suspension). Single-block SVC exits
-        // share the same svc_exits tally, so this is a boundary marker, not
-        // a per-import attribution.
-        const bool hle_ran = svc_exits != last_svc_at_entry;
-        if (hle_ran) {
-            ++post_hle_entries;
-            last_svc_at_entry = svc_exits;
-        }
+    void sync_lazy_regions() {
         // Both checks below hold in every memory mode: regions chain through
         // the shared hint map in direct and page-table memory alike.
         {
@@ -2124,9 +2226,9 @@ struct WasmJitCPU::Impl {
             // two same-core CPUs alternating entries re-bump every switch
             // (version_bumps tracks this ping-pong; host_miss stays flat
             // until real eviction churn stales chained targets).
-            ++version_syncs;
+            ++version_syncs.total;
             if (dispatch_version(core) != last_dispatch_version) {
-                ++version_bumps;
+                ++version_bumps.total;
                 dispatch_bump_epoch(core);
                 last_dispatch_version = dispatch_version(core);
             }
@@ -2157,17 +2259,17 @@ struct WasmJitCPU::Impl {
             if (observed_epoch != swept_code_epoch) {
                 const auto revalidate_started = std::chrono::steady_clock::now();
                 for (auto it = region_cache.begin(); it != region_cache.end();) {
-                    ++entry_scanned;
+                    ++entry_scanned.total;
                     if (region_unchanged(*it->second.region, *parent->mem)) {
                         ++it;
                         continue;
                     }
-                    ++entry_evicted;
+                    ++entry_evicted.total;
                     vita3k_jit_release_region(it->second.table_index);
                     mark_code_pages(*it->second.region, -1);
                     it = region_cache.erase(it);
                     ++invalidated;
-                dispatch_bump_epoch(core);
+                    dispatch_bump_epoch(core);
                 }
                 swept_code_epoch = observed_epoch;
                 revalidate_ms += std::chrono::duration<double, std::milli>(
@@ -2175,159 +2277,180 @@ struct WasmJitCPU::Impl {
                                      .count();
             }
         }
+    }
+
+    bool at_return_sentinel() const {
+        // ThreadState uses a per-kernel NOP+WFI return sentinel as LR.
+        // Dynarmic translates WFI as a hint only when hooked; the JIT
+        // frontend deliberately leaves hints unhooked, so recognize this
+        // sentinel before region formation and report a clean guest return.
+        if ((state.cpsr & 0x20) != 0) {
+            std::array<uint8_t, 4> halt{};
+            if (mem_fetch(*parent->mem, state.regs[15], halt.data(), halt.size())
+                && halt[0] == 0x00 && halt[1] == 0xBF
+                && halt[2] == 0x30 && halt[3] == 0xBF)
+                return true;
+        }
+        return false;
+    }
+
+    int prepare_lazy_dispatch(uint32_t pc, uintptr_t &map_base) {
+        // M16: the shared region table must exist before any region
+        // install in this iteration publishes into it (installs that
+        // run before the first dispatcher setup would otherwise leave
+        // null slots behind and trap the pump's call_indirect). The
+        // dispatcher module itself is installed once, lazily, here.
+        if (!dispatch_installed) {
+            vita3k_jit_table_ensure();
+            const auto dbytes = vita3k::wasmjit::emit_dispatch();
+            if (dbytes.empty())
+                return fail("dispatch emission rejected");
+            if (vita3k_jit_install_dispatch(dbytes.data(), dbytes.size()) < 0)
+                return fail("browser rejected dispatch Wasm");
+            dispatch_installed = true;
+        }
+        if (g_aot_entry && trace_aot_misses()) {
+            static thread_local std::unordered_map<uint32_t, uint64_t> uncovered;
+            const uint64_t frequency = ++uncovered[pc];
+            if (frequency == 1 || frequency == 1000 || frequency == 100000)
+                std::fprintf(stderr, "[aot] uncovered pc=%08x cpsr=%08x hits=%llu lut=%08x\n", pc, state.cpsr,
+                    static_cast<unsigned long long>(frequency), g_aot.slot(pc));
+        }
+        const auto loc = Dynarmic::A32::LocationDescriptor{pc,
+            Dynarmic::A32::PSR{state.cpsr}, Dynarmic::A32::FPSCR{state.fpscr}};
+        const uint64_t key = loc.UniqueHash();
+        auto found = region_cache.find(key);
+        if (found != region_cache.end()) {
+            ++select_checks.total;
+            if (!region_unchanged(*found->second.region, *parent->mem)) {
+                // Guest code changed under us (Ptr/HLE write without tracking,
+                // or a store the smc bitmap missed). Drop and recompile.
+                ++select_stale.total;
+                vita3k_jit_release_region(found->second.table_index);
+                mark_code_pages(*found->second.region, -1);
+                region_cache.erase(found);
+                ++invalidated;
+                dispatch_bump_epoch(core);
+                found = region_cache.end();
+            }
+        }
+        if (found == region_cache.end()) {
+            // The frontend reports untranslatable guest code (fetch
+            // faults, bad encodings) by throwing: only this cold path is
+            // inside a try, so the hot path keeps direct calls.
+            try {
+                RegionBuildStats build{};
+                found = ensure_region(pc, key, &build);
+            } catch (const std::exception &e) {
+                return fail(e.what());
+            }
+            if (found == region_cache.end())
+                return -1; // ensure_region already reported via fail()/reject().
+        }
+        found->second.last_used = ++region_clock;
+        if (log_code)
+            std::fprintf(stderr, "JIT region PC=%08x blocks=%zu\n",
+                pc, found->second.region->blocks.size());
+        // M16 pump: publish the entry mapping, then let the Wasm-side
+        // dispatcher chain compiled-region transfers without host exits.
+        // regs[15] is the transfer target after every Miss/Budget/Smc
+        // return (all exits publish it), so the loop-top resolve below
+        // serves both fresh entries and post-dispatcher Miss targets.
+        if (found->second.table_index < 0
+            || found->second.table_index >= static_cast<int>(vita3k::wasmjit::kDispatchTableLimit))
+            return fail("region slot outside dispatch table");
+        if (!dispatch_map_insert(core, key, static_cast<uint32_t>(found->second.table_index)))
+            return fail("region map full");
+        map_base = dispatch_map_base(core);
+        if (map_base == 0)
+            return fail("dispatch map allocation failed");
+        state.stop_flag = stopped.load(std::memory_order_relaxed);
+        return 0;
+    }
+
+    int execute_regions(uint64_t remaining_budget) {
+        if (!g_aot_entry && g_aot_loaded.load(std::memory_order_acquire)) {
+            const int slot = vita3k_aot_instantiate(g_aot.lut.data(), checked_memory_read, checked_memory_write, fp64_helper, mt_lwmutex_fast);
+            if (slot < 0) return fail("AOT instance unavailable on guest Worker");
+            g_aot_entry = reinterpret_cast<AotEntry>(static_cast<uintptr_t>(slot));
+        }
+        ++host_entries.total;
+        // HLE ran between this entry and the previous one (an SVC exit was
+        // serviced, possibly with fiber suspension). Single-block SVC exits
+        // share the same svc_exits tally, so this is a boundary marker, not
+        // a per-import attribution.
+        const bool hle_ran = svc_exits.total != last_svc_at_entry;
+        if (hle_ran) {
+            ++post_hle_entries.total;
+            last_svc_at_entry = svc_exits.total;
+        }
+        state.guest_thread_id = static_cast<uint32_t>(parent->thread_id);
+        bool lazy_synced = false;
         uint64_t budget_progress_mark = state.executed;
         using vita3k::wasmjit::ExitReason;
         while (true) {
             if (stopped || breakpoint)
                 return 1;
-            // ThreadState uses a per-kernel NOP+WFI return sentinel as LR.
-            // Dynarmic translates WFI as a hint only when hooked; the JIT
-            // frontend deliberately leaves hints unhooked, so recognize this
-            // sentinel before region formation and report a clean guest return.
-            if ((state.cpsr & 0x20) != 0) {
-                std::array<uint8_t, 4> halt{};
-                if (mem_fetch(*parent->mem, state.regs[15], halt.data(), halt.size())
-                    && halt[0] == 0x00 && halt[1] == 0xBF
-                    && halt[2] == 0x30 && halt[3] == 0xBF)
-                    return 1;
-            }
-            if (remaining_budget == 0)
-                return budget_exhausted();
-            // M16: the shared region table must exist before any region
-            // install in this iteration publishes into it (installs that
-            // run before the first dispatcher setup would otherwise leave
-            // null slots behind and trap the pump's call_indirect). The
-            // dispatcher module itself is installed once, lazily, here.
-            if (!dispatch_installed) {
-                vita3k_jit_table_ensure();
-                const auto dbytes = vita3k::wasmjit::emit_dispatch();
-                if (dbytes.empty())
-                    return fail("dispatch emission rejected");
-                if (vita3k_jit_install_dispatch(dbytes.data(), dbytes.size()) < 0)
-                    return fail("browser rejected dispatch Wasm");
-                dispatch_installed = true;
-            }
             const uint32_t pc = state.regs[15];
-            // AOT first: the module owns this PC unless its entry already
-            // reported a PC/mode mismatch here (then the lazy path runs once).
-            const bool via_aot = g_aot_loaded && !g_aot_disabled && aot_enabled && !diff_reference
-                && pc != aot_skip_pc && g_aot.slot(pc) != 0;
+            const bool via_aot = g_aot_entry && !g_aot_disabled.load(std::memory_order_relaxed)
+                && aot_enabled && !diff_reference && pc != aot_skip_pc
+                && (!aot_diff_every() || g_aot.slot(pc));
+            if ((!via_aot || !remaining_budget) && at_return_sentinel())
+                return 1;
+            if (!remaining_budget)
+                return budget_exhausted();
             aot_skip_pc = 0xffffffffu;
-            if (g_aot_loaded && !via_aot && std::getenv("VITA3K_AOT_TRACE_MISSES")) {
-                static std::unordered_map<uint32_t, uint64_t> uncovered;
-                const uint64_t hits = ++uncovered[pc];
-                if (hits == 1 || hits == 1000 || hits == 100000)
-                    std::fprintf(stderr, "[aot] uncovered pc=%08x cpsr=%08x hits=%llu lut=%08x\n", pc, state.cpsr,
-                        static_cast<unsigned long long>(hits), g_aot.slot(pc));
-            }
-            const auto loc = Dynarmic::A32::LocationDescriptor{pc,
-                Dynarmic::A32::PSR{state.cpsr}, Dynarmic::A32::FPSCR{state.fpscr}};
-            const uint64_t key = loc.UniqueHash();
-            auto found = via_aot ? region_cache.end() : region_cache.find(key);
-            if (found != region_cache.end()) {
-                ++select_checks;
-                if (!region_unchanged(*found->second.region, *parent->mem)) {
-                // Guest code changed under us (Ptr/HLE write without tracking,
-                // or a store the smc bitmap missed). Drop and recompile.
-                ++select_stale;
-                vita3k_jit_release_region(found->second.table_index);
-                mark_code_pages(*found->second.region, -1);
-                region_cache.erase(found);
-                ++invalidated;
-                    dispatch_bump_epoch(core);
-                found = region_cache.end();
+            uintptr_t map_base = 0;
+            if (!via_aot) {
+                if (!lazy_synced) {
+                    sync_lazy_regions();
+                    lazy_synced = true;
                 }
+                if (prepare_lazy_dispatch(pc, map_base) < 0)
+                    return -1;
             }
-            if (!via_aot && found == region_cache.end()) {
-                // The frontend reports untranslatable guest code (fetch
-                // faults, bad encodings) by throwing: only this cold path is
-                // inside a try, so the hot path keeps direct calls.
-                try {
-                    RegionBuildStats build{};
-                    found = ensure_region(pc, key, &build);
-                } catch (const std::exception &e) {
-                    return fail(e.what());
-                }
-                if (found == region_cache.end())
-                    return -1; // ensure_region already reported via fail()/reject().
-            }
-            ++hits;
-            if (!via_aot)
-                found->second.last_used = ++region_clock;
-            if (log_code && !via_aot)
-                std::fprintf(stderr, "JIT region PC=%08x blocks=%zu\n",
-                    pc, found->second.region->blocks.size());
-            // Refresh per-run state fields (bases are stable but cheap).
-            state.memory_cookie = reinterpret_cast<uintptr_t>(parent->mem);
-            // M15 inline memory fast path (REGION_ABI.md): expose MemState's
-            // page table, permission bytes and the code-page refcounts as
-            // linear-memory offsets. The two arrays never reallocate after
-            // init and g_code_pages is process-static, so the bases outlive
-            // every compiled region. For wasm32 a zero page_table_base disables
-            // the fast path. Memory64 ignores that field entirely and uses
-            // permission/code metadata plus the fixed guest window. Sparse entries
-            // must be SPARSE page pointers (host offset of the page start);
-            // native non-sparse tables hold address biases instead, so they
-            // must not enable the fast path.
-            const auto *mem_state = parent->mem;
-            state.page_table_base = mem_state->sparse_host_memory
-                ? reinterpret_cast<uintptr_t>(mem_state->page_table.get()) : 0;
-            state.page_perms_base = reinterpret_cast<uintptr_t>(mem_state->page_permissions.get());
-            state.code_pages_base = reinterpret_cast<uintptr_t>(g_code_pages.data());
-            state.dirty_pages_base = reinterpret_cast<uintptr_t>(mem_state->dirty_pages.get());
             state.smc_dirty = 0;
             state.smc_page = 0;
-            // stop() owns an atomic request. Mirror it at entry and return
-            // to the atomic host check at least every REGION_CALL_TICKS.
-            // Event-loop yielding remains the worker scheduler's job.
-            state.stop_flag = stopped.load() ? 1u : 0u;
             state.exit_reason = 0;
             state.svc = 0;
-            state.guest_thread_id = static_cast<uint32_t>(parent->thread_id);
-            // M16 pump: publish the entry mapping, then let the Wasm-side
-            // dispatcher chain compiled-region transfers without host exits.
-            // regs[15] is the transfer target after every Miss/Budget/Smc
-            // return (all exits publish it), so the loop-top resolve below
-            // serves both fresh entries and post-dispatcher Miss targets.
-            if (!via_aot && (found->second.table_index < 0
-                || found->second.table_index >= static_cast<int>(vita3k::wasmjit::kDispatchTableLimit)))
-                return fail("region slot outside dispatch table");
-            if (!via_aot && !dispatch_map_insert(core, key, static_cast<uint32_t>(found->second.table_index)))
-                return fail("region map full");
-            const uintptr_t map_base = dispatch_map_base(core);
-            if (map_base == 0)
-                return fail("dispatch map allocation failed");
-            const uintptr_t state_offset = reinterpret_cast<uintptr_t>(&state);
             // AOT transfers compare the unspent budget as a signed i32 (a
             // function may overrun by its forward path), so keep it positive.
             const uint32_t granted = static_cast<uint32_t>(std::min<uint64_t>(remaining_budget,
                 via_aot ? (1u << 30) : UINT32_MAX));
             const uint32_t executed_before = state.executed;
-            const uint32_t dispatches_before = state.dispatches;
-            const uint32_t tx_before = state.tx_wasm;
-            // Wall time in generated code costs two JS calls per entry: only
-            // when requested (VITA3K_JIT_TIMING, progress guest_ms).
-            const double t2 = jit_timing() ? emscripten_get_now() : 0.0;
-            const bool diff_sample = via_aot && aot_diff_every()
-                && (!aot_diff_thread() || aot_diff_thread() == parent->thread_id)
-                && emscripten_get_now() >= aot_diff_after_ms()
-                && ++g_aot_diff.calls % aot_diff_every() == 0;
-            const uint32_t reason = diff_sample ? aot_differential(granted)
-                : via_aot ? g_aot_entry(&state, granted)
-                : vita3k_jit_run_dispatch(state_offset, granted, map_base, dispatch_epoch_addr(core));
-            aot_calls += via_aot;
-            if (jit_timing())
+            const double t2 = timing ? emscripten_get_now() : 0.0;
+            uint32_t reason;
+            if (via_aot) {
+                const auto every = aot_diff_every();
+                const bool diff_sample = every
+                    && (!aot_diff_thread() || aot_diff_thread() == parent->thread_id)
+                    && emscripten_get_now() >= aot_diff_after_ms()
+                    && ++g_aot_diff.calls % every == 0;
+                reason = diff_sample ? aot_differential(granted) : g_aot_entry(&state, granted);
+            } else {
+                const uint32_t dispatches_before = state.dispatches;
+                const uint32_t tx_before = state.tx_wasm;
+                reason = vita3k_jit_run_dispatch(reinterpret_cast<uintptr_t>(&state), granted, map_base, dispatch_epoch_addr(core));
+                dispatches.total += counter_delta(dispatches_before, state.dispatches);
+                tx_wasm.total += counter_delta(tx_before, state.tx_wasm);
+            }
+            if (timing)
                 run_js_ms += emscripten_get_now() - t2;
-            ++js_calls;
+            ++js_calls.total;
             account_counters();
-            dispatches += counter_delta(dispatches_before, state.dispatches);
-            tx_wasm += counter_delta(tx_before, state.tx_wasm);
             const uint32_t delta = counter_delta(executed_before, state.executed);
+            if (via_aot && delta)
+                lazy_synced = false;
+            if (!via_aot || delta || reason != static_cast<uint32_t>(ExitReason::Miss)) {
+                ++hits.total;
+                if (via_aot)
+                    ++aot_calls.total;
+            }
             // AOT checks the budget only at transfers and backward edges, so a
             // call may overrun by at most one function's forward path.
             if (delta > granted && !via_aot)
                 return fail("generated region overran its budget");
-            executed += delta;
+            executed.total += delta;
             remaining_budget -= std::min<uint64_t>(delta, remaining_budget);
             // Light-path chained edges can leave the loop (Budget/Stop/Miss/
             // Svc/Fault) without a loop-top smc poll after a code-page store
@@ -2337,7 +2460,7 @@ struct WasmJitCPU::Impl {
             if (state.smc_dirty)
                 note_aot_smc();
             if (reason != static_cast<uint32_t>(ExitReason::Smc) && state.smc_dirty) {
-                ++smc_exits;
+                ++smc_exits.total;
                 if (state.smc_page == std::numeric_limits<uint32_t>::max())
                     clear_regions();
                 else
@@ -2350,7 +2473,7 @@ struct WasmJitCPU::Impl {
             case ExitReason::Svc:
                 parent->svc = state.svc;
                 parent->svc_called = true;
-                ++svc_exits;
+                ++svc_exits.total;
                 return 0;
             case ExitReason::Fault: {
                 // No rollback: completed blocks and the instructions before the
@@ -2384,20 +2507,18 @@ struct WasmJitCPU::Impl {
                 return fail(message);
             }
             case ExitReason::Miss:
-                // next_pc set by the module AND regs[15] already equals it
-                // (every Miss path publishes both); the loop top resolves
-                // the target through the host cache, refreshing the Wasm
-                // map on the way into the pump. Unmapped targets compile
-                // through the normal formation path there.
-                ++host_miss;
+                if (via_aot)
+                    aot_skip_pc = state.next_pc;
+                if (!via_aot || delta)
+                    ++host_miss.total;
                 continue;
             case ExitReason::Budget:
-                ++budget_exits;
+                ++budget_exits.total;
                 // True exhaustion (budget fully consumed) is an error, exactly
                 // like single-block mode and the interpreter oracle: the
                 // budget is a runaway guard, not a completion.
                 if (remaining_budget == 0)
-                    return budget_exhausted();
+                    return at_return_sentinel() ? 1 : budget_exhausted();
                 // No forward progress: the next block cannot fit the remaining
                 // budget slice. Report a clean slice boundary so the caller
                 // can re-grant; not an error, and not a livelock.
@@ -2406,7 +2527,7 @@ struct WasmJitCPU::Impl {
                 budget_progress_mark = state.executed;
                 continue; // re-enter with the remaining budget
             case ExitReason::Smc:
-                ++smc_exits;
+                ++smc_exits.total;
                 // next_pc is a continuation, not the modified address.
                 // Invalidate only regions that actually cover the dirty code
                 // page; unrelated hot regions remain reusable.
@@ -2423,8 +2544,8 @@ struct WasmJitCPU::Impl {
             case ExitReason::EntryMiss:
                 // An AOT function does not own next_pc in the current mode.
                 // regs[15] still equals next_pc; resolve it lazily once.
-                ++aot_entry_misses;
-                if (std::getenv("VITA3K_AOT_TRACE_MISSES") && aot_entry_misses <= 40)
+                ++aot_entry_misses.total;
+                if (trace_aot_misses() && aot_entry_misses.total <= 40)
                     std::fprintf(stderr, "[aot] entry miss pc=%08x cpsr=%08x fpscr=%08x lut=%08x\n",
                         state.next_pc, state.cpsr, state.fpscr, g_aot.slot(state.next_pc));
                 aot_skip_pc = state.next_pc;
@@ -2504,23 +2625,15 @@ struct WasmJitCPU::Impl {
                     return fail("browser rejected generated Wasm");
                 }
                 ++compiled;
-            } else ++hits;
+            } else ++hits.total;
             if (log_code)
-                std::fprintf(stderr, "JIT block PC=%08x table=%d executed=%llu\n", state.regs[15], found->second.table_index, (unsigned long long)executed);
+                std::fprintf(stderr, "JIT block PC=%08x table=%d executed=%llu\n", state.regs[15], found->second.table_index, (unsigned long long)executed.total);
             state.executed = 0;
             state.exit_reason = 0;
             state.svc = 0;
             state.fault_address = 0;
             state.fault_write = 0;
-            state.memory_cookie = reinterpret_cast<uintptr_t>(parent->mem);
             state.guest_thread_id = static_cast<uint32_t>(parent->thread_id);
-            // M15 fast-path bases, exactly as in region mode above.
-            const auto *mem_state = parent->mem;
-            state.page_table_base = mem_state->sparse_host_memory
-                ? reinterpret_cast<uintptr_t>(mem_state->page_table.get()) : 0;
-            state.page_perms_base = reinterpret_cast<uintptr_t>(mem_state->page_permissions.get());
-            state.code_pages_base = reinterpret_cast<uintptr_t>(g_code_pages.data());
-            state.dirty_pages_base = reinterpret_cast<uintptr_t>(mem_state->dirty_pages.get());
             // Fast-path tallies are per-call scratch (REGION_ABI.md): zero
             // them before the snapshot so the fault rollback below cannot
             // resurrect stale counts.
@@ -2532,11 +2645,11 @@ struct WasmJitCPU::Impl {
             const uintptr_t state_offset = reinterpret_cast<uintptr_t>(&state);
             // Wall time in generated code costs two JS calls per entry: only
             // when requested (VITA3K_JIT_TIMING, progress guest_ms).
-            const double t2 = jit_timing() ? emscripten_get_now() : 0.0;
+            const double t2 = timing ? emscripten_get_now() : 0.0;
             const uint32_t reason = vita3k_jit_call(found->second.table_index, state_offset);
-            if (jit_timing())
+            if (timing)
                 run_js_ms += emscripten_get_now() - t2;
-            ++js_calls;
+            ++js_calls.total;
             account_counters();
             if (reason == static_cast<uint32_t>(vita3k::wasmjit::ExitReason::Fault)) {
                 const uint32_t address = state.fault_address, write = state.fault_write;
@@ -2565,11 +2678,11 @@ struct WasmJitCPU::Impl {
                 return exception_exit();
             if (!state.executed || state.executed > found->second.instruction_limit)
                 return fail("invalid generated instruction count");
-            executed += state.executed;
+            executed.total += state.executed;
             if (reason == static_cast<uint32_t>(vita3k::wasmjit::ExitReason::Svc)) {
                 parent->svc = state.svc;
                 parent->svc_called = true;
-                ++svc_exits;
+                ++svc_exits.total;
                 return 0;
             }
             if (reason != 0) return fail("generated block returned unsupported/fault exit");
@@ -2724,6 +2837,7 @@ int WasmJitCPU::load_aot(MemState &mem, std::string &report) {
         runtime.offsets.push_back(lut_words);
         lut_words += bytes / 2;
     }
+    runtime.order = aot_range_order(runtime.ranges);
     runtime.lut.assign(lut_words, 0);
     uint32_t pairs = 0;
     if (!word(pairs)) {
@@ -2817,30 +2931,39 @@ bool WasmJitCPU::dump_aot_seeds(const char *path) {
 }
 
 int WasmJitCPU::run() {
-    impl->stopped = false;
-    impl->parent->svc_called = false;
-    impl->error.clear();
-    if (impl->invalidate_pending.exchange(false))
-        impl->clear();
-    const uint64_t start = impl->executed;
+    impl->begin_run();
+    if (impl->region_mode) {
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
-    // Bound host entries so a guest-only loop observes stop requests and
-    // foreign code writes. A slice return keeps the desktop run loop active.
-    if (impl->region_mode && impl->budget > 65536 && !impl->scheduler_slice) {
-        impl->scheduler_slice = true;
-        const int result = impl->execute_regions(65536);
-        impl->scheduler_slice = false;
-        // The fiber API exposes slice_yield, while the desktop run loop
-        // treats every positive result as a completed guest function.
-        return result == slice_yield ? 0 : result;
-    }
+        if (!impl->host_entries.total)
+            impl->owner_thread.store(pthread_self(), std::memory_order_relaxed);
+        // Bound automatic slices for stop and foreign writes. Explicit
+        // scheduler slices retain their own budget and exact counters.
+        constexpr uint32_t automatic_slice = 512u << 10;
+        if (!impl->scheduler_slice && impl->budget > automatic_slice) {
+            impl->scheduler_slice = true;
+            const int result = impl->execute_regions(automatic_slice);
+            impl->scheduler_slice = false;
+            const int rc = result == slice_yield ? 0 : result;
+            const auto entries = impl->host_entries.total;
+            if (rc || entries == 1 || entries % 256 == 0)
+                impl->publish_counters();
+            else
+                // An import can present on another Worker or end the process
+                // before the next batch. Publish only its instruction boundary.
+                impl->executed.snapshot.store(impl->executed.total, std::memory_order_relaxed);
+            return rc;
+        }
 #endif
-    if (impl->region_mode)
-        return impl->execute_regions(impl->budget);
-    while (impl->executed - start < impl->budget) {
+        const int result = impl->execute_regions(impl->budget);
+        impl->publish_counters();
+        return result;
+    }
+    const uint64_t start = impl->executed.total;
+    while (impl->executed.total - start < impl->budget) {
         if (impl->stopped || impl->breakpoint) return 1;
-        const uint32_t limit = std::min<uint64_t>(32, impl->budget - (impl->executed - start));
+        const uint32_t limit = std::min<uint64_t>(32, impl->budget - (impl->executed.total - start));
         const int result = impl->execute(limit);
+        impl->publish_counters();
         if (result || impl->parent->svc_called) return result;
     }
     return impl->budget_exhausted();
@@ -2856,12 +2979,10 @@ int WasmJitCPU::run_slice(uint64_t instructions) {
     return result;
 }
 int WasmJitCPU::step() {
-    impl->parent->svc_called = false;
-    impl->error.clear();
-    if (impl->invalidate_pending.exchange(false))
-        impl->clear();
-    if (impl->breakpoint) return 1;
-    return impl->execute(1);
+    impl->begin_run();
+    const int result = impl->breakpoint ? 1 : impl->execute(1);
+    impl->publish_counters();
+    return result;
 }
 void WasmJitCPU::stop() { impl->stopped = true; }
 uint32_t WasmJitCPU::get_reg(uint8_t i) { return impl->state.regs[i & 15]; }
@@ -2946,7 +3067,7 @@ void WasmJitCPU::invalidate_jit_cache(Address start, size_t length) {
 // AOT functions overlapping the changed code become unreachable: every
 // transfer into a function goes through the lookup table, so clearing the
 // function's entries retires it (the lazy JIT then retranslates). Process-wide,
-// so it also applies before any CPU exists (title patches at launch).
+// so every Worker observes the same retirement.
 void WasmJitCPU::retire_aot(Address start, size_t length) {
     if (!length) return;
     const uint64_t end = uint64_t(start) + std::min<uint64_t>(length, 0x100000000ULL - start);
@@ -2983,6 +3104,7 @@ void WasmJitCPU::retire_aot(Address start, size_t length) {
     }
 }
 void WasmJitCPU::release_code_caches() {
+    impl->publish_counters();
     for (const auto &[key, block] : impl->cache)
         vita3k_jit_release(block.table_index);
     impl->invalidated += impl->cache.size();
@@ -3016,7 +3138,9 @@ void WasmJitCPU::set_inline_mutex_table(vita3k::wasmjit::InlineMutexTable *table
 const std::string &WasmJitCPU::get_last_error() const { return impl->error; }
 uint32_t WasmJitCPU::get_fault_address() const { return impl->state.fault_address; }
 bool WasmJitCPU::get_fault_write() const { return impl->state.fault_write != 0; }
-uint64_t WasmJitCPU::instructions_executed() const { return impl->executed; }
+uint64_t WasmJitCPU::instructions_executed() const {
+    return impl->counter_reader()(impl->executed);
+}
 double WasmJitCPU::run_ms() const { return impl->run_js_ms; }
 void WasmJitCPU::set_aot_enabled(bool enabled) { impl->aot_enabled = enabled; }
 void WasmJitCPU::disable_aot() { g_aot_disabled = true; }
@@ -3076,9 +3200,10 @@ WasmJitCPU::PrecompileResult WasmJitCPU::precompile_region() {
     out.install_ms = build.install_ms;
     return out;
 }
-uint64_t WasmJitCPU::cache_hits() const { return impl->hits; }
+uint64_t WasmJitCPU::cache_hits() const { return impl->counter_reader()(impl->hits); }
 uint64_t WasmJitCPU::invalidated_blocks() const { return impl->invalidated; }
 std::string WasmJitCPU::get_profile() const {
+    const auto read = impl->counter_reader();
     char buffer[1344];
     std::snprintf(buffer, sizeof(buffer),
         "emit_ms=%.1f install_ms=%.1f run_js_ms=%.1f js_calls=%llu misses=%llu "
@@ -3093,46 +3218,47 @@ std::string WasmJitCPU::get_profile() const {
         "capacity_evictions=%llu revalidate_ms=%.1f cache_limit=%zu "
         "aot=%d aot_calls=%llu aot_entry_misses=%llu aot_invalidated=%llu aot_retired_pages=%llu",
         double(impl->emit_ms), double(impl->install_ms), double(impl->run_js_ms),
-        (unsigned long long)impl->js_calls, (unsigned long long)impl->misses,
-        (unsigned long long)impl->svc_exits, (unsigned long long)impl->compiled,
+        (unsigned long long)read(impl->js_calls), (unsigned long long)impl->misses,
+        (unsigned long long)read(impl->svc_exits), (unsigned long long)impl->compiled,
         (unsigned long long)g_mem_reads, (unsigned long long)g_mem_writes,
         (unsigned long long)impl->regions, (unsigned long long)impl->region_misses,
-        (unsigned long long)impl->smc_exits, (unsigned long long)impl->budget_exits,
-        (unsigned long long)impl->dispatches,
+        (unsigned long long)read(impl->smc_exits), (unsigned long long)read(impl->budget_exits),
+        (unsigned long long)read(impl->dispatches),
         (unsigned long long)g_mem_fast_reads, (unsigned long long)g_mem_fast_writes,
         (unsigned long long)g_mem_slow_unmapped, (unsigned long long)g_mem_slow_perms,
         (unsigned long long)g_mem_slow_cross_page, (unsigned long long)g_mem_slow_code_page,
         (unsigned long long)g_mem_slow_other,
-        (unsigned long long)impl->tx_wasm, (unsigned long long)impl->host_miss,
+        (unsigned long long)read(impl->tx_wasm), (unsigned long long)read(impl->host_miss),
         unsigned(impl->region_options.promote_flags), unsigned(impl->region_options.promote_accounting),
-        (unsigned long long)impl->mutex_fast_take, (unsigned long long)impl->mutex_fast_release,
-        (unsigned long long)impl->mutex_fast_fallback,
-        (unsigned long long)impl->host_entries, (unsigned long long)impl->post_hle_entries,
-        (unsigned long long)impl->version_syncs, (unsigned long long)impl->version_bumps,
-        (unsigned long long)impl->entry_scanned, (unsigned long long)impl->entry_evicted,
-        (unsigned long long)impl->select_checks, (unsigned long long)impl->select_stale,
+        (unsigned long long)read(impl->mutex_fast_take), (unsigned long long)read(impl->mutex_fast_release),
+        (unsigned long long)read(impl->mutex_fast_fallback),
+        (unsigned long long)read(impl->host_entries), (unsigned long long)read(impl->post_hle_entries),
+        (unsigned long long)read(impl->version_syncs), (unsigned long long)read(impl->version_bumps),
+        (unsigned long long)read(impl->entry_scanned), (unsigned long long)read(impl->entry_evicted),
+        (unsigned long long)read(impl->select_checks), (unsigned long long)read(impl->select_stale),
         (unsigned long long)impl->capacity_evictions, double(impl->revalidate_ms),
         region_cache_limit(),
         g_aot_loaded ? (g_aot_disabled ? -1 : 1) : 0,
-        (unsigned long long)impl->aot_calls, (unsigned long long)impl->aot_entry_misses,
+        (unsigned long long)read(impl->aot_calls), (unsigned long long)read(impl->aot_entry_misses),
         (unsigned long long)g_aot_invalidated,
         (unsigned long long)g_aot_retired_pages);
     return buffer;
 }
 
 WasmJitCPU::PumpCounters WasmJitCPU::pump_counters() const {
+    const auto read = impl->counter_reader();
     PumpCounters out{};
-    out.host_entries = impl->host_entries;
-    out.post_hle_entries = impl->post_hle_entries;
-    out.version_syncs = impl->version_syncs;
-    out.version_bumps = impl->version_bumps;
-    out.entry_scanned = impl->entry_scanned;
-    out.entry_evicted = impl->entry_evicted;
-    out.select_checks = impl->select_checks;
-    out.select_stale = impl->select_stale;
+    out.host_entries = read(impl->host_entries);
+    out.post_hle_entries = read(impl->post_hle_entries);
+    out.version_syncs = read(impl->version_syncs);
+    out.version_bumps = read(impl->version_bumps);
+    out.entry_scanned = read(impl->entry_scanned);
+    out.entry_evicted = read(impl->entry_evicted);
+    out.select_checks = read(impl->select_checks);
+    out.select_stale = read(impl->select_stale);
     out.capacity_evictions = impl->capacity_evictions;
-    out.js_calls = impl->js_calls;
-    out.host_miss = impl->host_miss;
-    out.tx_wasm = impl->tx_wasm;
+    out.js_calls = read(impl->js_calls);
+    out.host_miss = read(impl->host_miss);
+    out.tx_wasm = read(impl->tx_wasm);
     return out;
 }

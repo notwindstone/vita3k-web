@@ -976,6 +976,22 @@ static int run_app_impl() {
         preload_imported_sysmodules(*env);
         const auto &module = env->kernel.loaded_modules.at(eboot_uid)->info;
         std::printf("[vita3k-web] Vita module: %.28s entry=%08x\n", module.module_name, module.start_entry.address());
+        // The image must describe the exact bytes that will execute.
+        fs::path patch_dir = env->vita_fs_path / "patch";
+        if (!fs::is_directory(patch_dir)) {
+            if (const char *fallback = std::getenv("VITA3K_PATCH_DIR"))
+                patch_dir = fallback;
+        }
+        if (fs::is_directory(patch_dir)) {
+            const Patches patches = get_patches(patch_dir, env->io.title_id, "app0:eboot.bin");
+            std::vector<PatchSegment> segments;
+            for (const auto &segment : module.segments)
+                segments.push_back({ segment.vaddr.address(), static_cast<uint32_t>(segment.memsz) });
+            const auto written = apply_patches(env->mem, patches, segments);
+            for (const auto &range : written)
+                env->kernel.invalidate_jit_cache(range.address, range.size);
+            std::printf("[vita3k-web] patches for %s: %zu applied\n", env->io.title_id.c_str(), written.size());
+        }
 #ifdef VITA3K_USE_WASM_JIT
         if (const char *aot_out = std::getenv("VITA3K_AOT_BUILD"))
             return build_aot_image(*env, page, aot_out);
@@ -991,23 +1007,6 @@ static int run_app_impl() {
                 build_aot_at_load(*env, page);
         }
 #endif
-        // Title patches, desktop Vita3K's patch directory format, staged at
-        // <vita fs>/patch. Applied after the AOT image was checked against the
-        // unpatched code; the AOT functions covering patched bytes retire.
-        if (fs::path patch_dir = env->vita_fs_path / "patch"; fs::is_directory(patch_dir)) {
-            const Patches patches = get_patches(patch_dir, env->io.title_id, "app0:eboot.bin");
-            std::vector<PatchSegment> segments;
-            for (const auto &segment : module.segments)
-                segments.push_back({ segment.vaddr.address(), static_cast<uint32_t>(segment.memsz) });
-            const auto written = apply_patches(env->mem, patches, segments);
-            for (const auto &range : written) {
-#ifdef VITA3K_USE_WASM_JIT
-                WasmJitCPU::retire_aot(range.address, range.size);
-#endif
-                env->kernel.invalidate_jit_cache(range.address, range.size);
-            }
-            std::printf("[vita3k-web] patches for %s: %zu applied\n", env->io.title_id.c_str(), written.size());
-        }
         if (!module.start_entry) return -5;
         SceInt32 priority = SCE_KERNEL_DEFAULT_PRIORITY_USER;
         SceInt32 stack_size = SCE_KERNEL_STACK_SIZE_USER_MAIN;

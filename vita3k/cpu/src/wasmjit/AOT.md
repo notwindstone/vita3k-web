@@ -10,9 +10,12 @@ anything the module does not cover.
 
 ## Build and use
 
-The builder runs inside the normal app launch path, after the preload chain and
-`app0:eboot.bin` are loaded, so module addresses are exactly the ones the
-runtime will see:
+After loading the preload chain and `app0:eboot.bin`, the runtime applies the
+title patches before building or verifying an image. The staged `patch`
+directory takes precedence. For an offline build with no staged directory,
+set `VITA3K_PATCH_DIR=browser/patches` to match the browser defaults. A change
+to the patched text invalidates its range hash and the player rebuilds the
+cached image.
 
 ```sh
 VITA3K_NULL_GPU=1 VITA3K_AOT_BUILD=limbo.aot.wasm [VITA3K_AOT_SEEDS=seeds.txt] \
@@ -33,13 +36,16 @@ VITA3K_NULL_GPU=1 VITA3K_AOT_BUILD=limbo.aot.wasm [VITA3K_AOT_SEEDS=seeds.txt] \
 * Discovery beyond the roots, so a title needs no seeds:
   * Calls and returns are followed; call targets become roots.
   * Switches: a block ending in Thumb `TBB`/`TBH [pc, Rm]` adds its cases as
-    members. The table length comes from the `CMP Rm, #imm` before it or,
-    without one in reach, from the table itself (it ends where its first case
-    begins). Cases that fall inside the table are refused.
+    members. The builder validates every target before adding any cases. A
+    bound requires `CMP Rm, #imm` followed immediately by `BHI`, `BGT` or
+    `BCS` and then the switch, with no intervening instructions. Without a
+    valid bound, the nearest case ends the scan. Only trailing zero padding
+    for halfword or word alignment is accepted.
   * Gap sweep: after discovery, an uncovered spot that starts with a push of
     LR right after a function-ending instruction (return, unconditional
-    branch, padding) becomes a root, until a pass adds none. ARM prologues
-    count only in ranges that already have ARM functions.
+    branch, padding) becomes a candidate. The builder follows confirmed calls
+    before taking another candidate, skipping decoded table spans. ARM
+    prologues count only in ranges that already have ARM functions.
   * System modules loaded later: `run_app` preloads, right after the fixed
     preload chain and before the image is built or loaded, the auto-LLE
     sysmodules whose libraries the loaded modules import
@@ -62,17 +68,14 @@ against the build-time hash and refuses the module on any mismatch.
 
 ## Module ABI
 
-Metadata version 9 adds the direct Wasm import `env.lwmutex_fast` to threaded
-images. Its signature is `(host, i32, i32, i32) -> i32`. The table pointer in
-`JitState` selects acceleration at run time, so one threaded image serves both
-settings. Every recognized hot stub depends on all 12 bytes, including its
-return word and NID. Rebuild v8 images before loading them.
-
-The runtime uses `JitState::dirty_pages_base` and batches four NEON
-reciprocal or reciprocal-square-root lanes per `env.fp64` call. Inline stores
-mark a byte per touched page with `i32.atomic.store8` in threaded images or
-`i32.store8` in unshared images. The host drains the map at epoch boundaries
-as described in [REGION_ABI.md](REGION_ABI.md).
+Metadata version 10 requires rebuilding v9 images, even at the same memory
+width. This keeps cached code in sync with the transfer and store lowering.
+Threaded images import `env.lwmutex_fast` with signature
+`(host, i32, i32, i32) -> i32`. The table pointer in `JitState` selects
+acceleration at run time, so one threaded image serves both settings.
+Recognized hot stubs depend on all 12 bytes, including the return word and NID.
+Each `env.fp64` call for NEON reciprocal or reciprocal-square-root estimates
+handles four lanes.
 
 Imports: `env.memory` (the building runtime's linear memory: Memory64 from the
 web64 build, 32-bit from web32; the metadata records the width and
@@ -80,7 +83,7 @@ web64 build, 32-bit from web32; the metadata records the width and
 `env.mem_write`, `env.fp64`, the threaded helper above when sharing memory,
 and the immutable global `env.aot_lut` (host pointer to the lookup table).
 Defined function indices start at the function import count. In order these
-are `entry`, the region fault helper, `lookup`, `transfer` and one region-shaped
+are `entry`, the region fault helper, `transfer` and one region-shaped
 `run(state, budget)` per AOT function in table order.
 
 * Lookup table: one u32 per halfword of each code range;
@@ -90,9 +93,19 @@ are `entry`, the region fault helper, `lookup`, `transfer` and one region-shaped
   when `remaining <= 0` (signed), `Miss` when no function owns `pc`,
   `EntryMiss` when the live CPSR/FPSCR mode does not match the entry; otherwise
   stores the block index in `JitState.aot_entry` and tail-calls the owner.
+  Both the host and `transfer` probe the largest range first. The metadata
+  and lookup table remain in address order. The table is published before
+  execution and retirement only clears entries.
 * A function's `Miss` exit tail-calls `transfer` with its unspent budget, so
   guest-to-guest control flow never returns to the host. SVC, faults, budget
   exhaustion and uncovered targets return to the host exactly like regions.
+
+The host normally enters AOT without a lookup. On a miss it checks the Thumb
+return sentinel, synchronizes the lazy cache with outstanding code writes,
+and dispatches the uncovered PC lazily. A zero budget still gives the return
+sentinel priority. Threaded CPUs publish their hot diagnostic counters on the
+first and every 256th automatic entry, on nonzero returns, on explicit slices
+and steps, and when releasing caches or destroying the CPU.
 
 ## Emission policy (deliberate differences from lazy regions)
 
@@ -109,6 +122,11 @@ are `entry`, the region fault helper, `lookup`, `transfer` and one region-shaped
   unloading a module does, also retires its whole pages, so data later placed
   there stores without SMC checks (Persona 4 Golden unloads `libscemp4` after
   the movies). `VITA3K_AOT_CHECKED_MEMORY=1` keeps the probes for diagnosis.
+* Functions load only the memory bases their member blocks use. Direct stores
+  with the same base and a combined span of at most 4096 bytes can share
+  dirty-page marks within a block. The last store marks both ends before
+  any barrier, helper or possible exit. Single stores retain a page-crossing
+  test for widths above one byte. See [REGION_ABI.md](REGION_ABI.md).
 * `fast_fp`: FP add/sub/mul/div/sqrt lower to native Wasm arithmetic without
   cumulative FPSCR flags; NaN payloads and NEON denormal flushing may differ.
   NEON float-to-integer VCVT with truncation and zero fractional bits uses

@@ -51,7 +51,7 @@ target_link_options(vita3k_web_runtime_tests PRIVATE ${VITA3K_WEB_GROWTH_LINK_OP
 add_executable(vita3k_web_patch_tests "${VITA_ROOT}/patch/tests/patch_tests.cpp")
 target_link_libraries(vita3k_web_patch_tests PRIVATE vita3k_web_runtime_core)
 # Reads the shipped browser/patches directory from the host file system.
-target_link_options(vita3k_web_patch_tests PRIVATE ${VITA3K_WEB_GROWTH_LINK_OPTION} -sNODERAWFS=1)
+target_link_options(vita3k_web_patch_tests PRIVATE ${VITA3K_WEB_GROWTH_LINK_OPTION} -sSTACK_SIZE=1048576 -sNODERAWFS=1)
 add_executable(vita3k_web_loader_tests "${CMAKE_CURRENT_LIST_DIR}/tests/vita_loader_runtime_tests.cpp")
 target_link_libraries(vita3k_web_loader_tests PRIVATE vita3k_web_runtime_core)
 # This executable is a Node-only file-input test; browser entrypoints do not use

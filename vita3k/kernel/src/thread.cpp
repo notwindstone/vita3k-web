@@ -337,7 +337,8 @@ void ThreadState::run_loop(bool cooperative) {
             }
 
             // handle pending abort (exception handler from page fault)
-            if (cpu->abort_pending.exchange(false))
+            if (cpu->abort_pending.load(std::memory_order_relaxed)
+                && cpu->abort_pending.exchange(false, std::memory_order_acq_rel))
                 dispatch_abort(*cpu);
 
             breakpoint = hit_breakpoint(*cpu);
@@ -388,7 +389,8 @@ bool ThreadState::run_host_active_loop() {
             kernel.call_import(*cpu, nid, id);
             clear_exclusive(*cpu);
         }
-        if (cpu->abort_pending.exchange(false))
+        if (cpu->abort_pending.load(std::memory_order_relaxed)
+            && cpu->abort_pending.exchange(false, std::memory_order_acq_rel))
             dispatch_abort(*cpu);
         if (do_step || requested(suspend_requested) || hit_breakpoint(*cpu)) {
             clear_request(suspend_requested);

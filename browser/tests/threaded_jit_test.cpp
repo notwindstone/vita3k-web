@@ -106,7 +106,7 @@ DECL_EXPORT(int, sceGxmBeginCommandList, SceGxmContext *);
 DECL_EXPORT(int, sceGxmEndCommandList, SceGxmContext *, SceGxmCommandList *);
 DECL_EXPORT(int, sceGxmDestroyDeferredContext, SceGxmContext *);
 
-// Only one AOT image can be installed per runtime. Include both fixtures
+// Only one AOT image can be installed per runtime. Include all fixtures
 // and hand the same image to every Worker that executes the mutex loops.
 static void setter_intrinsics(EmuEnvState &env, WasmJitCPU::AotBuildSpec &spec, std::vector<uint8_t> &image) {
     REQUIRE(browser::gxm_initialize(env) == 0);
@@ -232,7 +232,7 @@ static void setter_intrinsics(EmuEnvState &env, WasmJitCPU::AotBuildSpec &spec, 
             REQUIRE(WasmJitCPU::build_aot(mem, spec, image, report));
             supply_aot(image.data(), image.size());
             // Both the patched module and the generated ARM code must
-            // participate in v9 verification, even for an otherwise valid image.
+            // participate in code verification, even for an otherwise valid image.
             for (const auto address : {code, page.base}) {
                 uint32_t saved;
                 constexpr uint32_t svc = 0xef000000;
@@ -338,7 +338,68 @@ static void setter_intrinsics(EmuEnvState &env, WasmJitCPU::AotBuildSpec &spec, 
     std::puts("23 GXM setters: HLE, interpreter, lazy JIT, AOT and deferred depth flush passed");
 }
 
-static void mutex_loops(EmuEnvState &env, Address code, Address data) {
+static void concurrent_write_epochs(MemState &mem, Address code, bool aot);
+
+static void aot_worker_exits(MemState &mem, Address entry, Address target, Address spin, Address signal) {
+    auto cpu = make_cpu(1, 0, mem);
+    auto &jit = static_cast<WasmJitCPU &>(*cpu->cpu);
+    jit.set_reg(4, target);
+    jit.set_pc(entry);
+    REQUIRE(jit.run() == 0 && cpu->svc_called && jit.get_reg(0) == 1);
+    REQUIRE(jit.regions_formed() == 0);
+    const auto hits = jit.cache_hits();
+    std::thread rewrite([&] {
+        constexpr uint32_t mov = 0xe3a00002;
+        REQUIRE(mem_write(mem, target, &mov, sizeof(mov)));
+        WasmJitCPU::retire_aot(target, sizeof(mov));
+    });
+    rewrite.join();
+    jit.set_pc(entry);
+    REQUIRE(jit.run() == 0 && cpu->svc_called && jit.get_reg(0) == 2);
+    REQUIRE(jit.regions_formed() > 0);
+
+    const auto ordinary = jit.pump_counters();
+    REQUIRE(ordinary.host_entries == 2 && ordinary.version_syncs == 1);
+    REQUIRE(jit.cache_hits() > hits);
+
+    // A covered slice between the foreign write and the next AOT miss
+    // must leave the lazy cache's observed code epoch alone.
+    std::thread patch([&] {
+        constexpr uint32_t mov = 0xe3a00003;
+        REQUIRE(mem_write(mem, target, &mov, sizeof(mov)));
+    });
+    patch.join();
+    jit.set_pc(spin);
+    jit.set_reg(4, signal);
+    REQUIRE(jit.run_slice(64) == WasmJitCPU::slice_yield);
+    const auto covered = jit.pump_counters();
+    REQUIRE(covered.version_syncs == 1 && covered.entry_evicted == 0);
+    jit.set_pc(entry);
+    jit.set_reg(4, target);
+    REQUIRE(jit.run_slice(64) == 0 && cpu->svc_called && jit.get_reg(0) == 3);
+    const auto resumed = jit.pump_counters();
+    REQUIRE(resumed.entry_evicted == 1 && resumed.select_stale == 0);
+
+    // A normal run yields even without an import. With a much larger
+    // explicit budget, stop must be observed between generated calls.
+    jit.set_pc(spin);
+    jit.set_reg(4, signal);
+    jit.set_reg(0, 1);
+    REQUIRE(jit.run() == 0 && !cpu->svc_called);
+    auto *flag = Ptr<uint32_t>(signal).get(mem);
+    __atomic_store_n(flag, 0u, __ATOMIC_RELEASE);
+    std::thread stopper([&] {
+        while (!__atomic_load_n(flag, __ATOMIC_ACQUIRE))
+            std::this_thread::yield();
+        jit.stop();
+    });
+    jit.set_pc(spin);
+    REQUIRE(jit.run_slice(1ull << 34) == 1);
+    stopper.join();
+    REQUIRE(!cpu->svc_called);
+}
+
+static void mutex_loops(EmuEnvState &env, Address code, Address data, Address stores) {
     auto &kernel = env.kernel;
     auto &mem = env.mem;
     kernel.mt_lwmutex_table = std::make_unique<vita3k::wasmjit::MtLwMutexTable>();
@@ -380,7 +441,22 @@ static void mutex_loops(EmuEnvState &env, Address code, Address data) {
             spec.code.push_back({code, release + 12 - code});
             for (auto pc : {code, take, release})
                 spec.function_roots.push_back(WasmJitCPU::aot_location(pc));
+            // Keep the spin loop outside the SVC's continuation so
+            // retiring the target leaves the stop probe in AOT.
+            const Address spin = code + 0xc0, entry = spin + 8, target = entry + 4;
+            constexpr uint32_t exits[]{
+                0xe5840000, 0xeafffffe, // str r0,[r4]; b .
+                0xe12fff14, // bx r4
+                0xe3a00001, 0xef000000, // mov r0,#1; svc
+            };
+            REQUIRE(mem_write(mem, spin, exits, sizeof(exits)));
+            spec.code.push_back({spin, sizeof(exits)});
+            spec.code.push_back({stores, 12});
+            for (auto pc : {entry, target, spin, stores})
+                spec.function_roots.push_back(WasmJitCPU::aot_location(pc));
             setter_intrinsics(env, spec, image);
+            concurrent_write_epochs(mem, stores, true);
+            aot_worker_exits(mem, entry, target, spin, data + 256);
         }
         const auto execute = [&](unsigned i, unsigned iterations, bool uncontended) {
             const auto tid = ids[i];
@@ -461,7 +537,7 @@ static void mutex_loops(EmuEnvState &env, Address code, Address data) {
         kernel.threads.erase(id);
 }
 
-static void concurrent_write_epochs(MemState &mem, Address code) {
+static void concurrent_write_epochs(MemState &mem, Address code, bool aot) {
     constexpr unsigned page_size = 4096, rounds = 128;
     constexpr unsigned chunk = MemState::pages_per_chunk * page_size;
     const auto storage = alloc(mem, 3 * chunk, "epoch stores");
@@ -475,10 +551,6 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
                         == (mem_written_epoch(mem, start, size) >= check));
     };
     const auto page = data / page_size;
-    guest_thread_fixture::Arm p(code);
-    p.store(0, 0); // str r0,[r4]
-    p.emit(0xef000000);
-    p.finish(mem);
     auto cpu = make_cpu(1, 0, mem);
     const auto store = [&](Address addr) {
         write_pc(*cpu, code);
@@ -511,7 +583,7 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
     std::thread adjacent([&] {
         for (unsigned i = 0; i < rounds; ++i) {
             boundary.arrive_and_wait();
-            mem_mark_written(mem, data + 2 * page_size, 1);
+            mem_mark_written(mem, data + 3 * page_size, 1);
             boundary.arrive_and_wait();
         }
     });
@@ -529,13 +601,14 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
         store(data);
         const auto previous = mem.write_epochs[page + 1];
         boundary.arrive_and_wait();
-        store(data + page_size);
+        store(data + 2 * page_size - 4);
         boundary.arrive_and_wait();
         REQUIRE(mem.write_epoch == epoch + 2);
         REQUIRE(!mem.dirty_pages[page] && mem.write_epochs[page] == epoch);
         REQUIRE(mem.write_epochs[page + 1] >= previous);
         REQUIRE(mem_written_epoch(mem, data + page_size, 4) >= epoch);
-        REQUIRE(mem_written_epoch(mem, data + 2 * page_size, 1) >= epoch);
+        REQUIRE(mem_written_epoch(mem, data + 2 * page_size, 4) >= epoch);
+        REQUIRE(mem_written_epoch(mem, data + 3 * page_size, 1) >= epoch);
         compare(epoch);
         epoch += 2;
         store(data);
@@ -570,6 +643,7 @@ static void concurrent_write_epochs(MemState &mem, Address code) {
     compare(2);
     REQUIRE(!mem_written_since(mem, data, 1, UINT32_MAX));
     REQUIRE(mem_written_since(mem, data, 3 * page_size, UINT32_MAX));
+    REQUIRE((static_cast<WasmJitCPU &>(*cpu->cpu).regions_formed() == 0) == aot);
     free(mem, storage);
     std::puts("Guest stores before, during and after competing epoch drains passed");
 }
@@ -1012,7 +1086,13 @@ int main() {
     REQUIRE(*Ptr<uint32_t>(data).get(env->mem) == count * iterations);
     std::puts("4 guest LDREX/STREX loops: exact 400000 increments");
 
-    concurrent_write_epochs(env->mem, code + 0x100);
+    const Address stores = code + 0x100;
+    guest_thread_fixture::Arm pair(stores);
+    pair.store(0, 0);
+    pair.store(1, 4);
+    pair.emit(0xef000000);
+    pair.finish(env->mem);
+    concurrent_write_epochs(env->mem, stores, false);
 
     const auto entry = code + 0x200, callback = code + 0x300, stub = code + 0x400;
     guest_thread_fixture::Arm module(entry);
@@ -1027,9 +1107,35 @@ int main() {
     cb.finish(env->mem);
     const uint32_t import[] = {0xef000000, 0xe1a0f00e, 0x12345678};
     REQUIRE(mem_write(env->mem, stub, import, sizeof(import)));
+    const Address frames = code + 0x800, display_stub = frames + 32, exit_stub = frames + 48;
+    constexpr uint32_t display_nid = 0x1234567a, exit_nid = 0x1234567b;
+    const uint32_t display_import[]{0xef000000, 0xe1a0f00e, display_nid};
+    const uint32_t exit_import[]{0xef000000, 0xe1a0f00e, exit_nid};
+    REQUIRE(mem_write(env->mem, display_stub, display_import, sizeof(display_import)));
+    REQUIRE(mem_write(env->mem, exit_stub, exit_import, sizeof(exit_import)));
+    guest_thread_fixture::Arm present(frames);
+    present.emit(0xe92d4010); // push {r4,lr}
+    present.call(display_stub);
+    present.call(display_stub);
+    present.call(exit_stub);
+    present.emit(0xe8bd8010); // pop {r4,pc}
+    present.finish(env->mem);
+    unsigned boundaries = 0;
     DisplayProbe probe;
     unsigned callbacks = 0;
     REQUIRE(env->kernel.init(env->mem, [&](CPUState &cpu, uint32_t nid, SceUID tid) {
+        if (nid == display_nid || nid == exit_nid) {
+            REQUIRE(nid == (boundaries < 2 ? display_nid : exit_nid));
+            // PUSH, BL, SVC, then MOV PC,LR + BL + SVC per subsequent import.
+            const uint64_t expected = 3 * ++boundaries;
+            const auto &jit = static_cast<WasmJitCPU &>(*cpu.cpu);
+            REQUIRE(jit.instructions_executed() == expected);
+            std::thread observer([&] { REQUIRE(jit.instructions_executed() == expected); });
+            observer.join();
+            REQUIRE(jit.get_profile().find("svc_exits=" + std::to_string(boundaries) + " ") != std::string::npos);
+            write_reg(cpu, 0, 0);
+            return;
+        }
         if (nid == 0x12345679) {
             if (probe.hold) {
                 probe.hold = false;
@@ -1053,6 +1159,11 @@ int main() {
     for (unsigned reuse = 0; reuse < 8; ++reuse) {
         auto thread = env->kernel.create_thread(env->mem, "module start", Ptr<const void>(entry));
         REQUIRE(thread);
+        if (reuse == 0) {
+            REQUIRE(thread->run_guest_function(frames) == 0);
+            REQUIRE(boundaries == 3);
+            REQUIRE(static_cast<WasmJitCPU &>(*thread->cpu->cpu).instructions_executed() == 11);
+        }
         REQUIRE(thread->run_guest_function(entry) == 43);
         REQUIRE(thread->run_guest_function(entry) == 43);
         // Make the host wait for wait_for to release the lock before it can erase the thread.
@@ -1068,7 +1179,7 @@ int main() {
     busy_scene_release(*env, data);
     display_callbacks(*env, probe, code + 0x480, data);
     getter_intrinsics(*env, code + 0x500, data);
-    mutex_loops(*env, code + 0x600, data);
+    mutex_loops(*env, code + 0x600, data, stores);
     delayed_present(*env);
     scene_uploads(*env);
     for (bool reject : {false, true})
