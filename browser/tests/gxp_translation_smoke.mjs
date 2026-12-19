@@ -39,10 +39,12 @@ try {
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}),
   });
   const page = await browser.newPage();
+  const pageErrors = [];
+  page.on('pageerror', error => pageErrors.push(error));
   page.on('console', m => console.log('browser:', m.text()));
   await page.goto(`http://127.0.0.1:${server.address().port}/`);
   const result = await page.evaluate(async () => {
-    const { createGXPShaderAdapter } = await import('/browser/web/gxp_shader_adapter.js');
+    const { createGXPShaderAdapter } = await import('/dist/gxp_shader_adapter.js');
     const options = {
       compilerURL: '/dist/shaders/gxp_compiler.mjs',
       nagaURL: '/dist/shaders/naga.wasm',
@@ -54,15 +56,20 @@ try {
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
     });
+    const legacy = indexedDB.open('vita3k-gxp', 1);
+    const legacyKey = ['v1', new ArrayBuffer(32), '', 0];
+    legacy.onupgradeneeded = () => legacy.result.createObjectStore('shaders').put({ wgsl: 'legacy' }, legacyKey);
+    (await request(legacy)).close();
     const adapter = await createGXPShaderAdapter(options);
     const db = await request(indexedDB.open('vita3k-gxp'));
     const store = () => db.transaction('shaders', 'readwrite').objectStore('shaders');
+    check(db.version === 2 && (await request(store().get(legacyKey)))?.wgsl === 'legacy', 'v1 shader survived upgrade');
     for (const omit of ['_gxp_output_blend_state', '_gxp_compile_snapshot']) {
       let error;
       try { await createGXPShaderAdapter({ ...options, compilerURL: options.compilerURL + '?omit=' + omit }); }
       catch (e) { error = e; }
       check(error?.message?.includes(`Incompatible GXP compiler: missing ${omit}`), `missing ${omit} should reject initialization, got ${error}`);
-      check(await request(store().count()) === 0, 'incompatible compiler populated the shader cache');
+      check(await request(store().count()) === 1, 'incompatible compiler populated the shader cache');
     }
     const shaders = {};
     const gpu = await navigator.gpu.requestAdapter();
@@ -70,6 +77,15 @@ try {
     const errors = []; device.addEventListener('uncapturederror', e => errors.push(e.error.message));
     for (const name of ['color_v', 'color_f', 'texture_v', 'texture_f', 'texture_tint_f', 'clear_v', 'clear_f']) {
       const bytes = new Uint8Array(await (await fetch(`/tools/native-tool/src/shaders/${name}.gxp`)).arrayBuffer());
+      if (name === 'color_v') {
+        const compile = WebAssembly.compile, failure = new Error('Naga compile rejected');
+        WebAssembly.compile = () => Promise.reject(failure);
+        let caught;
+        try { await adapter.translate(bytes); }
+        catch (error) { caught = error; }
+        finally { WebAssembly.compile = compile; }
+        check(caught === failure, 'lazy compile preserves the original error');
+      }
       const translated = await adapter.translate(bytes);
       check(new DataView(translated.spirv.buffer).getUint32(0,true) === 0x07230203, `${name} real SPIR-V`);
       const module = device.createShaderModule({ code: translated.wgsl });
@@ -192,4 +208,86 @@ try {
     return { checks, browserTranslation: true, texturedPixels: true, guestExecution: false, shaders: Object.keys(shaders) };
   });
   assert.ok(result.checks >= 245); console.log(JSON.stringify(result));
+  // Reload the whole JS realm and GPU device. Only IndexedDB survives.
+  for (const warm of [false, true]) {
+    await page.reload();
+    const boot = await page.evaluate(async warm => {
+      const scene = await import('/dist/gxm_scene.js');
+      let sync = 0, draws = 0, modules = 0, naga = 0;
+      const ready = Promise.withResolvers();
+      const proto = GPUDevice.prototype;
+      const create = proto.createRenderPipeline, asyncCreate = proto.createRenderPipelineAsync;
+      const shader = proto.createShaderModule, compile = WebAssembly.compile;
+      proto.createRenderPipeline = function(d) { ++sync; return create.call(this, d); };
+      proto.createShaderModule = function(d) {
+        if (d.code.includes('main_vs') || d.code.includes('main_fs')) ++modules;
+        return shader.call(this, d);
+      };
+      proto.createRenderPipelineAsync = function(d) {
+        const result = asyncCreate.call(this, d);
+        if (d.vertex.entryPoint === 'main_vs') {
+          ++draws;
+          result.then(ready.resolve, ready.reject);
+        }
+        return result;
+      };
+      const nagaLength = (await (await fetch('/dist/shaders/naga.wasm')).arrayBuffer()).byteLength;
+      WebAssembly.compile = function(bytes, ...args) {
+        if (bytes.byteLength === nagaLength) ++naga;
+        return compile(bytes, ...args);
+      };
+      await scene.init({ titleId: 'CACHE0001', submissionProtocol: 2,
+        compilerURL: '/dist/shaders/gxp_compiler.mjs', nagaURL: '/dist/shaders/naga.wasm',
+        wasiShimURL: '/dist/shaders/wasi/index.js' });
+      if (warm) await Promise.race([ready.promise, new Promise((_, reject) =>
+        setTimeout(() => reject(Error('no pipeline pre-warmed before registration')), 5000))]);
+      const vs = warm ? 75 : 1, fs = vs + 1;
+      for (const [id, name] of [[vs, 'texture_v'], [fs, 'texture_f']]) {
+        const bytes = await (await fetch(`/tools/native-tool/src/shaders/${name}.gxp`)).arrayBuffer();
+        await scene.registerProgram(id, new Uint8Array(bytes), id === fs);
+      }
+      const words = new Uint32Array([0x32535847, 3, 5, 1, 1, 1, 0, 4,
+        1, 4096, 0, 1, 1, 0, 0, 0, 0, 0x3f800000, 0, 0, 0, 0, 1, 1,
+        2, vs, fs, 0, 0, 15, ...Array(19).fill(0), 0,
+        1, 24, 16, 72, 2, 0, 0, 0, 9, 4, 1, 0, 16, 9, 2,
+        2, 3, 0, 0, 0, 0x3f800000, 0x3f800000, 0, 0, 1, 1,
+        256, 512, 768, 64, 1024, 16, 1, 0, 5, 0, 0, 0, 2, 2, 0, 4]);
+      const data = new Uint8Array(1040);
+      new Uint16Array(data.buffer).set([0, 1, 2]);
+      new Float32Array(data.buffer, 16).set([-1,-1,0,1,.5,.5, 3,-1,0,1,.5,.5, -1,3,0,1,.5,.5]);
+      new Float32Array(data.buffer, 256).set([1,1,1,1, 1,1,1,0, 1,0,0,0]);
+      new Float32Array(data.buffer, 768).set([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+      const pending = scene.prepareScenePipelines(words);
+      if (pending) await pending;
+      if (!scene.trySubmitScene(words, data, Uint8Array.of(23, 45, 67, 89), true)) throw Error('unexpected backpressure');
+      let pixel;
+      await scene.readTarget(4096, 1, 1, 4, bytes => { pixel = [...bytes.slice(0, 4)]; });
+      await scene.terminate();
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('vita3k-gxp');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const recipes = await new Promise((resolve, reject) => {
+        const request = db.transaction('pipelines').objectStore('pipelines').getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      db.close();
+      return { pixel, sync, draws, modules, naga, pending: !!pending, version: db.version, recipes };
+    }, warm);
+    assert.deepEqual(boot.pixel, [23,45,67,89]);
+    assert.deepEqual([boot.sync, boot.draws, boot.modules, boot.naga, boot.pending], [0, 1, 2, +!warm, !warm]);
+    assert.equal(boot.version, 2);
+    assert.equal(boot.recipes.length, 1);
+    const [recipe] = boot.recipes;
+    assert.equal(recipe.titleId, 'CACHE0001');
+    assert.match(recipe.vsHash, /^[a-f0-9]{64}$/);
+    assert.match(recipe.fsHash, /^[a-f0-9]{64}$/);
+    assert.equal(recipe.stateWords.length, 36);
+    assert.equal(recipe.targetFormat, 'rgba8unorm');
+    assert.equal(recipe.depthFormat, null);
+    console.log('PASS:', warm ? 'warm promotion' : 'cold async preflight', boot.pixel, 'sync pipelines', boot.sync);
+  }
+  assert.deepEqual(pageErrors, []);
 } finally { await browser?.close(); server.close(); }

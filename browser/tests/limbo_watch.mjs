@@ -18,6 +18,7 @@
 import { spawn } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { openDiagnostics } from './player_diagnostics.mjs';
 
 const out = resolve(process.env.LIMBO_WATCH_OUT || '.limbo_work/live');
 const deadlineMs = Number(process.env.LIMBO_DEADLINE_MS || 600000);
@@ -59,6 +60,7 @@ const page = await browser.newPage();
 const pageErrors = [];
 page.on('pageerror', (error) => pageErrors.push(String(error)));
 await page.goto(url);
+await openDiagnostics(page);
 
 const started = Date.now();
 let saved = 0, lastFrames = 0, firstFrameAt = null;

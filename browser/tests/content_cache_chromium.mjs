@@ -11,6 +11,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { openDiagnostics } from './player_diagnostics.mjs';
 
 // The server stages one title (and the firmware file every boot needs).
 const stage = join(tmpdir(), 'vita3k-cache-stage');
@@ -113,7 +114,7 @@ try {
   console.log('terminal status:', terminal,
     '| storage:', await page.evaluate(() => document.body.dataset.cacheVerdict));
   if (!/^exit /.test(terminal)) {
-    await new Promise((done) => setTimeout(done, 1500));
+    await openDiagnostics(page);
     console.log('notice:', await page.evaluate(() => document.querySelector('#player-notice').textContent));
     console.log('logtail:', await page.evaluate(() => document.querySelector('#log').textContent.slice(-800)));
   }

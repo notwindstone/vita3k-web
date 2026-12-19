@@ -2,8 +2,8 @@
 // GXM scene consumer (GXS2 stream, produced by browser/src/gxm_webgpu_bridge.cpp).
 //
 // Render targets stay on the GPU for their whole life, keyed by the guest color
-// surface (address, format, size). A scene is one synchronous call: every draw
-// is encoded synchronously into a frame batch. Guest memory
+// surface (address, format, size). Scene encoding stays synchronous after
+// pipeline preflight. Guest memory
 // receives rendered pixels only through opt-in surface sync (readTarget).
 // Textures over a render target's texels sample it (or a copy of the
 // rectangle they cover); others arrive as RGBA8 mip chains the producer
@@ -14,7 +14,8 @@
 //
 // The asynchronous calls suspend guest execution: init() at
 // sceGxmInitialize, registerProgram() when a draw first uses a shader program,
-// waitForCapacity() on a full GPU queue, and readTarget() when surface sync is on.
+// prepareScenePipelines() on a miss, waitForCapacity() on a full GPU queue,
+// and readTarget() when surface sync is on.
 import { createGXPShaderAdapter } from './gxp_shader_adapter.js';
 import { GpuQueue } from './gpu_queue.js';
 
@@ -40,7 +41,8 @@ const dynamicOffsets = new Uint32Array(4);
 const depthScratch = new Map(); // dimensions, format and usage -> reusable depth attachment
 const depthSurfaces = new Map(); // `${depth}:${stencil}` guest addresses -> kept depth/stencil texture
 let layouts;
-let canvas, canvasContext, canvasFormat, blitPipeline, blitSampler;
+let canvas, canvasContext, canvasFormat, blitSampler;
+const blitPipelines = new Map();
 let presentGeneration = 0;
 // Device generation: 'active' until device.lost resolves. After loss every
 // WebGPU call on this device fails, so the scene layer stops submitting and
@@ -66,14 +68,6 @@ const maxInFlight = (() => {
   }
 })();
 let throttleReportedAt = -Infinity;
-// Flight recorder: last 256 frame-lifecycle events. Submits continuing
-// while presents/completions stop is a queue/backend stall signature;
-// queue-error/lost entries identify failures that stop further submission.
-const flight = [];
-function record(ev, detail) {
-  flight.push({ t: Math.round(performance.now()), ev, detail: detail ?? '' });
-  if (flight.length > 256) flight.splice(0, flight.length - 256);
-}
 const stagingBuffers = [], transientTextures = []; // uploads and resources still referenced by this encoder
 const stats = { scenes: 0, draws: 0, pipelines: 0, textureUploads: 0, presents: 0, bindGroups: 0, submitMs: 0, uploadMs: 0, sceneBytes: 0, surfaceSyncs: 0, droppedScenes: 0, presentFailures: 0, stateSkips: 0, throttledScenes: 0, throttledPresents: 0, colorSnapshots: 0, drawParts: 0 };
 // Redundant state-change filter (reset per pass): every WebGPU call from a
@@ -126,7 +120,7 @@ function probeSharedUploads() {
   }
 }
 
-export async function init({ compilerURL, nagaURL, wasiShimURL, logger, onDeviceLost, submissionProtocol }) {
+export async function init({ compilerURL, nagaURL, wasiShimURL, logger, onDeviceLost, submissionProtocol, titleId }) {
   if (logger) log = logger;
   // A stale runtime supplies one payload and different timing pointers.
   if (submissionProtocol !== 2)
@@ -136,7 +130,7 @@ export async function init({ compilerURL, nagaURL, wasiShimURL, logger, onDevice
     // for cached GPU objects, even when the device and compiler survive.
     if (gpuQueue.failure) throw gpuQueue.failure;
     await terminate();
-    return;
+    return startSession(titleId);
   }
   if (!globalThis.navigator?.gpu)
     throw new Error(globalThis.isSecureContext
@@ -166,7 +160,7 @@ export async function init({ compilerURL, nagaURL, wasiShimURL, logger, onDevice
   // The bridge may pass this explicitly; otherwise fall back to the worker's
   // global hook (same pattern as vita3kGxmReady/vita3kWebOnGpuFrame).
   notifyDeviceLost = onDeviceLost ?? ((detail) => globalThis.vita3kWebOnGxmDevice?.(detail));
-  gpuQueue = new GpuQueue(device.queue, { maxInFlight, onEvent: record, onFailure: error => {
+  gpuQueue = new GpuQueue(device.queue, { maxInFlight, onFailure: error => {
     releaseBatch();
     for (const { buffer, copy, reject } of activeReadbacks) {
       reject(error);
@@ -190,7 +184,6 @@ export async function init({ compilerURL, nagaURL, wasiShimURL, logger, onDevice
     deviceState = 'lost';
     deviceLostInfo = { reason: lost?.reason ?? 'unknown', message: lost?.message ?? '' };
     gpuQueue.fail(new Error(`WebGPU device lost: ${deviceLostInfo.reason} ${deviceLostInfo.message}`));
-    record('lost', `${deviceLostInfo.reason} ${deviceLostInfo.message}`);
     log(`[gxm-device] lost reason=${deviceLostInfo.reason} message=${deviceLostInfo.message}`);
     try { notifyDeviceLost?.({ ...deviceLostInfo, adapter: deviceInfo }); } catch {}
   });
@@ -222,6 +215,8 @@ export async function init({ compilerURL, nagaURL, wasiShimURL, logger, onDevice
   layouts.dummyView = device.createTexture({ size: [1, 1], format: 'rgba8unorm',
     usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
   layouts.emptyGroup = device.createBindGroup({ layout: empty, entries: [] });
+  await prepareBlit('rgba8unorm');
+  startSession(titleId);
 }
 
 function textureLayout(stage, mask) {
@@ -257,21 +252,81 @@ function pipelineLayout(vertex, fragment) {
 
 // Translation of one GXP (vertex or fragment) into WGSL. `id` is the
 // producer's program id; the same GXP bytes always get the same id.
+const textureFormats = new Uint32Array(32).fill(0x0c000000); // RGBA8 after producer decode
+const prewarmedPrograms = new Map(), prewarmedPipelines = new Map();
+let titleId, sessionGen = 0, saveTimer = 0;
+let unsaved = new Map();
+const pendingScenes = new Set();
+
+function saveRecipes() {
+  clearTimeout(saveTimer);
+  saveTimer = 0;
+  if (!unsaved.size) return;
+  const recipes = unsaved;
+  unsaved = new Map();
+  return compiler.savePipelineRecipes(titleId, recipes);
+}
+
+function checkSession(gen) {
+  if (gen !== sessionGen) throw gpuQueue.failure ?? new Error('GXM session ended');
+}
+
+function programFor(hash, fragment, snapshot, gen, gxp, id = hash) {
+  const key = hash && `${hash}:${+fragment}:${+snapshot}`;
+  if (hash && prewarmedPrograms.has(key)) return prewarmedPrograms.get(key);
+  const source = gxp === undefined ? compiler.readCachedShader(hash, textureFormats, snapshot)
+    : compiler.translate(gxp, { textureFormats, requireSnapshot: snapshot, digestHex: hash });
+  const result = Promise.resolve(source).then(shader => {
+    checkSession(gen);
+    if (shader) return compileProgram(id, hash, fragment, shader);
+  }).then(program => {
+    checkSession(gen);
+    if (snapshot && program && !program.readsColor) throw new Error(`GXP ${id} missing snapshot variant`);
+    if (hash && program) prewarmedPrograms.set(key, program);
+    else prewarmedPrograms.delete(key);
+    return program;
+  }).catch(error => {
+    if (gen === sessionGen) prewarmedPrograms.delete(key);
+    throw error;
+  });
+  if (hash) prewarmedPrograms.set(key, result);
+  return result;
+}
+
+async function loadProgram(hash, fragment, gen, gxp, id) {
+  const load = async snapshot => {
+    const program = await programFor(hash, fragment, snapshot, gen, gxp, id);
+    checkSession(gen);
+    // A speculative read may have found an evicted shader while registration waited.
+    if (!program && gxp !== undefined) return programFor(hash, fragment, snapshot, gen, gxp, id);
+    return program;
+  };
+  const program = await load(false);
+  if (program?.loweredBlend && !program.snapshot) {
+    const snapshot = await load(true);
+    if (!snapshot) return;
+    program.snapshot = snapshot;
+  }
+  return program;
+}
+
 export async function registerProgram(id, gxp, fragment) {
   if (programs.has(id)) return;
   if (deviceState !== 'active') throw new Error('WebGPU device lost; restart the run');
-  const textureFormats = new Uint32Array(32).fill(0x0c000000); // RGBA8 after producer decode
-  const program = await compileProgram(id, gxp, fragment, textureFormats, false);
-  // Submission is synchronous and the same program can target multiple formats.
-  if (program.loweredBlend) {
-    program.snapshot = await compileProgram(id, gxp, fragment, textureFormats, true);
-    if (!program.snapshot.readsColor) throw new Error(`GXP ${id} missing snapshot variant`);
+  const gen = sessionGen;
+  let hash;
+  if (titleId) {
+    // The threaded producer owns a shared view. Hash and translate the same private bytes.
+    gxp = new Uint8Array(gxp);
+    hash = await compiler.shaderHash(gxp);
+    checkSession(gen);
   }
+  const program = await loadProgram(hash, fragment, gen, gxp, id);
+  checkSession(gen);
   programs.set(id, program);
 }
 
-async function compileProgram(id, gxp, fragment, textureFormats, requireSnapshot) {
-  const { wgsl, blendState = 0 } = await compiler.translate(gxp, { textureFormats, requireSnapshot });
+async function compileProgram(id, hash, fragment, { wgsl, blendState = 0 }) {
   // ?gxmTrace=N (gxm_webgpu_bridge.cpp): also print each translated program.
   if (traceShaders) log(`[gxm-trace] program ${id} ${fragment ? 'fragment' : 'vertex'} WGSL:\n${wgsl}`);
   // Translation failures are local to this program. Keep shader validation
@@ -279,11 +334,9 @@ async function compileProgram(id, gxp, fragment, textureFormats, requireSnapshot
   device.pushErrorScope('validation');
   let module;
   try { module = device.createShaderModule({ code: wgsl }); }
-  finally {
-    const validation = await device.popErrorScope();
-    if (validation) throw new Error(`GXP ${id} WGSL: ${validation.message}`);
-  }
-  const info = await module.getCompilationInfo();
+  catch (error) { await device.popErrorScope(); throw error; }
+  const [validation, info] = await Promise.all([device.popErrorScope(), module.getCompilationInfo()]);
+  if (validation) throw new Error(`GXP ${id} WGSL: ${validation.message}`);
   const errors = info.messages.filter(message => message.type === 'error');
   if (errors.length) throw new Error(`GXP ${id} WGSL: ${errors.map(m => m.message).join('\n')}`);
   // A program that reads the current color gets a snapshot of the target
@@ -306,24 +359,28 @@ async function compileProgram(id, gxp, fragment, textureFormats, requireSnapshot
     },
   } : null;
   if (readsColor && loweredBlend) throw new Error(`GXP ${id} combines a color snapshot with hardware blending`);
-  return { module, fragment, readsColor, texMask, loweredBlend };
+  return { module, hash, fragment, readsColor, texMask, loweredBlend };
 }
 
-function fragmentFor(target, fs, colorFunc, alphaFunc) {
-  const program = programs.get(fs);
+function fragmentFor(format, program, colorFunc, alphaFunc) {
   // SOP quantizes both the snapshot and the result to eight bits. Even
   // rgb10a2unorm would retain different values between overlapping draws.
-  if (program?.loweredBlend && (colorFunc || alphaFunc || (program.loweredBlend.unormOnly && target.gpuFormat !== 'rgba8unorm')))
+  if (program?.loweredBlend && (colorFunc || alphaFunc || (program.loweredBlend.unormOnly && format !== 'rgba8unorm')))
     return program.snapshot;
   return program;
 }
 
-export function attachCanvas(offscreen) {
-  canvas = offscreen;
-  canvasContext = canvas.getContext('webgpu');
-  canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+export async function attachCanvas(offscreen) {
+  const context = offscreen.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  const gen = sessionGen;
   try {
-    canvasContext.configure({ device, format: canvasFormat, alphaMode: 'opaque' });
+    await prepareBlit(format);
+    checkSession(gen);
+    context.configure({ device, format, alphaMode: 'opaque' });
+    canvas = offscreen;
+    canvasContext = context;
+    canvasFormat = format;
   } catch (error) {
     log(`[gxm-device] canvas configure failed: ${error?.message ?? error}`);
     throw error;
@@ -364,7 +421,7 @@ function targetFor(encoder, address, format, width, height, scale, renderScale) 
   const texture = device.createTexture({ size: [gpuWidth, gpuHeight], format: gpuFormat,
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING
       | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
-  const target = { gen: nextGen++, address, width, height, scale, renderScale, gpuWidth, gpuHeight, guestFormat: format, gpuFormat, formatId: formatId(gpuFormat), texture,
+  const target = { gen: nextGen++, address, width, height, scale, renderScale, gpuWidth, gpuHeight, guestFormat: format, gpuFormat, texture,
     view: texture.createView(), resolvedDirty: true, fresh: true };
   if (previous) {
     transientTextures.push(previous.texture);
@@ -378,9 +435,7 @@ function targetFor(encoder, address, format, width, height, scale, renderScale) 
     if (previous.gpuWidth === gpuWidth && previous.gpuHeight === gpuHeight) {
       encoder.copyTextureToTexture({ texture: previous.texture }, { texture }, [gpuWidth, gpuHeight]);
     } else {
-      const pipeline = previous.scale > scale && previous.scale % scale === 0
-        ? downscalePipeline(gpuFormat, previous.scale / scale)
-        : rescalePipeline(gpuFormat, previous.scale, scale);
+      const { pipeline } = rescalePipeline(gpuFormat, previous.scale, scale);
       drawRescale(encoder, pipeline, previous.view, target.view);
     }
     target.fresh = false;
@@ -392,10 +447,13 @@ const depthFormats = new Map([
   [0x02444000, 'depth16unorm'], [0x00044000, 'depth32float'],
   [0x01266000, 'depth24plus-stencil8'], [0x00000000, 'depth24plus-stencil8'],
 ]);
+function depthFormatFor(format) {
+  return depthFormats.get(format >>> 0) ?? 'depth24plus-stencil8';
+}
 // Scratch depth survives only the splits of one pass. Guest surfaces are
 // kept by address so other color targets can load their contents later.
 function depthAttachmentFor(target, mode, format, depthAddress, stencilAddress, passSplits) {
-  const gpuFormat = depthFormats.get(format >>> 0) ?? 'depth24plus-stencil8';
+  const gpuFormat = depthFormatFor(format);
   if (mode === 1) {
     const usage = GPUTextureUsage.RENDER_ATTACHMENT
       | (transientDepthSupported && !passSplits ? GPUTextureUsage.TRANSIENT_ATTACHMENT : 0);
@@ -403,7 +461,7 @@ function depthAttachmentFor(target, mode, format, depthAddress, stencilAddress, 
     let scratch = depthScratch.get(key);
     if (!scratch) {
       const texture = device.createTexture({ size: [target.gpuWidth, target.gpuHeight], format: gpuFormat, usage });
-      scratch = { texture, view: texture.createView(), formatId: formatId(gpuFormat), format: gpuFormat };
+      scratch = { texture, view: texture.createView(), format: gpuFormat };
       depthScratch.set(key, scratch);
     }
     return scratch;
@@ -414,7 +472,7 @@ function depthAttachmentFor(target, mode, format, depthAddress, stencilAddress, 
     if (surface) transientTextures.push(surface.texture);
     const texture = device.createTexture({ size: [target.gpuWidth, target.gpuHeight], format: gpuFormat,
       usage: GPUTextureUsage.RENDER_ATTACHMENT });
-    surface = { texture, view: texture.createView(), formatId: formatId(gpuFormat), format: gpuFormat, width: target.gpuWidth, height: target.gpuHeight, fresh: true };
+    surface = { texture, view: texture.createView(), format: gpuFormat, width: target.gpuWidth, height: target.gpuHeight, fresh: true };
     depthSurfaces.set(key, surface);
   }
   return surface;
@@ -476,35 +534,132 @@ function sameWords(stored, words, length) {
   for (let i = 0; i < length; ++i) if (stored[i] !== words[i]) return false;
   return true;
 }
+function recipeKey({ schema, vsHash, fsHash, stateWords, targetFormat, depthFormat }) {
+  return JSON.stringify([schema, vsHash, fsHash, stateWords, targetFormat, depthFormat]);
+}
+
+function startSession(title) {
+  titleId = title;
+  const gen = sessionGen;
+  if (title) prewarm(gen).catch(error => {
+    if (gen !== sessionGen) return;
+    log(`[gxm-scene] pre-warm failed: ${error.message}`);
+  });
+}
+
+async function prewarm(gen) {
+  const recipes = await compiler.loadPipelineRecipes(titleId);
+  let index = 0;
+  async function run() {
+    while (gen === sessionGen && index < recipes.length) {
+      const recipe = recipes[index++];
+      const { schema, vsHash, fsHash, targetFormat, depthFormat, stateWords, recipeKey: key } = recipe;
+      if (schema !== 1 || prewarmedPipelines.has(key) || !Array.isArray(stateWords)
+          || stateWords.length + 4 > pipelineWords.length || key !== recipeKey(recipe)) continue;
+      try {
+        const [vertex, fs] = await Promise.all([loadProgram(vsHash, false, gen), loadProgram(fsHash, true, gen)]);
+        if (gen !== sessionGen || !vertex || !fs || prewarmedPipelines.has(key)) continue;
+        const w = Uint32Array.of(0, 0, ...stateWords);
+        const fragment = fragmentFor(targetFormat, fs, w[5], w[6]);
+        await startPipeline(key, pipelineDescriptor(w, targetFormat, depthFormat, vertex, fragment), gen);
+      } catch (error) {
+        if (gen === sessionGen) log(`[gxm-scene] pre-warm skipped: ${error.message}`);
+      }
+    }
+  }
+  const concurrency = 4;
+  await Promise.all(Array.from({ length: Math.min(concurrency, recipes.length) }, run));
+}
+
+function startPipeline(key, descriptor, gen, recipe) {
+  const entry = {};
+  entry.promise = device.createRenderPipelineAsync(descriptor).then(pipeline => {
+    checkSession(gen);
+    entry.pipeline = pipeline;
+    ++stats.pipelines;
+    if (recipe) {
+      unsaved.set(key, recipe);
+      if (!saveTimer) saveTimer = setTimeout(saveRecipes, 500);
+    }
+    return pipeline;
+  }, error => {
+    if (gen === sessionGen && key) prewarmedPipelines.delete(key);
+    throw error;
+  });
+  if (key) prewarmedPipelines.set(key, entry);
+  return entry.promise;
+}
+
 let lastPipelineEntry = null;
-function cachedPipeline(target, depth, fragment) {
-  pipelineWords[pipelineLength++] = target.formatId;
-  pipelineWords[pipelineLength++] = depth ? depth.formatId : 0;
+const resolvedPipelines = [];
+function cachedPipeline(targetFormat, depthFormat, prepare) {
+  pipelineWords[pipelineLength++] = formatId(targetFormat);
+  pipelineWords[pipelineLength++] = depthFormat ? formatId(depthFormat) : 0;
   if (lastPipelineEntry && sameWords(lastPipelineEntry.words, pipelineWords, pipelineLength))
-    return lastPipelineEntry.pipeline;
+    return lastPipelineEntry;
   const key = hashWords(pipelineWords, pipelineLength, 0x811c9dc5);
   let bucket = pipelines.get(key);
   if (bucket) {
     for (let i = 0; i < bucket.length; ++i)
-      if (sameWords(bucket[i].words, pipelineWords, pipelineLength)) {
-        lastPipelineEntry = bucket[i];
-        return lastPipelineEntry.pipeline;
-      }
+      if (sameWords(bucket[i].words, pipelineWords, pipelineLength))
+        return lastPipelineEntry = bucket[i];
   } else pipelines.set(key, bucket = []);
-  const pipeline = createPipeline(describePipeline(), target, depth, fragment);
-  lastPipelineEntry = { words: pipelineWords.slice(0, pipelineLength), pipeline };
-  bucket.push(lastPipelineEntry);
-  return pipeline;
+
+  const words = pipelineWords.slice(0, pipelineLength);
+  const vertex = programs.get(words[0]), fs = programs.get(words[1]);
+  const fragment = fragmentFor(targetFormat, fs, words[5], words[6]);
+  if (!vertex || !fragment) throw new Error(`draw with unregistered program ${words[0]}/${words[1]}`);
+  const entry = { words, vertex, fragment, pipeline: null, promise: null };
+  const recipe = vertex.hash && fs.hash ? { schema: 1, vsHash: vertex.hash, fsHash: fs.hash,
+    stateWords: Array.from(words.subarray(2, words.length - 2)), targetFormat, depthFormat } : null;
+  const stable = recipe && recipeKey(recipe);
+  const warm = stable && prewarmedPipelines.get(stable);
+  if (warm?.pipeline) entry.pipeline = warm.pipeline;
+  else if (prepare) {
+    const pending = warm?.promise ?? startPipeline(stable,
+      pipelineDescriptor(words, targetFormat, depthFormat, vertex, fragment), sessionGen, recipe);
+    entry.promise = pending.then(pipeline => {
+      entry.pipeline = pipeline;
+      entry.promise = null;
+    });
+  } else {
+    // Direct synchronous callers without a preflight.
+    entry.pipeline = device.createRenderPipeline(pipelineDescriptor(words, targetFormat, depthFormat, vertex, fragment));
+    ++stats.pipelines;
+  }
+  bucket.push(entry);
+  return lastPipelineEntry = entry;
 }
-function describePipeline() {
-  const w = pipelineWords;
+
+function readPipelineWords(words, cursor) {
+  pipelineLength = 0;
+  for (let i = 0; i < drawStateWords; ++i) pipelineWords[pipelineLength++] = words[cursor++];
+  ++cursor; // stencil reference
+  const streams = words[cursor++];
+  if (streams > streamOffsets.length) throw new Error('invalid GXM stream count');
+  pipelineWords[pipelineLength++] = streams;
+  for (let i = 0; i < streams; ++i, cursor += 3) pipelineWords[pipelineLength++] = words[cursor];
+  const attributes = words[cursor++];
+  if (pipelineLength + attributes * attributeWords + 4 > pipelineWords.length)
+    throw new Error('invalid GXM attribute count');
+  pipelineWords[pipelineLength++] = attributes;
+  for (let i = 0; i < attributes * attributeWords; ++i) pipelineWords[pipelineLength++] = words[cursor++];
+  pipelineWords[pipelineLength++] = words[cursor]; // index size
+  return cursor;
+}
+
+function describePipeline(w) {
   const d = { vs: w[0], fs: w[1], cull: w[2], topology: topologies[w[3]], blend: Array.from(w.subarray(4, 11)),
     fragmentDisabled: w[11] !== 0, depthFunc: w[12], depthWrite: w[13] !== 0,
     stencilFront: Array.from(w.subarray(14, 18)), stencilBack: Array.from(w.subarray(18, 22)),
     stencilReadMask: w[22], stencilWriteMask: w[23], streams: [], attributes: [] };
-  let i = 24;
-  for (let n = w[i++]; n > 0; --n) d.streams.push({ stride: w[i++] });
-  for (let n = w[i++]; n > 0; --n)
+  let i = drawStateWords;
+  const streams = w[i++];
+  if (i + streams >= w.length) throw new Error('invalid GXM stream count');
+  for (let n = 0; n < streams; ++n) d.streams.push({ stride: w[i++] });
+  const attributes = w[i++];
+  if (i + attributes * attributeWords >= w.length) throw new Error('invalid GXM attribute count');
+  for (let n = 0; n < attributes; ++n)
     d.attributes.push({ location: w[i++], stream: w[i++], offset: w[i++], format: w[i++], components: w[i++] });
   d.indexSize = w[i++];
   return d;
@@ -517,9 +672,8 @@ function blendComponent(func, src, dst) {
   return { operation, srcFactor: blendFactors[src], dstFactor: blendFactors[dst] };
 }
 
-function createPipeline(d, target, depth, fragment) {
-  const vertex = programs.get(d.vs);
-  if (!vertex || !fragment) throw new Error(`draw with unregistered program ${d.vs}/${d.fs}`);
+function pipelineDescriptor(words, targetFormat, depthFormat, vertex, fragment) {
+  const d = describePipeline(words);
   const buffers = d.streams.map(stream => ({ arrayStride: stream.stride, stepMode: 'vertex', attributes: [] }));
   for (const a of d.attributes) {
     const format = vertexFormats[a.format]?.[a.components];
@@ -536,24 +690,21 @@ function createPipeline(d, target, depth, fragment) {
   } : fragment.loweredBlend?.blend;
   const face = s => ({ compare: compareFuncs[s[0]], failOp: stencilOps[s[1]],
     depthFailOp: stencilOps[s[2]], passOp: stencilOps[s[3]] });
-  const hasStencil = depth && depth.format === 'depth24plus-stencil8';
-  if (traceShaders) log(`[gxm-trace] pipeline vs=${d.vs} fs=${d.fs} mask=${colorMask} fragmentDisabled=${d.fragmentDisabled} blend=${JSON.stringify(d.blend)} depth=${depth?.format} func=${d.depthFunc} write=${d.depthWrite} cull=${d.cull} topology=${d.topology} stencil=${JSON.stringify(d.stencil ?? null)}`);
-  const descriptor = {
+  const hasStencil = depthFormat === 'depth24plus-stencil8';
+  if (traceShaders) log(`[gxm-trace] pipeline vs=${d.vs} fs=${d.fs} mask=${colorMask} fragmentDisabled=${d.fragmentDisabled} blend=${JSON.stringify(d.blend)} depth=${depthFormat} func=${d.depthFunc} write=${d.depthWrite} cull=${d.cull} topology=${d.topology} stencil=${JSON.stringify(d.stencil ?? null)}`);
+  return {
     layout: pipelineLayout(vertex, fragment),
     vertex: { module: vertex.module, entryPoint: 'main_vs', buffers },
     fragment: { module: fragment.module, entryPoint: 'main_fs',
-      targets: [{ format: target.gpuFormat, writeMask: d.fragmentDisabled ? 0 : writeMask, ...(blend ? { blend } : {}) }] },
+      targets: [{ format: targetFormat, writeMask: d.fragmentDisabled ? 0 : writeMask, ...(blend ? { blend } : {}) }] },
     primitive: { topology: d.topology, cullMode: ['none', 'back', 'front'][d.cull] ?? 'none',
       ...(unclippedDepth ? { unclippedDepth: true } : {}),
       frontFace: 'ccw', ...(d.topology.endsWith('strip') ? { stripIndexFormat: d.indexSize === 2 ? 'uint16' : 'uint32' } : {}) },
-    ...(depth ? { depthStencil: { format: depth.format, depthWriteEnabled: d.depthWrite,
+    ...(depthFormat ? { depthStencil: { format: depthFormat, depthWriteEnabled: d.depthWrite,
       depthCompare: compareFuncs[d.depthFunc],
       ...(hasStencil ? { stencilFront: face(d.stencilFront), stencilBack: face(d.stencilBack),
         stencilReadMask: d.stencilReadMask, stencilWriteMask: d.stencilWriteMask } : {}) } } : {}),
   };
-  const pipeline = device.createRenderPipeline(descriptor);
-  ++stats.pipelines;
-  return pipeline;
 }
 
 function ensureSceneBuffer(slot, size) {
@@ -607,7 +758,7 @@ function ensureResolved(encoder, target) {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
     target.resolved = { gen: nextGen++, texture, view: texture.createView() };
   }
-  const pipeline = downscalePipeline(target.gpuFormat, target.scale / target.renderScale);
+  const { pipeline } = rescalePipeline(target.gpuFormat, target.scale, target.renderScale);
   target.resolveGroup = drawRescale(encoder, pipeline, target.view, target.resolved.view, target.resolveGroup);
   target.resolvedDirty = false;
 }
@@ -684,10 +835,38 @@ function textureGroupFor(stage, mask, words) {
   return group;
 }
 
+// These pipelines depend only on device formats and scale, so they can be
+// shared across sessions. A failed compile must not poison the next lookup.
+function compileHelper(cache, key, module, format, writeMask = 0xf) {
+  const descriptor = { layout: 'auto', vertex: { module, entryPoint: 'vs' },
+    fragment: { module, entryPoint: 'fs', targets: [{ format, writeMask }] },
+    primitive: { topology: 'triangle-list' } };
+  let compiled = null;
+  const entry = {
+    get pipeline() {
+      if (!compiled) {
+        compiled = device.createRenderPipeline(descriptor);
+        entry.promise = null;
+      }
+      return compiled;
+    },
+  };
+  entry.promise = device.createRenderPipelineAsync(descriptor).then(pipeline => {
+    compiled ??= pipeline;
+    entry.promise = null;
+  }, error => {
+    if (compiled) return;
+    cache.delete(key);
+    throw error;
+  });
+  cache.set(key, entry);
+  return entry;
+}
+
 // WRITE_TEXELS: the guest texels are uploaded at surface size and drawn
 // into the target at its scale (nearest), discarding texels the mask leaves
 // out. Transfers are rare; the per-write objects are released after submit.
-const texelWritePipelines = new Map(); // gpu format -> pipeline
+const texelWritePipelines = new Map();
 function texelWritePipeline(format) {
   let pipeline = texelWritePipelines.get(format);
   if (!pipeline) {
@@ -705,9 +884,7 @@ function texelWritePipeline(format) {
         if (rect.masked != 0u && textureLoad(mask, texel, 0).r < 0.5) { discard; }
         return textureLoad(texels, texel, 0);
       }` });
-    pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
-      fragment: { module, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-list' } });
-    texelWritePipelines.set(format, pipeline);
+    pipeline = compileHelper(texelWritePipelines, format, module, format);
   }
   return pipeline;
 }
@@ -729,7 +906,7 @@ function writeTexels(encoder, target, x, y, width, height, data, dataOffset, mas
   stagingBuffers.push(uniform);
   new Uint32Array(uniform.getMappedRange()).set([x, y, target.scale, masked ? 1 : 0]);
   uniform.unmap();
-  const pipeline = texelWritePipeline(target.gpuFormat);
+  const { pipeline } = texelWritePipeline(target.gpuFormat);
   const full = !masked && x === 0 && y === 0 && width === target.width && height === target.height;
   const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.view,
     loadOp: target.fresh || full ? 'clear' : 'load', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
@@ -756,7 +933,6 @@ function capacityFor(kind) {
   if (now - throttleReportedAt >= 5000) {
     throttleReportedAt = now;
     const queue = gpuQueue.snapshot();
-    record('waiting', `${kind} in-flight=${queue.inFlight}`);
     log(`[gxm-scene] GPU back-pressure: ${queue.inFlight} submissions queued (max ${maxInFlight}); waiting, preserving scene data`);
     try {
       globalThis.vita3kWebOnGxmThrottle?.({ ...queue, throttledScenes: stats.throttledScenes });
@@ -765,8 +941,7 @@ function capacityFor(kind) {
   return false;
 }
 
-// Only the full-queue path crosses Asyncify. The C++ writer stays alive until
-// the exact same stream is accepted; a busy call performs NO GPU writes.
+// The C++ writer stays alive until the exact same stream is accepted.
 export function waitForCapacity() { return gpuQueue.waitForCapacity(); }
 export function hasCapacityForScene() { return capacityFor('scene'); }
 export function supportsSharedUploads() { return sharedUploads; }
@@ -793,7 +968,7 @@ export async function terminate() {
   if (frameDelivery || activeReadbacks.size)
     await Promise.all([frameDelivery, ...Array.from(activeReadbacks, r => r.done)]);
   if (gpuQueue.failure) throw gpuQueue.failure;
-  releaseSession();
+  return releaseSession();
 }
 
 // Start maps concurrently, but deliver frames in acceptance order. Queue
@@ -818,6 +993,13 @@ function mapReadback(buffer, copy, consume, previous) {
 }
 
 function releaseSession() {
+  ++sessionGen;
+  const saving = saveRecipes();
+  for (const reject of pendingScenes) reject(gpuQueue.failure ?? new Error('GXM session ended'));
+  pendingScenes.clear();
+  prewarmedPrograms.clear();
+  prewarmedPipelines.clear();
+  resolvedPipelines.length = 0;
   for (const buffer of readbackBuffers.values()) buffer.destroy();
   readbackBuffers.clear();
   for (const target of targets.values()) retireAttachments(target);
@@ -835,6 +1017,7 @@ function releaseSession() {
   nextGen = 1;
   groupViews.fill(null);
   resetPassState();
+  return saving;
 }
 
 function releaseBatch() {
@@ -866,16 +1049,16 @@ function flushIdle() {
     return;
   }
   try { flushBatch(); }
-  catch (error) { record('idle-flush-failed', String(error)); }
+  catch (error) { gpuQueue.fail(error); }
 }
 
-export function trySubmitScene(words, bufData, texData) {
+export function trySubmitScene(words, bufData, texData, prepared = false) {
   if (!hasCapacityForScene()) return false;
   const started = performance.now();
   try {
     if (words[0] !== 0x32535847) throw new Error('unknown GXM scene stream');
     const rollover = batchOffset > 0 && batchOffset + bufData.byteLength > ring[slotIndex].size;
-    if (batchEncoder && (batchScenes >= maxBatchScenes || rollover || conflicts(words))) {
+    if (batchEncoder && (batchScenes >= maxBatchScenes || rollover || (prepared ? preparedConflict : scanScene(words, false)))) {
       flushBatch();
       // Flushing the preceding scenes may have filled the last slot.
       if (!hasCapacityForScene()) return false;
@@ -887,7 +1070,7 @@ export function trySubmitScene(words, bufData, texData) {
       device.queue.writeBuffer(slot.buffer, batchOffset, bufData);
       stats.uploadMs += performance.now() - uploadStart;
     }
-    encodeCommands(encoderForBatch(), words, bufData, texData, slot.buffer, batchOffset);
+    encodeCommands(encoderForBatch(), words, bufData, texData, slot.buffer, batchOffset, prepared);
     batchOffset += Math.ceil(bufData.byteLength / alignment) * alignment;
     idleTimer ??= setTimeout(flushIdle, idleMs);
     ++batchScenes;
@@ -923,8 +1106,7 @@ const partStarts = new Uint32Array(65);
 const triangleStride = 10; // three xy pairs followed by minX, minY, maxX, maxY
 const partTriangles = new Float32Array(triangleStride * 256);
 const kMaxPartTriangles = 4096;
-function drawParts(data, indexOffset, indexSize, indexCount, streamOffsets) {
-  const w = pipelineWords;
+function drawParts(data, indexOffset, indexSize, indexCount, streamOffsets, w) {
   const topology = w[3], cull = w[2];
   // Strip parts must begin at even triangles to keep their winding.
   if (topology > 1 || (topology === 1 && cull !== 0)) return 1;
@@ -1070,43 +1252,112 @@ function drawUnitsAt(words, cursor) {
   return cursor + 3 + 4 + 4 + 6; // index, viewport, scissor, uniform bindings
 }
 
+// The producer retains this stream until acceptance. Retries reuse the same
+// draw entries, including after a flush fills the last submission slot.
+let preparedConflict = false, pendingCompiles = null;
+export function prepareScenePipelines(words) {
+  if (gpuQueue.failure) throw gpuQueue.failure;
+  try {
+    if (words[0] !== 0x32535847) throw new Error('unknown GXM scene stream');
+    preparedConflict = scanScene(words, true);
+    if (!pendingCompiles) return null;
+    return waitForPipelines(pendingCompiles, sessionGen);
+  } catch (error) {
+    if (pendingCompiles) Promise.allSettled(pendingCompiles);
+    gpuQueue.fail(error);
+    throw error;
+  } finally {
+    pendingCompiles = null;
+  }
+}
+
+async function waitForPipelines(promises, gen) {
+  let cancel;
+  const ended = new Promise((_, reject) => { cancel = reject; });
+  pendingScenes.add(cancel);
+  try {
+    await Promise.race([Promise.all(promises), ended]);
+    checkSession(gen);
+  } catch (error) {
+    if (gen === sessionGen) gpuQueue.fail(error);
+    throw error;
+  } finally {
+    pendingScenes.delete(cancel);
+  }
+}
+
+function preparePipeline(entry) {
+  if (!entry.promise) return;
+  (pendingCompiles ??= new Set()).add(entry.promise);
+  if (batchEncoder) flushBatch();
+}
+
 // writeTexture runs on the queue ahead of every unsubmitted encoder.
 // Preflight the entire scene before writing anything so retry is atomic.
-function conflicts(words) {
-  let i = 1;
+function scanScene(words, prepare) {
+  let i = 1, draw = 0, changes, targetFormat, depthFormat = null, conflict = false;
   while (i < words.length) {
     const command = words[i++];
     switch (command) {
     case 1: {
-      const t = targets.get(words[i]);
-      if (t?.batch === batchId && (t.guestFormat !== words[i + 1] || t.width !== words[i + 2]
-          || t.height !== words[i + 3] || t.scale !== words[i + 13] || t.renderScale !== words[i + 14]))
-        return true;
+      const address = words[i], guestFormat = words[i + 1], width = words[i + 2], height = words[i + 3];
+      const scale = words[i + 13], renderScale = words[i + 14];
+      const t = changes?.get(address) ?? targets.get(address);
+      const sameSurface = t && t.guestFormat === guestFormat && t.width === width && t.height === height;
+      const changed = !sameSurface || t.scale !== scale || t.renderScale !== renderScale;
+      if (changed && t?.batch === batchId) conflict = true;
+      if (prepare) {
+        targetFormat = colorFormat(guestFormat);
+        depthFormat = words[i + 4] ? depthFormatFor(words[i + 5]) : null;
+        if (changed) {
+          if (sameSurface && t.scale !== scale)
+            preparePipeline(rescalePipeline(targetFormat, t.scale, scale));
+          // Later transfers and passes in this stream see the new target.
+          (changes ??= new Map()).set(address, { guestFormat, gpuFormat: targetFormat, width, height, scale, renderScale });
+          if (scale !== renderScale) preparePipeline(rescalePipeline(targetFormat, scale, renderScale));
+        }
+      }
       i += 15;
       break;
     }
     case 2:
-      i = drawUnitsAt(words, i);
+      if (prepare) {
+        i = readPipelineWords(words, i) + 3 + 4 + 4 + 6;
+        const entry = cachedPipeline(targetFormat, depthFormat, true);
+        resolvedPipelines[draw++] = entry;
+        preparePipeline(entry);
+      } else i = drawUnitsAt(words, i);
       i += 1 + words[i] * textureUnitWords;
       break;
     case 3:
-      if (textures.get(words[i])?.batch === batchId) return true;
+      if (textures.get(words[i])?.batch === batchId) conflict = true;
       i += 4 + 2 * (words[i + 3] & 0xffff);
       break;
     case 4: break;
     case 6:
-    case 8:
-      if (textures.get(words[i])?.batch === batchId || targets.get(words[i + 1])?.batch === batchId) return true;
+    case 8: {
+      const source = changes?.get(words[i + 1]) ?? targets.get(words[i + 1]);
+      if (textures.get(words[i])?.batch === batchId || source?.batch === batchId) conflict = true;
+      if (prepare && source) {
+        const opaque = command === 8;
+        const rescale = Math.max(words[i + 4], words[i + 5]) * source.renderScale > (device.limits.maxTextureDimension2D ?? 8192);
+        if (rescale || (opaque && !componentSwizzle))
+          preparePipeline(regionPipeline(source.gpuFormat, rescale, opaque));
+      }
       i += 6;
       break;
-    case 7:
-      if (targets.get(words[i])?.batch === batchId) return true;
+    }
+    case 7: {
+      const target = changes?.get(words[i]) ?? targets.get(words[i]);
+      if (target?.batch === batchId) conflict = true;
+      if (prepare && target) preparePipeline(texelWritePipeline(target.gpuFormat));
       i += 7;
       break;
+    }
     default: throw new Error(`unknown GXM scene command ${command}`);
     }
   }
-  return false;
+  return conflict;
 }
 
 // GXS2 can interleave mip uploads and draws. Resolve direct surface aliases
@@ -1125,7 +1376,7 @@ function preparePass(encoder, words, cursor, target, maySplit) {
       continue;
     }
     if (command !== 2) throw new Error(`unexpected GXM command ${command} in pass`);
-    const split = maySplit && fragmentFor(target, words[cursor + 1], words[cursor + 5], words[cursor + 6])?.readsColor;
+    const split = maySplit && fragmentFor(target.gpuFormat, programs.get(words[cursor + 1]), words[cursor + 5], words[cursor + 6])?.readsColor;
     cursor = drawUnitsAt(words, cursor);
     const units = words[cursor++];
     const end = cursor + units * textureUnitWords;
@@ -1162,8 +1413,8 @@ function setGroupDyn(pass, group) {
   } else ++stats.stateSkips;
 }
 
-function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
-  let cursor = 1;
+function encodeCommands(encoder, words, data, texData, sceneBuffer, base, prepared) {
+  let cursor = 1, draw = 0;
   let pass = null, target = null, depth = null, depthMode = 0, lastSplit = -1;
   while (cursor < words.length) {
     const command = words[cursor++];
@@ -1212,23 +1463,18 @@ function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
       break;
     }
     case 2: { // DRAW
-      pipelineLength = 0;
-      // vs fs cull topology blend[7] fragmentDisabled depthFunc depthWrite
-      // stencilFront[4] stencilBack[4] stencilReadMask stencilWriteMask
-      for (let i = 0; i < drawStateWords; ++i) pipelineWords[pipelineLength++] = words[cursor++];
+      if (!prepared) readPipelineWords(words, cursor);
+      const entry = prepared ? resolvedPipelines[draw++] : cachedPipeline(target.gpuFormat, depth?.format ?? null, false);
+      cursor += drawStateWords;
       const stencilRef = words[cursor++];
       const streamCount = words[cursor++];
-      pipelineWords[pipelineLength++] = streamCount;
       for (let i = 0; i < streamCount; ++i) {
-        pipelineWords[pipelineLength++] = words[cursor++]; // stride
+        ++cursor;
         streamOffsets[i] = words[cursor++];
         streamSizes[i] = words[cursor++];
       }
-      const attributeCount = words[cursor++];
-      pipelineWords[pipelineLength++] = attributeCount;
-      for (let i = 0; i < attributeCount * attributeWords; ++i) pipelineWords[pipelineLength++] = words[cursor++];
+      cursor += 1 + words[cursor] * attributeWords;
       const indexSize = words[cursor++];
-      pipelineWords[pipelineLength++] = indexSize;
       const indexCount = words[cursor++], indexOffset = words[cursor++];
       const vx = floatWord(words[cursor++]), vy = floatWord(words[cursor++]), vw = floatWord(words[cursor++]), vh = floatWord(words[cursor++]);
       const sx = words[cursor++], sy = words[cursor++], sw = words[cursor++], sh = words[cursor++];
@@ -1249,11 +1495,10 @@ function encodeCommands(encoder, words, data, texData, sceneBuffer, base) {
       // the target is copied and the pass resumes with everything loaded.
       // Where the draw's own triangles overlap, it is drawn in parts, each
       // with a new copy: a later triangle blends over an earlier one.
-      const vertex = programs.get(pipelineWords[0]), fragment = fragmentFor(target, pipelineWords[1], pipelineWords[5], pipelineWords[6]);
-      const readsColor = fragment?.readsColor;
-      const strip = pipelineWords[3] === 1;
-      const parts = readsColor ? drawParts(data, indexOffset, indexSize, indexCount, streamOffsets) : 1;
-      const pipeline = cachedPipeline(target, depth, fragment);
+      const { vertex, fragment, pipeline } = entry;
+      const readsColor = fragment.readsColor;
+      const strip = entry.words[3] === 1;
+      const parts = readsColor ? drawParts(data, indexOffset, indexSize, indexCount, streamOffsets, entry.words) : 1;
       if (readsColor && !target.fragColor) {
         const texture = device.createTexture({ size: [target.gpuWidth, target.gpuHeight], format: target.gpuFormat,
           usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
@@ -1435,9 +1680,8 @@ const regionFilter = `
     return sum / (ratio.x * ratio.y);
   }`;
 const regionPipelines = new Map();
-function blitRegion(encoder, source, entry, x, y, width, height) {
-  const rescale = width !== entry.width || height !== entry.height;
-  const key = `${entry.format}:${rescale}:${entry.opaque}`;
+function regionPipeline(format, rescale, opaque) {
+  const key = `${format}:${rescale}:${opaque}`;
   let pipeline = regionPipelines.get(key);
   if (!pipeline) {
     const module = device.createShaderModule({ code: `
@@ -1453,11 +1697,13 @@ function blitRegion(encoder, source, entry, x, y, width, height) {
         return ${rescale ? 'filtered(input.position.xy, input.origin)'
           : 'textureLoad(image, vec2u(input.position.xy) + input.origin, 0)'};
       }` });
-    pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
-      fragment: { module, entryPoint: 'fs', targets: [{ format: entry.format, writeMask: entry.opaque ? 0x7 : 0xf }] },
-      primitive: { topology: 'triangle-list' } });
-    regionPipelines.set(key, pipeline);
+    pipeline = compileHelper(regionPipelines, key, module, format, opaque ? 0x7 : 0xf);
   }
+  return pipeline;
+}
+function blitRegion(encoder, source, entry, x, y, width, height) {
+  const rescale = width !== entry.width || height !== entry.height;
+  const { pipeline } = regionPipeline(entry.format, rescale, entry.opaque);
   const pass = encoder.beginRenderPass({ colorAttachments: [{ view: entry.attachment, loadOp: 'clear', storeOp: 'store',
     clearValue: [0, 0, 0, entry.opaque ? 1 : 0] }] });
   if (entry.cw > 0 && entry.ch > 0) {
@@ -1481,8 +1727,9 @@ function blitRegion(encoder, source, entry, x, y, width, height) {
   }
   pass.end();
 }
-function blit(encoder, target, viewTarget, format) {
-  if (!blitPipeline || blitPipeline.format !== format) {
+async function prepareBlit(format) {
+  if (blitPipelines.has(format)) return;
+  try {
     const module = device.createShaderModule({ code: `
       @group(0) @binding(0) var image: texture_2d<f32>;
       @group(0) @binding(1) var linearSampler: sampler;
@@ -1494,19 +1741,29 @@ function blit(encoder, target, viewTarget, format) {
       @fragment fn fs(input: Out) -> @location(0) vec4f {
         return vec4f(textureSample(image, linearSampler, input.uv).rgb, 1.0);
       }` });
-    blitPipeline = device.createRenderPipeline({ layout: 'auto',
+    const pipeline = await device.createRenderPipelineAsync({ layout: 'auto',
       vertex: { module, entryPoint: 'vs' }, fragment: { module, entryPoint: 'fs', targets: [{ format }] },
       primitive: { topology: 'triangle-list' } });
-    blitPipeline.format = format;
-    blitSampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
+    blitPipelines.set(format, pipeline);
+    blitSampler ??= device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
+  } catch (error) {
+    gpuQueue.fail(error);
+    throw error;
   }
-  // One group per target and blit pipeline, not one per presented frame.
-  if (target.blitGroup?.pipeline !== blitPipeline)
-    target.blitGroup = { pipeline: blitPipeline, group: device.createBindGroup({ layout: blitPipeline.getBindGroupLayout(0),
-      entries: [{ binding: 0, resource: target.view }, { binding: 1, resource: blitSampler }] }) };
+}
+
+function blit(encoder, target, viewTarget, format) {
+  const pipeline = blitPipelines.get(format);
+  target.blitGroups ??= new Map();
+  let group = target.blitGroups.get(format);
+  if (!group) {
+    group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: target.view }, { binding: 1, resource: blitSampler }] });
+    target.blitGroups.set(format, group);
+  }
   const pass = encoder.beginRenderPass({ colorAttachments: [{ view: viewTarget, loadOp: 'clear', storeOp: 'store' }] });
-  pass.setPipeline(blitPipeline);
-  pass.setBindGroup(0, target.blitGroup.group);
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, group);
   pass.draw(3);
   pass.end();
 }
@@ -1553,12 +1810,10 @@ export function presentTarget(address, onFrame, readbackEvery) {
     buffer?.destroy(); copy?.destroy();
     gpuQueue.fail(error);
     ++stats.presentFailures;
-    record('present-failed', String(error?.message ?? error));
     throw error;
   }
   presentGeneration = generation;
   ++stats.presents;
-  record('present', `${width}x${height}`);
   if (!needsReadback && !frameDelivery) {
     onFrame(generation, width, height, null);
     return true;
@@ -1588,10 +1843,11 @@ export function presentTarget(address, onFrame, readbackEvery) {
 // memory layout.
 const rescalePipelines = new Map();
 const readbackBuffers = new Map();    // size -> idle MAP_READ buffer
-function downscalePipeline(format, scale) {
-  return rescalePipeline(format, scale, 1);
-}
 function rescalePipeline(format, fromScale, toScale) {
+  if (fromScale > toScale && fromScale % toScale === 0) {
+    fromScale /= toScale;
+    toScale = 1;
+  }
   const key = `${format}:${fromScale}:${toScale}`;
   let pipeline = rescalePipelines.get(key);
   if (!pipeline) {
@@ -1612,9 +1868,7 @@ function rescalePipeline(format, fromScale, toScale) {
         }
         return sum / ${fromScale * fromScale}.0;`}
       }` });
-    pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
-      fragment: { module, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-list' } });
-    rescalePipelines.set(key, pipeline);
+    pipeline = compileHelper(rescalePipelines, key, module, format);
   }
   return pipeline;
 }
@@ -1627,6 +1881,14 @@ export async function readTarget(address, width, height, pixelBytes, write) {
     throw new Error(`no ${width}x${height} render target at ${address.toString(16)}`);
   if (texelBytes[target.gpuFormat] !== pixelBytes)
     throw new Error(`${target.gpuFormat} target read back as ${pixelBytes}-byte guest pixels`);
+  const rescale = target.scale !== 1 ? rescalePipeline(target.gpuFormat, target.scale, 1) : null;
+  if (rescale?.promise) {
+    const gen = sessionGen;
+    await waitForPipelines([rescale.promise], gen);
+    // The idle flush may have taken the last slot while compilation ran.
+    await waitForCapacity();
+    checkSession(gen);
+  }
   const bytesPerRow = Math.ceil(width * pixelBytes / 256) * 256;
   const size = bytesPerRow * height;
   let buffer;
@@ -1637,8 +1899,7 @@ export async function readTarget(address, width, height, pixelBytes, write) {
       target.guestCopy ??= device.createTexture({ size: [width, height], format: target.gpuFormat,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
       source = target.guestCopy;
-      const pipeline = downscalePipeline(target.gpuFormat, target.scale);
-      drawRescale(encoder, pipeline, target.view, source.createView());
+      drawRescale(encoder, rescale.pipeline, target.view, source.createView());
     }
     buffer = readbackBuffers.get(size) ?? device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
     readbackBuffers.delete(size);

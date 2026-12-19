@@ -527,11 +527,12 @@ static int run_app_impl() {
         for (const auto &[id, active] : report_threads)
             if (active && active->cpu && active->cpu->cpu)
                 guest_ms += static_cast<WasmJitCPU &>(*active->cpu->cpu).run_ms();
-        std::printf("[vita3k-web] jit[%s] elapsed=%.1fs insns=%llu rate_mips=%.2f imports=%u threads=%zu hle_ms=%.1f frames=%u guest_ms=%.0f idle_ms=%.0f yield_ms=%.0f\n",
+        std::string out;
+        browser::append_report(out, "[vita3k-web] jit[%s] elapsed=%.1fs insns=%llu rate_mips=%.2f imports=%u threads=%zu hle_ms=%.1f frames=%u guest_ms=%.0f idle_ms=%.0f yield_ms=%.0f\n",
             tag, seconds, static_cast<unsigned long long>(total),
             seconds > 0.0 ? static_cast<double>(total) / seconds / 1e6 : 0.0,
             total_imports, report_threads.size(), total_hle_ms, frames_presented.load(), guest_ms, idle_ms, yield_ms);
-        browser::gxm_timing_report();
+        browser::gxm_timing_report(out);
         // Which import owns the wall clock, and is it many cheap calls (spin) or
         // few expensive ones (blocking/decompression)? Sorted by total ms.
         std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) {
@@ -546,11 +547,11 @@ static int run_app_impl() {
             return x.second.first > y.second.first;
         });
         for (std::size_t i = std::min<std::size_t>(frequent.size(), 8); i > 0; --i)
-            std::printf("[vita3k-web] jit hle frequent NID=%08x %-28s calls=%u\n",
+            browser::append_report(out, "[vita3k-web] jit hle frequent NID=%08x %-28s calls=%u\n",
                 frequent[i - 1].first, app_import_name(frequent[i - 1].first), frequent[i - 1].second.first);
         for (std::size_t i = shown; i > 0; --i) {
             const auto &[nid, stats] = ranked[i - 1];
-            std::printf("[vita3k-web] jit hle NID=%08x %-28s calls=%u ms=%.1f avg_us=%.0f\n",
+            browser::append_report(out, "[vita3k-web] jit hle NID=%08x %-28s calls=%u ms=%.1f avg_us=%.0f\n",
                 nid, app_import_name(nid), stats.first, stats.second,
                 stats.first ? stats.second * 1000.0 / stats.first : 0.0);
         }
@@ -558,7 +559,7 @@ static int run_app_impl() {
             if (!active || !active->cpu || !active->cpu->cpu) continue;
             auto &jit = static_cast<WasmJitCPU &>(*active->cpu->cpu);
             if (jit.instructions_executed() == 0) continue;
-            std::printf("[vita3k-web] jit thread=%d %s insns=%llu blocks=%llu regions=%llu hits=%llu invalidated=%llu\n",
+            browser::append_report(out, "[vita3k-web] jit thread=%d %s insns=%llu blocks=%llu regions=%llu hits=%llu invalidated=%llu\n",
                 id, active->name.c_str(),
                 static_cast<unsigned long long>(jit.instructions_executed()),
                 static_cast<unsigned long long>(jit.compiled_blocks()),
@@ -566,7 +567,7 @@ static int run_app_impl() {
                 static_cast<unsigned long long>(jit.cache_hits()),
                 static_cast<unsigned long long>(jit.invalidated_blocks()));
             if (id == hottest_id)
-                std::printf("[vita3k-web] jit profile %d: %s\n", id, jit.get_profile().c_str());
+                browser::append_report(out, "[vita3k-web] jit profile %d: %s\n", id, jit.get_profile().c_str());
         }
         for (const auto &[id, active] : report_threads) {
 #ifdef VITA3K_WEB_THREADS
@@ -581,23 +582,28 @@ static int run_app_impl() {
             const Address last_pc = last->second.second;
 #endif
             const ThreadStatus status = active->status;
-            std::printf("[vita3k-web] thread=%d %s status=%d last_import=%s PC=%08x\n", id,
+            browser::append_report(out, "[vita3k-web] thread=%d %s status=%d last_import=%s PC=%08x\n", id,
                 active->name.c_str(), static_cast<int>(status),
                 app_import_name(last_nid), last_pc);
         }
+        std::fwrite(out.data(), 1, out.size(), stdout);
+        std::fflush(stdout);
 #ifdef VITA3K_WEB_THREADS
-        std::fprintf(stderr, "[vita3k-web] threads imports=%u vblank=%llu (tid:name:last HLE PC:status:phase):", total_imports,
+        std::string err;
+        browser::append_report(err, "[vita3k-web] threads imports=%u vblank=%llu (tid:name:last HLE PC:status:phase):", total_imports,
             static_cast<unsigned long long>(env->display.vblank_count.load()));
         for (const auto &[tid, t] : report_threads) {
             const auto trace = report_traces.find(tid);
             const bool traced = trace != report_traces.end();
             const ThreadStatus status = t->status;
-            std::fprintf(stderr, " %d:%s:%08x:%d:%d", tid, t->name.c_str(),
+            browser::append_report(err, " %d:%s:%08x:%d:%d", tid, t->name.c_str(),
                 traced ? trace->second->pc.load(std::memory_order_relaxed) : 0, static_cast<int>(status),
                 traced ? trace->second->phase.load(std::memory_order_relaxed) : -1);
         }
-        std::fprintf(stderr, "\n");
-        std::fprintf(stderr, "[vita3k-web] coordinator waits (5 s):%s\n", browser::coordinator_report().c_str());
+        err += '\n';
+        browser::append_report(err, "[vita3k-web] coordinator waits (5 s):%s\n", browser::coordinator_report().c_str());
+        std::fwrite(err.data(), 1, err.size(), stderr);
+        std::fflush(stderr);
 #endif
     };
 #endif

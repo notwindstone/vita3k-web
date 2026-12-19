@@ -10,6 +10,7 @@
 // the browser fixture runs instead.
 
 #include <display/functions.h>
+#include <display/host_vblank.h>
 #include <display/state.h>
 #include <emuenv/state.h>
 #include <kernel/state.h>
@@ -151,7 +152,67 @@ TEST(WaitVblank, BlockingWaitIsWokenByAdvanceVblank) {
     EXPECT_EQ(display.vblank_count.load(), target_vcount);
 }
 
+TEST(HostVblank, RationalCadenceAndNoCatchUp) {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point start{};
+    HostVblankClock clock(start);
+    for (int i = 1; i <= 3600; ++i) {
+        const auto next = start + i * 1'000'000'000ns / 60;
+        EXPECT_EQ(clock.deadline(), next);
+        EXPECT_FALSE(clock.advance(next - 1ns));
+        EXPECT_TRUE(clock.advance(next));
+    }
+    const auto stalled = clock.deadline() + 40ms;
+    EXPECT_TRUE(clock.advance(stalled));
+    EXPECT_EQ(clock.deadline(), stalled + 16'666'666ns);
+    EXPECT_FALSE(clock.advance(stalled));
+    EXPECT_TRUE(clock.advance(stalled + 16'666'666ns));
+    EXPECT_EQ(clock.deadline(), stalled + 33'333'333ns);
+}
+
+TEST(HostVblank, SpuriousWakesPreserveDeadlineAndPhase) {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point start{};
+    HostVblankClock clock(start);
+    const auto first = clock.deadline();
+    for (int i = 0; i <= 16; ++i) {
+        EXPECT_FALSE(clock.advance(start + i * 1ms));
+        EXPECT_EQ(clock.deadline(), first);
+    }
+    EXPECT_TRUE(clock.advance(first));
+    EXPECT_FALSE(clock.advance(first));
+    EXPECT_EQ(clock.deadline(), start + 33'333'333ns);
+}
+
+TEST(HostVblank, PartialMissReanchorsOnlyBeyondMinimumGapBoundary) {
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point start{};
+    HostVblankClock clock(start), late(start);
+    const auto boundary = clock.deadline() + 16'666'666ns - 8ms;
+    EXPECT_TRUE(clock.advance(boundary));
+    EXPECT_EQ(clock.deadline(), start + 33'333'333ns);
+    EXPECT_TRUE(late.advance(boundary + 1ns));
+    EXPECT_EQ(late.deadline(), boundary + 1ns + 16'666'666ns);
+}
+
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
+TEST(HostVblank, AbortWakesParkedThread) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    EmuEnvState emuenv;
+    auto &display = emuenv.display;
+    start_sync_thread(emuenv);
+    const auto ready = Clock::now() + 1s;
+    while (!display.vblank_count.load() && Clock::now() < ready)
+        std::this_thread::sleep_for(1ms);
+    EXPECT_GT(display.vblank_count.load(), 0u);
+    std::this_thread::sleep_for(1ms);
+    const auto stopping = Clock::now();
+    display.deinit();
+    EXPECT_LT(Clock::now() - stopping, 8ms);
+    EXPECT_FALSE(display.vblank_thread);
+}
+
 TEST(WaitVblank, FastClockOnlyTicksForWaitersAndStopsWhileIdle) {
     EmuEnvState emuenv;
     auto &display = emuenv.display;

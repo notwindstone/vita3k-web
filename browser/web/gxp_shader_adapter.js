@@ -18,8 +18,12 @@ function validBlendState(s, requireSnapshot) {
 function openShaderCache() {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === 'undefined' || !globalThis.crypto?.subtle) return resolve(null);
-    const request = indexedDB.open('vita3k-gxp', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore('shaders');
+    const request = indexedDB.open('vita3k-gxp', 2);
+    request.onupgradeneeded = event => {
+      if (!event.oldVersion) request.result.createObjectStore('shaders');
+      const recipes = request.result.createObjectStore('pipelines', { keyPath: ['versionKey', 'titleId', 'recipeKey'] });
+      recipes.createIndex('byTitle', ['versionKey', 'titleId']);
+    };
     request.onerror = () => reject(request.error);
     let blocked = false;
     request.onblocked = () => { blocked = true; resolve(null); };
@@ -32,9 +36,8 @@ function openShaderCache() {
   });
 }
 
-function readShader(db, key) {
+function readRequest(request) {
   return new Promise((resolve, reject) => {
-    const request = db.transaction('shaders').objectStore('shaders').get(key);
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
@@ -61,24 +64,24 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
     cache?.close();
     cache = null;
   };
-  const opening = openShaderCache().catch(disableCache);
   const parsed = new URL(compilerURL, import.meta.url);
   let compilerWasmURL = null;
   if (parsed.pathname.endsWith('.mjs')) {
     parsed.pathname = parsed.pathname.slice(0, -4) + '.wasm';
     compilerWasmURL = parsed.href;
   }
-  const [{ default: createCompiler }, shim, nagaBytes, compilerWasmBytes] = await Promise.all([
+  let [{ default: createCompiler }, shim, nagaBytes, compilerWasmBytes] = await Promise.all([
     import(compilerURL), import(wasiShimURL), fetch(nagaURL).then(r => {
       if (!r.ok) throw new Error(`Naga fetch failed: ${r.status}`);
       return r.arrayBuffer();
     }),
     compilerWasmURL ? fetch(compilerWasmURL).then(r => (r.ok ? r.arrayBuffer() : null)).catch(() => null) : Promise.resolve(null),
   ]);
+  if (!WebAssembly.validate(nagaBytes)) throw new WebAssembly.CompileError('Invalid Naga Wasm module');
+  const opening = openShaderCache().catch(disableCache);
   const compilerBinary = compilerWasmBytes?.byteLength ? new Uint8Array(compilerWasmBytes) : null;
-  const [compiler, naga] = await Promise.all([
-    loadCompiler(createCompiler, compilerBinary), WebAssembly.compile(nagaBytes),
-  ]).catch(error => {
+  let nagaModule;
+  const compiler = await loadCompiler(createCompiler, compilerBinary).catch(error => {
     opening.then(db => db?.close());
     throw error;
   });
@@ -106,24 +109,64 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
       versionKey = `${COMPILER_VERSION}:${Array.from(versionDigest.subarray(0, 8), b => b.toString(16).padStart(2, '0')).join('')}`;
     } catch (error) { disableCache(error); }
   }
+  async function shaderHash(gxp) {
+    if (!cache) return null;
+    try {
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', gxp));
+      return Array.from(digest, b => b.toString(16).padStart(2, '0')).join('');
+    } catch (error) { disableCache(error); return null; }
+  }
+
+  function shaderKey(hash, formats, snapshot) {
+    const digest = Uint8Array.from(hash.match(/../g), b => parseInt(b, 16));
+    return [versionKey, digest.buffer, formats?.join(',') ?? '', +snapshot];
+  }
+
+  async function readCachedShader(hash, formats, snapshot = false) {
+    if (!cache || typeof hash !== 'string' || !/^[0-9a-f]{64}$/i.test(hash)) return null;
+    try {
+      const store = cache.transaction('shaders').objectStore('shaders');
+      const hit = await readRequest(store.get(shaderKey(hash, formats, snapshot)));
+      if (hit?.spirv instanceof Uint8Array && hit.spirv.length && typeof hit.wgsl === 'string'
+          && hit.wgsl.trim() && validBlendState(hit.blendState, snapshot))
+        return { spirv: hit.spirv, wgsl: hit.wgsl, blendState: hit.blendState, translation };
+    } catch (error) { disableCache(error); }
+  }
+
   return {
-    async translate(gxp, { textureFormats, requireSnapshot = false } = {}) {
+    shaderHash, readCachedShader,
+    async loadPipelineRecipes(titleId) {
+      if (!cache) return [];
+      try {
+        const store = cache.transaction('pipelines').objectStore('pipelines');
+        return await readRequest(store.index('byTitle').getAll([versionKey, titleId]));
+      } catch (error) { disableCache(error); return []; }
+    },
+    async savePipelineRecipes(titleId, recipes) {
+      if (!cache || !recipes.size) return;
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = cache.transaction('pipelines', 'readwrite');
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error);
+          const store = tx.objectStore('pipelines');
+          for (const [recipeKey, recipe] of recipes)
+            store.put({ versionKey, titleId, recipeKey, ...recipe });
+        });
+      } catch (error) { disableCache(error); }
+    },
+    async translate(gxp, { textureFormats, requireSnapshot = false, digestHex } = {}) {
       if (!(gxp instanceof Uint8Array) || gxp.byteLength < 156 || gxp.byteLength > 16*1024*1024)
         throw new TypeError('Expected GXP bytes (156 bytes to 16 MiB)');
       if (textureFormats !== undefined && (!(textureFormats instanceof Uint32Array) || textureFormats.length !== 32))
         throw new TypeError('textureFormats must be Uint32Array(32): vertex then fragment');
-      let key;
       if (cache) {
         // The caller can reuse its buffers while the digest or lookup is pending.
-        gxp = new Uint8Array(gxp);
+        if (!digestHex) gxp = new Uint8Array(gxp);
         textureFormats = textureFormats?.slice();
-        try {
-          const digest = await crypto.subtle.digest('SHA-256', gxp);
-          key = [versionKey, digest, textureFormats?.join(',') ?? '', +requireSnapshot];
-          const hit = await readShader(cache, key);
-          if (hit?.spirv instanceof Uint8Array && hit.spirv.length && typeof hit.wgsl === 'string' && hit.wgsl.trim() && validBlendState(hit.blendState, requireSnapshot))
-            return { spirv: hit.spirv, wgsl: hit.wgsl, blendState: hit.blendState, translation };
-        } catch (error) { disableCache(error); }
+        digestHex ??= await shaderHash(gxp);
+        const hit = await readCachedShader(digestHex, textureFormats, requireSnapshot);
+        if (hit) return hit;
       }
       const ptr = compiler._malloc(gxp.length);
       const hints = textureFormats ? compiler._malloc(128) : 0;
@@ -149,7 +192,14 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
         new OpenFile(new File([])), new OpenFile(stdout), new OpenFile(stderr),
         new PreopenDirectory('.', new Map([['input.spv', new File(spirv)], ['output.wgsl', result]])),
       ]);
-      const instance = await WebAssembly.instantiate(naga, { wasi_snapshot_preview1: wasi.wasiImport });
+      nagaModule ??= WebAssembly.compile(nagaBytes).then(module => {
+        nagaBytes = null;
+        return module;
+      }, error => {
+        nagaModule = null;
+        throw error;
+      });
+      const instance = await WebAssembly.instantiate(await nagaModule, { wasi_snapshot_preview1: wasi.wasiImport });
       const exit = wasi.start(instance);
       const wgsl = decoder.decode(result.data);
       if (exit !== 0 || !wgsl.trim()) throw new Error(`Naga failed (${exit}): ${decoder.decode(stderr.data)}${decoder.decode(stdout.data)}`);
@@ -159,8 +209,7 @@ export async function createGXPShaderAdapter({ compilerURL, nagaURL, wasiShimURL
           const tx = cache.transaction('shaders', 'readwrite');
           tx.onerror = () => disableCache(tx.error);
           tx.onabort = () => disableCache(tx.error);
-          const putReq = tx.objectStore('shaders').put({ spirv, wgsl, blendState }, key);
-          putReq.onerror = () => {};
+          tx.objectStore('shaders').put({ spirv, wgsl, blendState }, shaderKey(digestHex, textureFormats, requireSnapshot));
         } catch (error) { disableCache(error); }
       }
       return { spirv, wgsl, blendState, translation };

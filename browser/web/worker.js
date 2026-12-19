@@ -60,8 +60,15 @@ globalThis.vita3kWebOnIme = (ime) => post({ type: 'vita-ime', ime });
 // A canvas transferred by the page ('attach-canvas'); bound once the GXM
 // device exists.
 let pendingCanvas = null;
-globalThis.vita3kGxmReady = (scene) => {
-  if (pendingCanvas) { scene.attachCanvas(pendingCanvas); pendingCanvas = null; }
+function setFastVblank(enabled) {
+  module._vita3k_web_set_fast_vblank?.(enabled ? 1 : 0);
+}
+globalThis.vita3kGxmReady = async (scene) => {
+  if (pendingCanvas) {
+    const canvas = pendingCanvas;
+    pendingCanvas = null;
+    await scene.attachCanvas(canvas);
+  }
 };
 // Optional PVR EGL/GLES HLE uses a WebGL context, not the GXM WebGPU device.
 // A canvas gets exactly one context kind; only the active renderer claims it.
@@ -454,7 +461,7 @@ self.onmessage = async ({ data }) => {
           // the guest run is suspended would mutate the Wasm heap under a
           // suspended stack. One input buffer per worker run is bounded.
           module._vita3k_web_set_trace?.(data.trace ? 1 : 0);
-          module._vita3k_web_set_fast_vblank?.(data.fastVblank ? 1 : 0);
+          setFastVblank(data.fastVblank);
           // R2: promoted flags are the production default (Module prop
           // absent). The JIT env hook reads these props first (before
           // process.env), once per process. Set before first run.
@@ -573,8 +580,9 @@ self.onmessage = async ({ data }) => {
     break;
   case 'attach-canvas': {
     globalThis.vita3kHasCanvas = true;
-    const scene = module?.['vita3kGles'] || module?.['vita3kGxm'];
-    if (scene) scene.attachCanvas(data.canvas); else pendingCanvas = data.canvas;
+    pendingCanvas = data.canvas;
+    if (module?.vita3kGles) globalThis.vita3kGlesReady(module.vita3kGles);
+    else if (module?.vita3kGxm) await globalThis.vita3kGxmReady(module.vita3kGxm);
     break;
   }
   case 'run-app': {
@@ -632,7 +640,8 @@ self.onmessage = async ({ data }) => {
           bytes: payload.byteLength, downloadMs: Math.round(compiledAt - started), compileMs });
       }
       module._vita3k_web_set_trace?.(data.trace ? 1 : 0);
-      module._vita3k_web_set_fast_vblank?.(data.fastVblank ? 1 : 0);
+      setFastVblank(data.fastVblank);
+      module.vita3kTitleId = data.title;
       module.ccall('vita3k_web_set_app_paths', null, ['string', 'string', 'string'],
         [data.vitaFs || '/vita', data.title, data.app || data.title]);
       if (data.licenseKey instanceof Uint8Array) {

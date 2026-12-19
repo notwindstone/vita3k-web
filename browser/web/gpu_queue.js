@@ -4,15 +4,15 @@
 // here: the suspended C++ caller owns it until submission succeeds.
 export class GpuQueue {
   constructor(queue, { maxInFlight = 6, now = () => performance.now(),
-    timeoutMs = 15000, onEvent = () => {}, onFailure = () => {} } = {}) {
+    timeoutMs = 15000, onFailure = () => {} } = {}) {
     this.queue = queue;
     this.limit = maxInFlight;
     this.now = now;
     this.timeoutMs = timeoutMs;
-    this.onEvent = onEvent;
     this.onFailure = onFailure;
     this.submitted = 0;
     this.completed = 0;
+    this.watchdog = null;
     this.pending = null;
     this.failure = null;
     this.metrics = { peakInFlight: 0, queueWaits: 0, queueWaitMs: 0, queueWaitMaxMs: 0,
@@ -30,10 +30,13 @@ export class GpuQueue {
     this.queue.submit(commands);
     ++this.submitted;
     this.metrics.peakInFlight = Math.max(this.metrics.peakInFlight, this.submitted - this.completed);
-    this.onEvent('submit', `#${this.submitted}`);
     this.probe();
     // A synchronous probe failure has already torn down the open batch.
     if (this.failure) throw this.failure;
+  }
+
+  timeout(probe) {
+    this.fail(new Error(`GPU queue made no observed progress for ${this.timeoutMs} ms (through ${probe.serial})`));
   }
 
   probe() {
@@ -42,13 +45,16 @@ export class GpuQueue {
     const probe = { serial: this.submitted, started: this.now() };
     probe.promise = new Promise(resolve => { probe.resolve = resolve; });
     this.pending = probe;
-    probe.timer = setTimeout(() => this.fail(new Error(
-      `GPU queue made no observed progress for ${this.timeoutMs} ms (through ${probe.serial})`)), this.timeoutMs);
+    this.watchdog ??= setInterval(() => {
+      const current = this.pending;
+      if (current && this.now() - current.started >= this.timeoutMs)
+        this.timeout(current);
+    }, Math.min(1500, Math.max(50, Math.floor(this.timeoutMs / 4))));
     try {
       this.queue.onSubmittedWorkDone().then(() => {
         if (this.pending !== probe) return; // lost/failed device; ignore late completion
-        clearTimeout(probe.timer);
         const elapsed = this.now() - probe.started;
+        if (elapsed >= this.timeoutMs) return this.timeout(probe);
         ++this.metrics.completionProbes;
         this.metrics.completionLastMs = elapsed;
         this.metrics.completionMaxMs = Math.max(this.metrics.completionMaxMs, elapsed);
@@ -56,10 +62,10 @@ export class GpuQueue {
         // A probe covers only submissions made BEFORE its registration.
         this.completed = probe.serial;
         this.pending = null;
-        this.onEvent('completed', `through=${probe.serial} observed_ms=${elapsed.toFixed(1)}`);
         // Track the remaining tail immediately, even if the guest stops
         // submitting. Never leave capacity stale until a stats timer fires.
-        this.probe();
+        if (this.completed === this.submitted) this.stopWatchdog();
+        else this.probe();
         probe.resolve();
       }, error => this.fail(error));
     } catch (error) {
@@ -81,15 +87,19 @@ export class GpuQueue {
     }
   }
 
+  stopWatchdog() {
+    clearInterval(this.watchdog);
+    this.watchdog = null;
+  }
+
   fail(error) {
     if (this.failure) return;
     this.failure = error instanceof Error ? error : new Error(String(error));
+    this.stopWatchdog();
     if (this.pending) {
-      clearTimeout(this.pending.timer);
       this.pending.resolve(); // waiters recheck hasCapacity(), which throws
       this.pending = null;
     }
-    this.onEvent('queue-error', this.failure.message);
     this.onFailure(this.failure);
   }
 

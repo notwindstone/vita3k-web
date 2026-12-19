@@ -127,6 +127,7 @@ try {
         return call(op, args);
       };
       module.vita3kGxm = {
+        prepareScenePipelines: () => null,
         hasCapacityForScene: () => capacity,
         waitForCapacity: () => new Promise(resolve => { release = resolve; }),
         supportsSharedUploads: () => true,

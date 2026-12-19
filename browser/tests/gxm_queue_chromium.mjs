@@ -42,10 +42,11 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}/?maxInFlight=1`);
   const result = await page.evaluate(async () => {
     const scene = await import('./gxm_scene.js');
+    GPUDevice.prototype.createRenderPipeline = () => { throw new Error('unexpected synchronous render pipeline'); };
     const logs = [];
     await scene.init({ submissionProtocol: 2, logger: m => logs.push(m),
       compilerURL: '/shaders/gxp_compiler.mjs', nagaURL: '/shaders/naga.wasm', wasiShimURL: '/shaders/wasi/index.js' });
-    scene.attachCanvas(document.querySelector('#screen'));
+    await scene.attachCanvas(document.querySelector('#screen'));
     const MAGIC = 0x32535847;
     const empty = new Uint8Array();
     function target(address) {
@@ -55,15 +56,20 @@ try {
       return new Uint32Array([MAGIC, 7, address, x, 0, 1, 1, 0, 0xffffffff]);
     }
     async function submit(words, bytes) {
-      while (!scene.trySubmitScene(words, empty, bytes)) await scene.waitForCapacity();
+      await scene.prepareScenePipelines(words);
+      while (!scene.trySubmitScene(words, empty, bytes, true)) await scene.waitForCapacity();
     }
     const A = 0x1000, B = 0x2000;
-    // A conflicting write flushes both passes and fills the one slot.
+    // The transfer pipeline miss flushes both passes and fills the one slot.
     const first = scene.trySubmitScene(target(A), empty, empty);
     const second = scene.trySubmitScene(target(B), empty, empty);
-    const busy = scene.trySubmitScene(texel(A, 0), empty, new Uint8Array([255, 0, 0, 255]));
+    const transfer = texel(A, 0);
+    const compiling = scene.prepareScenePipelines(transfer);
+    const busy = scene.hasCapacityForScene();
+    await compiling;
     await scene.waitForCapacity();
-    await submit(texel(A, 0), new Uint8Array([255, 0, 0, 255]));
+    if (!scene.trySubmitScene(transfer, empty, new Uint8Array([255, 0, 0, 255]), true))
+      throw new Error('prepared transfer retry refused');
     await submit(texel(B, 0), new Uint8Array([0, 0, 255, 255]));
     await submit(texel(A, 1), new Uint8Array([0, 255, 0, 255]));
     await submit(texel(B, 1), new Uint8Array([255, 255, 0, 255]));
@@ -110,9 +116,14 @@ try {
         256, 512, 768, 16, 1024, 16, 1, 15, 5, 0, 0, 0, 2, 2, 0, 4]);
     }
     const red = Uint8Array.of(255, 0, 0, 255), blue = Uint8Array.of(0, 0, 255, 255);
-    for (let i = 0; i < 9; ++i)
-      if (!scene.trySubmitScene(draw(A, i === 0), data, i === 0 ? red : empty))
+    for (let i = 0; i < 9; ++i) {
+      const words = draw(A, i === 0);
+      const pending = scene.prepareScenePipelines(words);
+      if (!!pending !== (i === 0)) throw new Error('only the first draw should compile');
+      if (pending) await pending;
+      if (!scene.trySubmitScene(words, data, i === 0 ? red : empty, true))
         throw new Error('unexpected flush in independent scenes');
+    }
     await present(A);
     const frameSubmits = scene.sceneStats().submitSerial - stats.submitSerial;
     await scene.waitForCapacity();
@@ -127,7 +138,9 @@ try {
     await scene.waitForCapacity();
     const pixels = [];
     async function readDraw(address, options) {
-      while (!scene.trySubmitScene(draw(address, false, options), data, empty)) await scene.waitForCapacity();
+      const words = draw(address, false, options);
+      await scene.prepareScenePipelines(words);
+      while (!scene.trySubmitScene(words, data, empty, true)) await scene.waitForCapacity();
       await scene.readTarget(address, 2, 1, 4, mapped => pixels.push([...mapped.slice(0, 8)]));
       await scene.waitForCapacity();
     }
@@ -235,7 +248,8 @@ try {
         1, 8, 24, 32, 1, 0, 0, 0, 9, 2, 2, 12, 0,
         0, 0, 0x43800000, 0x3f800000, 0, 0, width, 1, 256, 512, 768, 16, 1024, 16, 0, 4]);
       const before = scene.sceneStats();
-      while (!scene.trySubmitScene(words, quads, empty)) await scene.waitForCapacity();
+      await scene.prepareScenePipelines(words);
+      while (!scene.trySubmitScene(words, quads, empty, true)) await scene.waitForCapacity();
       let rgba;
       await scene.readTarget(address, width, 1, 4, mapped => { rgba = mapped.slice(0, width * 4); });
       await scene.waitForCapacity();

@@ -31,7 +31,7 @@ function fakeQueue() {
 }
 
 test('bounded window, exact completion watermark, eager tail probes and ordered retry', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const deviceQueue = fakeQueue();
   let clock = 0;
   const queue = new GpuQueue(deviceQueue, { maxInFlight: 2, now: () => clock });
@@ -63,16 +63,16 @@ test('bounded window, exact completion watermark, eager tail probes and ordered 
 });
 
 test('loss, completion rejection and missing completion release waiters without allowing more work', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
   for (const kind of ['lost', 'rejected', 'timeout', 'synchronous-error']) {
     const deviceQueue = fakeQueue();
     if (kind === 'synchronous-error') deviceQueue.onSubmittedWorkDone = () => { throw new Error(kind); };
-    const queue = new GpuQueue(deviceQueue, { maxInFlight: 1, timeoutMs: kind === 'timeout' ? 10 : 15000 });
+    const queue = new GpuQueue(deviceQueue, { maxInFlight: 1, now: Date.now, timeoutMs: kind === 'timeout' ? 50 : 15000 });
     if (kind === 'synchronous-error') assert.throws(() => queue.submit(['A']), /synchronous-error/);
     else queue.submit(['A']);
     const waiter = assert.rejects(queue.waitForCapacity(), /lost|rejected|progress|synchronous-error/);
     if (kind === 'lost') queue.fail(new Error('lost'));
-    if (kind === 'timeout') t.mock.timers.tick(10);
+    if (kind === 'timeout') t.mock.timers.tick(50);
     if (kind === 'rejected') deviceQueue.probes.shift().reject(new Error('rejected'));
     await waiter;
     assert.throws(() => queue.submit(['B']));
@@ -82,7 +82,7 @@ test('loss, completion rejection and missing completion release waiters without 
 });
 
 test('zero explicitly disables capacity limiting, but retains completion accounting', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const deviceQueue = fakeQueue();
   const queue = new GpuQueue(deviceQueue, { maxInFlight: 0 });
   for (let i = 0; i < 20; ++i) queue.submit([i]);
@@ -101,7 +101,14 @@ function sceneClock() {
       timers.add(timer);
       return timer;
     },
+    setInterval(callback, delay) {
+      const timer = { callback, at: now + delay, repeat: delay };
+      timers.add(timer);
+      return timer;
+    },
+    clearInterval(timer) { timers.delete(timer); },
     clearTimeout(timer) { timers.delete(timer); },
+    elapseWithoutTimers(ms) { now += ms; },
     advance(ms) {
       const end = now + ms;
       for (;;) {
@@ -109,6 +116,7 @@ function sceneClock() {
         if (!next || next.at > end) break;
         timers.delete(next);
         now = next.at;
+        if (next.repeat) { next.at += next.repeat; timers.add(next); }
         next.callback();
       }
       now = end;
@@ -116,7 +124,7 @@ function sceneClock() {
   };
 }
 
-async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false, transient = false } = {}) {
+async function sceneFixture({ adapter, limit = 2, maxTextures = 17, bridge = false, transient = false } = {}) {
   const queue = fakeQueue();
   let lose;
   const buffers = [], textures = [];
@@ -133,6 +141,7 @@ async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false, trans
     createBindGroup: x => x,
     createSampler: x => x,
     createShaderModule: x => ({ ...x, getCompilationInfo: async () => ({ messages: [] }) }),
+    createRenderPipelineAsync: async descriptor => ({ descriptor, getBindGroupLayout: () => ({}) }),
     createRenderPipeline: descriptor => ({ descriptor, getBindGroupLayout: () => ({}) }),
     createBuffer({ size }) {
       const buffer = { bytes: new ArrayBuffer(size), destroyed: false, destroy() { this.destroyed = true; },
@@ -152,6 +161,7 @@ async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false, trans
         beginRenderPass(descriptor) {
           const pass = { descriptor,
             setPipeline(pipeline) { this.pipeline = pipeline; },
+            drawPipelines: [],
             groups: [], dynamic: [], verticesBound: [], indices: [], draws: [],
             setBindGroup(index, group, offsets) {
               this.group = this.groups[index] = group;
@@ -160,7 +170,7 @@ async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false, trans
             setStencilReference() {},
             setVertexBuffer(...args) { this.verticesBound.push(args); },
             setIndexBuffer(...args) { this.indices.push(args); },
-            drawIndexed(...args) { this.draws.push(args); },
+            drawIndexed(...args) { this.drawPipelines.push(this.pipeline); this.draws.push(args); },
             setViewport() {}, setScissorRect(...rect) { this.scissor = rect; },
             draw(count, instances, first, origin) { this.vertices = count; this.origin = origin; }, end() {} };
           commands.push(['pass', pass]);
@@ -174,7 +184,7 @@ async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false, trans
   };
   const notices = [], logs = [];
   const clock = sceneClock();
-  const context = vm.createContext({ URL, ...clock, console,
+  const context = vm.createContext({ URL, ...clock, console, adapter,
     self: { location: { href: 'https://test/worker.js?maxInFlight=' + limit } },
     navigator: { gpu: { requestAdapter: async () => ({ info: {}, features: new Set(),
       limits: device.limits,
@@ -191,7 +201,7 @@ async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false, trans
   await module.link(async specifier => {
     if (specifier === './gxp_shader_adapter.js')
       return new vm.SourceTextModule(`export async function createGXPShaderAdapter() {
-        return { translate: async (gxp, { requireSnapshot }) => gxp.wgsl
+        return adapter ?? { translate: async (gxp, { requireSnapshot }) => gxp.wgsl
           ? requireSnapshot ? { wgsl: 'fragColorSnapshot' } : gxp
           : { wgsl: typeof gxp === 'string' ? gxp : 'fixture' } };
       }`, { context });
@@ -219,7 +229,7 @@ async function sceneFixture({ limit = 2, maxTextures = 17, bridge = false, trans
   await scene.init({ submissionProtocol: 2, logger: m => logs.push(m) });
   queue.writes.length = 0;
   let canvasAcquisitions = 0;
-  scene.attachCanvas({ width: 1, height: 1, getContext: () => ({ configure() {},
+  await scene.attachCanvas({ width: 1, height: 1, getContext: () => ({ configure() {},
     getCurrentTexture() { ++canvasAcquisitions; return device.createTexture({ canvas: true }); } }) });
   // Typed arrays must belong to the consumer's realm (as they do in a Worker).
   function commands(...words) {
@@ -245,6 +255,11 @@ function pendingMaps(device) {
 }
 
 const empty = new Uint8Array();
+async function submitPrepared(scene, words, data, tex) {
+  await scene.prepareScenePipelines(words);
+  return scene.trySubmitScene(words, data, tex, true);
+}
+
 function colorPass(address, scale = 1, renderScale = 1, snapshot = 0) {
   return [1, address, 0, 1, 1, 0, 0, 0, 0, 0x3f800000, 0, 0, 0, snapshot, scale, renderScale, 4];
 }
@@ -254,7 +269,7 @@ test('only an unmasked whole-target texel replacement can discard prior color', 
   const address = 0x1000, pass = colorPass(address);
   pass[3] = 2;
   const data = vm.runInContext('new Uint8Array(16)', context);
-  assert(scene.trySubmitScene(commands(...pass,
+  assert(await submitPrepared(scene, commands(...pass,
     7, address, 0, 0, 2, 1, 0, 0xffffffff,
     7, address, 0, 0, 2, 1, 0, 8,
     7, address, 1, 0, 1, 1, 0, 0xffffffff), empty, data));
@@ -263,6 +278,50 @@ test('only an unmasked whole-target texel replacement can discard prior color', 
   const ops = queue.submissions[0][0].filter(([kind]) => kind === 'pass')
     .map(([, p]) => p.descriptor.colorAttachments[0].loadOp);
   assert.deepEqual(ops.slice(1, 4), ['clear', 'load', 'load']);
+});
+
+test('a late async helper rejection leaves the synchronous pipeline ready for preflight', async t => {
+  const { scene, device, queue, commands, bytes } = await sceneFixture();
+  const compile = Promise.withResolvers();
+  device.createRenderPipelineAsync = () => compile.promise;
+  const rejected = t.mock.fn();
+  process.on('unhandledRejection', rejected);
+  t.after(() => process.off('unhandledRejection', rejected));
+
+  const address = 0x1000;
+  const words = commands(...colorPass(address), 7, address, 0, 0, 1, 1, 0, 0xffffffff);
+  assert(scene.trySubmitScene(words, empty, bytes));
+  assert.equal(scene.prepareScenePipelines(words), null);
+  compile.reject(new Error('late helper rejection'));
+  await turn();
+  assert.equal(rejected.mock.callCount(), 0);
+  assert.equal(scene.prepareScenePipelines(words), null);
+  assert(scene.trySubmitScene(words, empty, bytes, true));
+  await scene.terminate();
+  await queue.drain();
+  assert.equal(queue.submissions.length, 2);
+});
+
+test('transfers, regions, target changes, resolves and scaled readback only compile asynchronously', async () => {
+  const { scene, device, queue, commands, bytes } = await sceneFixture();
+  device.createRenderPipeline = () => assert.fail('synchronous helper pipeline');
+  device.limits.maxTextureDimension2D = 8;
+  const address = 0x1000;
+  const words = commands(...colorPass(address, 2, 2), ...colorPass(address, 4, 2),
+    7, address, 0, 0, 1, 1, 0, 0xffffffff,
+    6, 5, address, 0, 0, 5, 1,
+    8, 6, address, 0, 0, 1, 1);
+  const pending = scene.prepareScenePipelines(words);
+  assert(pending);
+  assert.equal(queue.writes.length, 0);
+  await pending;
+  assert(scene.trySubmitScene(words, empty, bytes, true));
+  let wrote = false;
+  await scene.readTarget(address, 1, 1, 4, () => { wrote = true; });
+  assert(wrote);
+  const passes = queue.submissions.flat(2).filter(([kind, pass]) => kind === 'pass' && pass.pipeline);
+  assert.equal(passes.length, 6);
+  await queue.drain();
 });
 
 test('scale changes preserve the loaded color target and keep encoder inputs alive until submit', async () => {
@@ -277,7 +336,7 @@ test('scale changes preserve the loaded color target and keep encoder inputs ali
     submit(batches);
   };
   const words = commands(...colorPass(address, 2), ...colorPass(address), ...colorPass(address, 2), ...colorPass(address, 2, 2));
-  assert(scene.trySubmitScene(words, empty, bytes));
+  assert(await submitPrepared(scene, words, empty, bytes));
   scene.presentTarget(address, () => {}, 0);
   await queue.drain();
   const batch = queue.submissions[0][0].slice(0, -1);
@@ -302,7 +361,7 @@ test('scale changes preserve the loaded color target and keep encoder inputs ali
 
 test('scale 2 to 4 replicates each of the four render texels', async () => {
   const { scene, queue, commands, bytes } = await sceneFixture();
-  assert(scene.trySubmitScene(commands(...colorPass(0x1000, 2, 2), ...colorPass(0x1000, 4, 4)), empty, bytes));
+  assert(await submitPrepared(scene, commands(...colorPass(0x1000, 2, 2), ...colorPass(0x1000, 4, 4)), empty, bytes));
   scene.presentTarget(0x1000, () => {}, 0);
   await queue.drain();
   const code = queue.submissions[0][0][1][1].pipeline.descriptor.fragment.module.code;
@@ -312,7 +371,7 @@ test('scale 2 to 4 replicates each of the four render texels', async () => {
 for (const [from, to] of [[4, 3], [3, 4]]) {
   test(`scale ${from} to ${to} averages all source RGBA samples per guest texel`, async () => {
     const { scene, queue, commands, bytes } = await sceneFixture();
-    assert(scene.trySubmitScene(commands(...colorPass(0x1000, from, from), ...colorPass(0x1000, to, to)), empty, bytes));
+    assert(await submitPrepared(scene, commands(...colorPass(0x1000, from, from), ...colorPass(0x1000, to, to)), empty, bytes));
     scene.presentTarget(0x1000, () => {}, 0);
     await queue.drain();
     const batch = queue.submissions[0][0];
@@ -335,6 +394,7 @@ for (const stage of ['encode', 'finish', 'submit']) {
       6, 1, address, 0, 0, 2, 1,
       7, address, 0, 0, 1, 1, 0, 0,
       ...colorPass(address), ...(stage === 'encode' ? [99] : []));
+    await scene.prepareScenePipelines(stage === 'encode' ? words.subarray(0, -1) : words);
     const fail = () => { throw new Error(stage); };
     if (stage === 'finish') {
       const create = device.createCommandEncoder;
@@ -342,7 +402,7 @@ for (const stage of ['encode', 'finish', 'submit']) {
     }
     if (stage === 'submit') queue.submit = fail;
     assert.throws(() => {
-      scene.trySubmitScene(words, empty, bytes);
+      scene.trySubmitScene(words, empty, bytes, true);
       scene.presentTarget(address, () => {}, 0);
     }, stage === 'encode' ? /unknown GXM scene command 99/ : { message: stage });
     const [target, resolved, snapshot, region, replacement, texels, mask, current] = textures.slice(start);
@@ -364,8 +424,10 @@ test('shader cache keys identify the compiler instantiated by the loader', { tim
   const compilerURL = built ? loader.href :
     'data:text/javascript,export default o => new Promise(resolve => o.instantiateWasm({}, () => resolve({ _gxp_compile_snapshot() {}, _gxp_output_blend_state() { return 0; } })))%0A//compiler.mjs';
   const load = () => createGXPShaderAdapter({ compilerURL, nagaURL: 'naga', wasiShimURL: 'data:text/javascript,export {}' });
-  let fetched = Uint8Array.of(1);
-  t.mock.method(globalThis, 'fetch', async url => new Response(url === 'naga' ? empty : fetched));
+  let fetched = Uint8Array.of(1), naga = fetched;
+  t.mock.method(globalThis, 'fetch', async url => new Response(url === 'naga' ? naga : fetched));
+  await assert.rejects(load(), { name: 'CompileError', message: 'Invalid Naga Wasm module' });
+  naga = empty;
   // The built loader can still find a valid adjacent .wasm if it ignores our bytes.
   await assert.rejects(load(), WebAssembly.CompileError);
   // Valid Wasm importing a function from an absent module. The loader's
@@ -394,6 +456,8 @@ test('shader cache keys identify the compiler instantiated by the loader', { tim
   for (const bytes of [binary, binary, Buffer.concat([binary, Uint8Array.of(0, 2, 1, 65)])]) {
     fetched = bytes;
     const adapter = await load();
+    for (const invalid of ['a', 'G'.repeat(64), {}, null])
+      assert.equal(await adapter.readCachedShader(invalid), null);
     assert.equal((await adapter.translate(new Uint8Array(156))).wgsl, 'cached');
   }
   assert.equal(keys.length, 3);
@@ -419,7 +483,7 @@ function bridgeFixture(t, gxm, install = installThreadBridge) {
   const fields = new Uint32Array(memory);
   fields[0] = 0x12345678;
   const module = {
-    vita3kGxm: { supportsSharedUploads: () => true, hasCapacityForScene: () => true, ...gxm },
+    vita3kGxm: { prepareScenePipelines: () => null, supportsSharedUploads: () => true, hasCapacityForScene: () => true, ...gxm },
     vita3kHostBytes: (offset, length) => new Uint8Array(memory, offset, length),
     vita3kHostOffset: offset => offset,
   };
@@ -767,6 +831,7 @@ test('coordinator timing separates retries from acceptance and ignores absent ou
   let now = 0, waits = 0;
   t.mock.method(performance, 'now', () => now);
   const { call, fields } = bridgeFixture(t, {
+    prepareScenePipelines: () => Promise.resolve().then(() => { now += 7; }),
     hasCapacityForScene: () => waits !== 2,
     trySubmitScene(words, data, tex) {
       assert.equal(words.buffer, fields.buffer);
@@ -782,7 +847,7 @@ test('coordinator timing separates retries from acceptance and ignores absent ou
     fields.fill(0xffffffff, 3);
     waits = retries;
     assert.equal(await call('gxm-submit-v2', [4, 1, 8, 4, 24, 4, 12, 16]), 0);
-    assert.equal(fields[3], 3000 * retries);
+    assert.equal(fields[3], 7000 + 3000 * retries);
     assert.equal(fields[4], retries ? 2500 : 1250);
     waits = retries;
     assert.equal(await call('gxm-present', [1, 20]), 1);
@@ -905,7 +970,7 @@ test('texture rewrite, target resize and region access flush before the next sce
   assert.deepEqual(queue.writes.map(w => [w[0], w[2]]), [['texture', 0], ['texture', 1]]);
   assert.equal(queue.writes[0][3], queue.writes[1][3], 'same view survives a content update');
   await queue.drain();
-  assert(scene.trySubmitScene(commands(...colorPass(address, 2)), empty, empty));
+  assert(await submitPrepared(scene, commands(...colorPass(address, 2)), empty, empty));
   assert.equal(queue.submissions.length, 2);
   const region = commands(6, 2, address, 0, 0, 1, 1);
   assert.equal(scene.trySubmitScene(region, empty, empty), false, 'region flush filled the last slot');
@@ -1084,7 +1149,7 @@ for (const opcode of [6, 8]) {
     const pass = colorPass(0x1000, 4, 4);
     pass[3] = 3;
     pass[4] = 2;
-    assert(scene.trySubmitScene(commands(...pass,
+    assert(await submitPrepared(scene, commands(...pass,
       opcode, 5, 0x1000, 1, 1, 5, 4,
       opcode, 6, 0x1000, 1, 1, 3, 16), empty, empty));
     await scene.terminate();
@@ -1111,7 +1176,7 @@ for (const opcode of [6, 8]) {
     const address = 0x1000, data = new Uint8Array(1040);
     const region = [opcode, 5, address, 0, 0, 2, 1];
     const pass = [...colorPass(address).slice(0, -1), ...draw(0, 5, 2, { unit: 0 }), 4];
-    assert(scene.trySubmitScene(commands(...region, ...pass), data, empty));
+    assert(await submitPrepared(scene, commands(...region, ...pass), data, empty));
     assert(scene.presentTarget(address, () => {}, 0));
     await queue.drain();
     const [clear, first] = queue.submissions[0][0].map(([, command]) => command);
@@ -1122,7 +1187,7 @@ for (const opcode of [6, 8]) {
     assert.equal(attachment.loadOp, 'clear');
     assert.deepEqual([...attachment.clearValue], [0, 0, 0, opcode === 8 ? 1 : 0]);
     assert(logs.some(m => m.includes('region of a render target that was never rendered')));
-    assert(scene.trySubmitScene(commands(...region, ...pass), data, empty));
+    assert(await submitPrepared(scene, commands(...region, ...pass), data, empty));
     assert(scene.presentTarget(address, () => {}, 0));
     await queue.drain();
     const second = queue.submissions[1][0].find(([, p]) => p.draws?.length)[1];
@@ -1174,36 +1239,45 @@ test('MIN and MAX ignore guest ONE/ZERO blend factors independently of ADD', asy
   }
 });
 
-test('queue timeout aborts outstanding surface and frame mappings and suppresses late frames', async () => {
-  const { scene, commands, buffers, textures, device, clock, queue } = await sceneFixture();
-  assert(scene.trySubmitScene(commands(...colorPass(0x1000)), empty, empty));
-  const create = device.createBuffer;
-  let frames = 0, finishFrame;
-  device.createBuffer = descriptor => {
-    const buffer = create(descriptor);
-    buffer.mapAsync = () => new Promise((resolve, reject) => {
-      if (!finishFrame) finishFrame = resolve;
-      else {
-        const destroy = buffer.destroy.bind(buffer);
-        buffer.destroy = () => { destroy(); reject(new Error('mapping cancelled')); };
-      }
-    });
-    return buffer;
-  };
-  assert(scene.presentTarget(0x1000, () => ++frames, 1));
-  const frame = buffers.at(-1), copy = textures.at(-1);
-  const read = assert.rejects(scene.readTarget(0x1000, 1, 1, 4, () => assert.fail('late write')), /no observed progress/);
-  await turn();
-  const surface = buffers.at(-1);
-  assert.notEqual(surface, frame);
-  const terminating = assert.rejects(scene.terminate(), /no observed progress/);
-  clock.advance(15000);
-  assert(frame.destroyed && copy.destroyed && surface.destroyed);
-  await Promise.all([read, terminating]);
-  finishFrame();
-  await queue.drain();
-  assert.equal(frames, 0);
-});
+for (const elapsed of [15000, 15500]) {
+  test(`queue timeout at ${elapsed} ms cancels mappings and suppresses late writes and frames`, async () => {
+    const { scene, commands, buffers, textures, device, clock, queue } = await sceneFixture();
+    assert(scene.trySubmitScene(commands(...colorPass(0x1000)), empty, empty));
+    const create = device.createBuffer;
+    let frames = 0, finishFrame;
+    device.createBuffer = descriptor => {
+      const buffer = create(descriptor);
+      buffer.mapAsync = () => new Promise((resolve, reject) => {
+        if (!finishFrame) finishFrame = resolve;
+        else {
+          const destroy = buffer.destroy.bind(buffer);
+          buffer.destroy = () => { destroy(); reject(new Error('mapping cancelled')); };
+        }
+      });
+      return buffer;
+    };
+    assert(scene.presentTarget(0x1000, () => ++frames, 1));
+    const frame = buffers.at(-1), copy = textures.at(-1);
+    const read = assert.rejects(scene.readTarget(0x1000, 1, 1, 4, () => assert.fail('late write')), /no observed progress/);
+    await turn();
+    const surface = buffers.at(-1);
+    assert.notEqual(surface, frame);
+    const terminating = assert.rejects(scene.terminate(), /no observed progress/);
+    clock.advance(14999);
+    assert(!frame.destroyed && !surface.destroyed);
+    if (elapsed === 15000) clock.advance(1);
+    else {
+      clock.elapseWithoutTimers(elapsed - 14999);
+      await queue.complete();
+    }
+    assert.equal(scene.sceneStats().completedSerial, 0);
+    assert(frame.destroyed && copy.destroyed && surface.destroyed);
+    await Promise.all([read, terminating]);
+    finishFrame();
+    await queue.drain();
+    assert.equal(frames, 0);
+  });
+}
 
 test('terminal failure destroys pooled readbacks and rejects a late mapping without repooling', async () => {
   const { scene, commands, buffers, device, queue } = await sceneFixture();
@@ -1406,7 +1480,9 @@ async function blendDraw({ fragment = 'fragColorSnapshot', stride = 8, indexSize
   pass[5] = 1;
   const words = draw(0, 1, indexSize, { blend, topology, count: indices.length, streams: [[stride, base, stride * vertices.length]] });
   const start = textures.length;
-  assert(scene.trySubmitScene(commands(...pass, ...words, 4), data, empty));
+  const stream = commands(...pass, ...words, 4);
+  await scene.prepareScenePipelines(stream);
+  assert(scene.trySubmitScene(stream, data, empty, true));
   clock.advance(24);
   await queue.drain();
   const encoded = queue.submissions[0][0];
@@ -1477,4 +1553,332 @@ test('dead reads preserve guest blending and contradictory metadata rejects regi
   assert.equal(copies, 0);
   assert.equal(passes[0].pipeline.descriptor.fragment.targets[0].blend.color.operation, 'subtract');
   await assert.rejects(blendDraw({ fragment: { ...lowered, wgsl: 'fragColorSnapshot' } }), /combines a color snapshot/);
+});
+
+test('watchdog spans outstanding probes and stops when drained', async t => {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
+  const start = t.mock.method(globalThis, 'setInterval');
+  const stop = t.mock.method(globalThis, 'clearInterval');
+  const device = fakeQueue();
+  const queue = new GpuQueue(device, { now: Date.now, timeoutMs: 50 });
+  queue.submit([]); queue.submit([]);
+  t.mock.timers.tick(40);
+  await device.complete();
+  t.mock.timers.tick(10);
+  assert.equal(queue.failure, null);
+  await device.drain();
+  assert.equal(start.mock.callCount(), 1);
+  assert.equal(stop.mock.callCount(), 1);
+  t.mock.timers.tick(100);
+  assert.equal(queue.failure, null);
+});
+
+test('delayed pipeline at ring wrap holds tail and orders concurrent present and read', async t => {
+  const events = [], compile = Promise.withResolvers();
+  const { push, barrier, header } = await ringFixture(t, {
+    prepareScenePipelines: words => words[0] === 1 ? compile.promise : null,
+    trySubmitScene(words) { events.push(words[0]); return true; },
+    presentTarget() { events.push('present'); return true; },
+    readTarget() { events.push('read'); },
+  }, 0xffffffff);
+  push(1);
+  const present = barrier('gxm-present', [1, 0, header[0]]);
+  push(2);
+  const read = barrier('gxm-read', [1, 12, 1, 1, 4, header[0]]);
+  await turn();
+  assert.deepEqual(events, []);
+  assert.equal(header[1], -1);
+  compile.resolve();
+  await Promise.all([present, read]);
+  assert.deepEqual(events, [1, 'present', 2, 'read']);
+  assert.equal(header[1], 1);
+});
+
+async function pendingPipelineFixture(limit = 2) {
+  const saves = [];
+  const fixture = await sceneFixture({ limit, adapter: {
+    shaderHash: bytes => String(bytes[0]),
+    translate: bytes => ({ wgsl: bytes[0] === 1 ? 'vertex' : 'fragment' }),
+    loadPipelineRecipes: () => [],
+    savePipelineRecipes: (title, recipes) => saves.push([title, ...recipes.keys()]),
+  } });
+  const { scene, commands, device } = fixture;
+  await scene.init({ submissionProtocol: 2, titleId: 'titleA' });
+  await scene.registerProgram(1, [1], false);
+  await scene.registerProgram(2, [2], true);
+  const compiles = [];
+  device.createRenderPipelineAsync = descriptor => {
+    const deferred = Promise.withResolvers();
+    compiles.push({ ...deferred, descriptor });
+    return deferred.promise;
+  };
+  device.createRenderPipeline = () => assert.fail('synchronous draw pipeline');
+  const pass = colorPass(0x1000).slice(0, -1);
+  const words = commands(...pass, ...draw(0, 1), ...draw(0, 1), ...draw(0, 1, 2, { topology: 1 }), 4);
+  return { ...fixture, words, compiles, saves };
+}
+
+test('continuous pipeline discoveries flush 500 ms after the first unsaved recipe', async () => {
+  const { scene, commands, compiles, saves, clock } = await pendingPipelineFixture();
+  const discover = async mask => {
+    const state = draw(0, 1, 2, { blend: [mask, 0, 0, 1, 0, 1, 0] });
+    const pending = scene.prepareScenePipelines(commands(...colorPass(0x1000).slice(0, -1), ...state, 4));
+    compiles.at(-1).resolve({});
+    await pending;
+  };
+  await discover(1);
+  clock.advance(200);
+  await discover(2);
+  clock.advance(200);
+  await discover(3);
+  clock.advance(99);
+  assert.deepEqual(saves, []);
+  clock.advance(1);
+  assert.equal(saves.length, 1);
+  const [title, ...recipes] = saves[0];
+  assert.equal(title, 'titleA');
+  assert.equal(recipes.length, 3);
+  clock.advance(100);
+  await discover(4);
+  clock.advance(500);
+  assert.equal(saves.length, 2);
+  assert.equal(saves[1].length, 2);
+});
+
+test('pipeline misses flush prior work, compile distinct descriptors together and resolve in draw order', async () => {
+  const { scene, queue, words, commands, compiles } = await pendingPipelineFixture();
+  assert(scene.trySubmitScene(commands(...colorPass(0x1000)), empty, empty));
+  const pending = scene.prepareScenePipelines(words);
+  assert(pending);
+  assert.equal(queue.submissions.length, 1);
+  assert.equal(queue.writes.length, 0);
+  assert.equal(compiles.length, 2);
+  compiles[1].resolve(compiles[1]);
+  compiles[0].resolve(compiles[0]);
+  await pending;
+  assert(scene.trySubmitScene(words, new Uint8Array(1040), empty, true));
+  await scene.terminate();
+  await queue.drain();
+  assert.deepEqual(queue.submissions[1][0][0][1].drawPipelines, [compiles[0], compiles[0], compiles[1]]);
+  assert.equal(compiles.length, 2);
+});
+
+test('cached preflight detects an open batch conflict and retries after capacity returns', async () => {
+  const { scene, commands, words, queue, compiles, bytes } = await pendingPipelineFixture(1);
+  const data = new Uint8Array(1040);
+  const rewrite = commands(3, 1, 1, 1, 1, 0, 4, ...words.subarray(1));
+  const pending = scene.prepareScenePipelines(rewrite);
+  for (const compile of compiles) compile.resolve(compile);
+  await pending;
+  assert(scene.trySubmitScene(rewrite, data, bytes, true));
+  assert.equal(scene.prepareScenePipelines(rewrite), null);
+  const writes = queue.writes.length;
+  assert.equal(scene.trySubmitScene(rewrite, data, bytes, true), false);
+  assert.equal(queue.submissions.length, 1);
+  assert.equal(queue.writes.length, writes);
+  await queue.complete();
+  assert(scene.trySubmitScene(rewrite, data, bytes, true));
+  assert.equal(queue.writes.length, writes * 2);
+  assert.equal(compiles.length, 2);
+  await scene.terminate();
+  await queue.drain();
+});
+
+for (const reason of ['device lost', 'session ended', 'compile rejected']) {
+  test(`pending pipeline fails promptly on ${reason} and ignores late results`, async () => {
+    const { scene, words, compiles, lose, queue, clock, saves } = await pendingPipelineFixture();
+    const failed = assert.rejects(scene.prepareScenePipelines(words), new RegExp(reason));
+    if (reason === 'device lost') lose({ reason: 'destroyed' });
+    else if (reason === 'session ended') {
+      await scene.terminate();
+      await scene.init({ submissionProtocol: 2, titleId: 'titleB' });
+    }
+    else compiles[0].reject(new Error(reason));
+    await failed;
+    for (const c of compiles) c.resolve(c);
+    await turn();
+    clock.advance(500);
+    assert.deepEqual(saves, []);
+    assert.equal(scene.sceneStats().pipelines, 0);
+    assert.equal(queue.writes.length, 0);
+    if (reason === 'session ended') assert(scene.hasCapacityForScene());
+    else assert.throws(() => scene.hasCapacityForScene(), new RegExp(reason));
+  });
+}
+
+test('a stage-swapped recipe cannot poison live vertex or fragment texture bindings', async () => {
+  const vs = 'a'.repeat(64), fs = 'b'.repeat(64);
+  const shader = hash => ({ wgsl: hash === vs ? '@group(2) @binding(6)' : '@group(3) @binding(30)' });
+  const hash = bytes => bytes[0] === 1 ? vs : fs;
+  let recipes = [];
+  const { scene, commands, device, logs } = await sceneFixture({ adapter: {
+    shaderHash: hash, translate: bytes => shader(hash(bytes)), readCachedShader: shader,
+    loadPipelineRecipes: () => recipes,
+    savePipelineRecipes: (_, batch) => { recipes = Array.from(batch.values()); },
+  } });
+  const options = { submissionProtocol: 2, titleId: 'TITLE' };
+  const words = commands(...colorPass(0x1000).slice(0, -1), ...draw(0, 1), 4);
+  async function register() {
+    await scene.registerProgram(1, [1], false);
+    await scene.registerProgram(2, [2], true);
+    await scene.prepareScenePipelines(words);
+  }
+  await scene.init(options);
+  await register();
+  await scene.terminate();
+  const [recipe] = recipes;
+  const { schema, stateWords, targetFormat, depthFormat } = recipe;
+  const recipeKey = JSON.stringify([schema, fs, vs, stateWords, targetFormat, depthFormat]);
+  recipes = [{ ...recipe, vsHash: fs, fsHash: vs, recipeKey }];
+  const layouts = [];
+  device.createRenderPipelineAsync = async descriptor => {
+    if (descriptor.vertex.module.code === shader(fs).wgsl) throw new Error('swapped stages');
+    layouts.push(descriptor.layout.bindGroupLayouts);
+    return {};
+  };
+  await scene.init({ ...options, logger: line => logs.push(line) });
+  await turn();
+  assert(logs.some(line => line.includes('pre-warm skipped: swapped stages')));
+  await register();
+  assert.deepEqual(Array.from(layouts[0][2].entries, e => e.binding), [6, 7]);
+  assert.deepEqual(Array.from(layouts[0][3].entries, e => e.binding), [30, 31]);
+});
+
+test('stable recipe promotion reuses both shader variants and pipelines across changed program IDs', async () => {
+  const saves = [], translations = [], reads = [];
+  const shader = (hash, snapshot) => hash === '1' ? { wgsl: 'vertex' }
+    : snapshot ? { wgsl: 'fragColorSnapshot' } : lowered;
+  const adapter = {
+    shaderHash: bytes => String(bytes[0]),
+    translate(bytes, { requireSnapshot }) {
+      translations.push(bytes[0]);
+      return shader(String(bytes[0]), requireSnapshot);
+    },
+    readCachedShader(hash, formats, snapshot) {
+      reads.push([hash, snapshot]);
+      return shader(hash, snapshot);
+    },
+    loadPipelineRecipes: title => saves.filter(r => r.title === title),
+    savePipelineRecipes(title, recipes) {
+      for (const [recipeKey, recipe] of recipes) saves.push({ title, recipeKey, ...recipe });
+    },
+  };
+  const { scene, device, commands, clock } = await sceneFixture({ adapter });
+  const options = { submissionProtocol: 2, titleId: 'TITLE' };
+  const register = async id => {
+    await scene.registerProgram(id, [1], false);
+    await scene.registerProgram(id + 1, [2], true);
+    const pass = colorPass(0x1000).slice(0, -1);
+    pass[2] = 0x01000000;
+    pass[5] = 1;
+    const state = draw(0, 1);
+    state[1] = id; state[2] = id + 1;
+    return commands(...pass, ...state, 4);
+  };
+  await scene.init(options);
+  await scene.prepareScenePipelines(await register(123));
+  assert.equal(saves.length, 0);
+  clock.advance(500);
+  assert.equal(saves.length, 1);
+  const recipe = saves[0];
+  assert.deepEqual([recipe.schema, recipe.vsHash, recipe.fsHash, recipe.targetFormat, recipe.depthFormat],
+    [1, '1', '2', 'rgba16float', 'depth24plus-stencil8']);
+  assert.equal(recipe.stateWords.length, 31);
+  assert(!recipe.stateWords.includes(123));
+  const warm = Promise.withResolvers();
+  let calls = 0;
+  device.createRenderPipelineAsync = descriptor => {
+    ++calls;
+    assert.equal(descriptor.fragment.module.code, 'fragColorSnapshot');
+    return warm.promise;
+  };
+  await scene.init(options);
+  await turn();
+  assert.equal(calls, 1);
+  const words = await register(456);
+  const pending = scene.prepareScenePipelines(words);
+  assert(pending);
+  warm.resolve({});
+  await pending;
+  assert.equal(scene.prepareScenePipelines(await register(789)), null);
+  assert.equal(calls, 1);
+  assert.deepEqual(translations, [1, 2, 2]);
+  assert.deepEqual(reads, [['1', false], ['2', false], ['2', true]]);
+});
+
+test('cached scenes advance tail without microtask gaps', async t => {
+  const events = [];
+  const { push, drain } = await ringFixture(t, {
+    trySubmitScene(words) {
+      events.push(words[0]);
+      if (words[0] === 1) queueMicrotask(() => events.push('yield'));
+      return true;
+    },
+  });
+  push(1); push(2);
+  await drain();
+  assert.deepEqual(events, [1, 2, 'yield']);
+});
+
+test('speculative pipeline work is bounded and cannot cross a title change', async () => {
+  let recipes = [];
+  const adapter = {
+    shaderHash: bytes => String(bytes[0]),
+    translate: () => ({ wgsl: 'fixture' }),
+    readCachedShader: () => ({ wgsl: 'fixture' }),
+    loadPipelineRecipes: title => title === 'ONE' ? recipes : [],
+    savePipelineRecipes(title, batch) {
+      assert.equal(title, 'ONE');
+      recipes = Array.from(batch, ([recipeKey, recipe]) => ({ recipeKey, ...recipe }));
+    },
+  };
+  const { scene, device, commands } = await sceneFixture({ adapter });
+  const register = async titleId => {
+    await scene.init({ titleId, submissionProtocol: 2 });
+    await scene.registerProgram(1, [1], false);
+    await scene.registerProgram(2, [2], true);
+  };
+  await register('ONE');
+  const draws = Array.from({ length: 7 }, (_, i) =>
+    draw(0, 1, 2, { blend: [i + 1, 0, 0, 1, 0, 1, 0] }));
+  const words = commands(...colorPass(0x1000).slice(0, -1), ...draws.flat(), 4);
+  await scene.prepareScenePipelines(words);
+  await scene.terminate();
+  assert.equal(recipes.length, draws.length);
+  const compiles = [];
+  device.createRenderPipelineAsync = () => {
+    const deferred = Promise.withResolvers();
+    compiles.push(deferred);
+    return deferred.promise;
+  };
+  await register('ONE');
+  await turn();
+  assert.equal(compiles.length, 4);
+  compiles[0].resolve({});
+  await turn();
+  assert.equal(compiles.length, 5);
+  await register('TWO');
+  for (const compile of compiles) compile.resolve({});
+  await turn();
+  assert.equal(compiles.length, 5);
+  const pending = scene.prepareScenePipelines(words);
+  assert.equal(compiles.length, 5 + draws.length);
+  for (const compile of compiles.slice(5)) compile.resolve({});
+  await pending;
+});
+
+test('pipeline rejection does not publish the slot or allow a later barrier', async t => {
+  const { push, header, barrier } = await ringFixture(t, {
+    prepareScenePipelines: () => Promise.reject(new Error('compile rejected')),
+    trySubmitScene: () => assert.fail('encoded rejected scene'),
+    presentTarget: () => assert.fail('presented after rejection'),
+    readTarget: () => assert.fail('read after rejection'),
+  });
+  push(1);
+  await Promise.all([
+    assert.rejects(barrier('gxm-present', [1, 0, header[0]]), /compile rejected/),
+    assert.rejects(barrier('gxm-read', [1, 12, 1, 1, 4, header[0]]), /compile rejected/),
+  ]);
+  assert.equal(header[1], 0);
+  assert.equal(header[4], 1);
 });

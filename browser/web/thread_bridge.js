@@ -5,13 +5,17 @@ export function installThreadBridge(module, logger = console.error) {
   const text = (pointer, length) => new TextDecoder().decode(new Uint8Array(bytes(pointer, length)));
   // Calls still in flight after 2 s are logged: a guest thread waits on each.
   const inFlight = new Map();
-  let nextCall = 0;
+  let nextCall = 0, lastPool;
   setInterval(() => {
     const now = performance.now();
     for (const [id, { operation, started, args }] of inFlight)
       if (now - started > 2000) logger(`[thread-bridge] ${operation} pending ${((now - started) / 1000).toFixed(1)}s args=${args.slice(0, 4).join(",")} (call ${id})`);
     const pool = module.vita3kPoolStats?.();
-    if (pool) logger(`[thread-bridge] pool idle=${pool.idle} busy=${pool.busy} misses=${pool.misses} calls in flight=${inFlight.size}`);
+    if (pool) {
+      const summary = `[thread-bridge] pool idle=${pool.idle} busy=${pool.busy} misses=${pool.misses} calls in flight=${inFlight.size}`;
+      if (summary !== lastPool) logger(summary);
+      lastPool = summary;
+    }
   }, 5000);
   // A scene may still be waiting for capacity when another thread presents.
   let gxmChain = Promise.resolve();
@@ -83,38 +87,50 @@ export function installThreadBridge(module, logger = console.error) {
     staging[index].set(data);
     return staging[index].subarray(0, data.length);
   }
-  const submitScene = (gxm, a) => {
-    const buf = bytes(a[2], a[3]), tex = bytes(a[4], a[5]);
-    const words = new Uint32Array(buf.buffer, module.vita3kHostOffset(a[0], a[1] * 4), a[1]);
-    return gxm.supportsSharedUploads() ? gxm.trySubmitScene(words, buf, tex)
-      : gxm.trySubmitScene(words, stage(0, buf), stage(1, tex));
-  };
-  const acceptScene = async (gxm, a, waitPtr, submitPtr, header) => {
-    let waitMs = 0, submitMs = 0;
-    try {
-      while (true) {
-        if (gxm.hasCapacityForScene()) {
-          const started = performance.now();
-          try {
-            if (submitScene(gxm, a)) return 0;
-          } finally {
-            submitMs += performance.now() - started;
-          }
-        }
-        const started = performance.now();
-        try { await gxm.waitForCapacity(); }
-        finally { waitMs += performance.now() - started; }
-      }
-    } finally {
-      if (header) {
-        Atomics.add(header, WAIT_US, Math.round(waitMs * 1000));
-        Atomics.add(header, SUBMIT_US, Math.round(submitMs * 1000));
-      } else {
-        writeUint32(waitPtr, waitMs * 1000);
-        writeUint32(submitPtr, submitMs * 1000);
-      }
+  function submitScene(gxm, a, words, buf) {
+    const tex = bytes(a[4], a[5]);
+    return gxm.supportsSharedUploads() ? gxm.trySubmitScene(words, buf, tex, true)
+      : gxm.trySubmitScene(words, stage(0, buf), stage(1, tex), true);
+  }
+  function report(header, waitPtr, submitPtr, waitMs, submitMs) {
+    if (header) {
+      Atomics.add(header, WAIT_US, Math.round(waitMs * 1000));
+      Atomics.add(header, SUBMIT_US, Math.round(submitMs * 1000));
+    } else {
+      writeUint32(waitPtr, waitMs * 1000);
+      writeUint32(submitPtr, submitMs * 1000);
     }
-  };
+  }
+  function acceptScene(gxm, a, waitPtr, submitPtr, header) {
+    const started = performance.now();
+    const buf = bytes(a[2], a[3]);
+    const words = new Uint32Array(buf.buffer, module.vita3kHostOffset(a[0], a[1] * 4), a[1]);
+    const pending = gxm.prepareScenePipelines(words);
+    if (!pending && gxm.hasCapacityForScene() && submitScene(gxm, a, words, buf)) {
+      report(header, waitPtr, submitPtr, 0, performance.now() - started);
+      return 0;
+    }
+    return resumeScene(gxm, a, words, buf, pending, started, waitPtr, submitPtr, header);
+  }
+  async function resumeScene(gxm, a, words, buf, pending, started, waitPtr, submitPtr, header) {
+    let waitMs = 0;
+    try {
+      if (pending) {
+        const waitStart = performance.now();
+        try { await pending; }
+        finally { waitMs += performance.now() - waitStart; }
+        if (gxm.hasCapacityForScene() && submitScene(gxm, a, words, buf)) return 0;
+      }
+      do {
+        const waitStart = performance.now();
+        try { await gxm.waitForCapacity(); }
+        finally { waitMs += performance.now() - waitStart; }
+      } while (!gxm.hasCapacityForScene() || !submitScene(gxm, a, words, buf));
+      return 0;
+    } finally {
+      report(header, waitPtr, submitPtr, waitMs, performance.now() - started - waitMs);
+    }
+  }
   async function drainSceneRing(targetSeq = null) {
     if (gxmFailure) throw gxmFailure;
     const { header, descriptors, slots, args } = ring;
@@ -129,7 +145,8 @@ export function installThreadBridge(module, logger = console.error) {
       if (((limit - tail) | 0) > 0) {
         const offset = (tail & (slots - 1)) * 6;
         for (let i = 0; i < 6; ++i) args[i] = Number(descriptors[offset + i]);
-        await acceptScene(module.vita3kGxm, args, 0, 0, header);
+        const pending = acceptScene(module.vita3kGxm, args, 0, 0, header);
+        if (pending) await pending;
         tail = (tail + 1) >>> 0;
         Atomics.store(header, TAIL, tail);
         wakeProducer(header);
@@ -186,6 +203,7 @@ export function installThreadBridge(module, logger = console.error) {
         const scene = await import('./gxm_scene.js');
         await scene.init({
           submissionProtocol: a[0],
+          titleId: module.vita3kTitleId,
           compilerURL: new URL('shaders/gxp_compiler.mjs', import.meta.url).href,
           nagaURL: new URL('shaders/naga.wasm', import.meta.url).href,
           wasiShimURL: new URL('shaders/wasi/index.js', import.meta.url).href,
@@ -196,7 +214,7 @@ export function installThreadBridge(module, logger = console.error) {
           logger,
         });
         module.vita3kGxm = scene;
-        globalThis.vita3kGxmReady?.(scene);
+        await globalThis.vita3kGxmReady?.(scene);
         return 0;
       }
       case 'gxm-terminate':

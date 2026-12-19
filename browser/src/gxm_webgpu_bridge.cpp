@@ -15,6 +15,7 @@
 #include "gxm_webgpu_bridge.h"
 #include "gxm_webgpu_program.h"
 #include <display/state.h>
+#include <display/host_vblank.h>
 #include <emuenv/state.h>
 #include <gxm/functions.h>
 #include <gxm/state.h>
@@ -81,13 +82,14 @@ EM_ASYNC_JS(int, web_gxm_init, (uint32_t protocol), {
         const base = globalThis.location.href;
         await scene.init({
             submissionProtocol: protocol,
+            titleId: Module['vita3kTitleId'],
             compilerURL: new URL('shaders/gxp_compiler.mjs', base).href,
             nagaURL: new URL('shaders/naga.wasm', base).href,
             wasiShimURL: new URL('shaders/wasi/index.js', base).href,
             logger: message => err(message),
         });
         Module['vita3kGxm'] = scene;
-        if (globalThis.vita3kGxmReady) globalThis.vita3kGxmReady(scene);
+        if (globalThis.vita3kGxmReady) await globalThis.vita3kGxmReady(scene);
         return 0;
     } catch (error) {
         err('[vita3k-web] GXM WebGPU initialization failed: ' + (error.stack || error));
@@ -116,24 +118,37 @@ EM_ASYNC_JS(int, web_gxm_register_program, (uint32_t id, const void *gxp, uint32
     }
 });
 EM_JS(int, web_gxm_submit_direct, (const uint32_t *words, uint32_t count, const uint8_t *buf, uint32_t buf_size,
-    const uint8_t *tex, uint32_t tex_size), {
+    const uint8_t *tex, uint32_t tex_size, int prepared), {
     const scene = Module['vita3kGxm'];
     if (!scene) return 0;
     try {
         const offset = Module['vita3kHostOffset'](words, count * 4);
-        return scene.trySubmitScene(new Uint32Array(wasmMemory.buffer, offset, count),
-            Module['vita3kHostBytes'](buf, buf_size), Module['vita3kHostBytes'](tex, tex_size)) ? 0 : 1;
+        const stream = new Uint32Array(wasmMemory.buffer, offset, count);
+        if (!prepared) {
+            const pending = scene.prepareScenePipelines(stream);
+            if (pending) {
+                Module['vita3kPipelineWait'] = pending;
+                return 1;
+            }
+        }
+        return scene.trySubmitScene(stream,
+            Module['vita3kHostBytes'](buf, buf_size), Module['vita3kHostBytes'](tex, tex_size), true) ? 0 : 1;
     } catch (error) {
         err('[vita3k-web] GXM scene submission failed: ' + (error.stack || error));
         return -1;
     }
 });
 
-// Called only after the synchronous submit/present reports a full queue.
+// Suspend only for a pipeline miss or a full queue.
 // Asyncify preserves the producer's stack and stream; the Worker event loop
 // can process input and GPU completion while guest execution is suspended.
 EM_ASYNC_JS(int, web_gxm_wait_capacity, (), {
     try {
+        const pending = Module['vita3kPipelineWait'];
+        if (pending) {
+            Module['vita3kPipelineWait'] = null;
+            await pending;
+        }
         await Module['vita3kGxm'].waitForCapacity();
         return 0;
     } catch (error) {
@@ -688,6 +703,9 @@ void abort_gxm_waits(EmuEnvState &env) {
     {
         const std::lock_guard lock(env.display.mutex);
         env.display.abort.store(true);
+#ifdef __EMSCRIPTEN_SHARED_MEMORY__
+        wake_vblank_host_waiters();
+#endif
         env.display.fast_vblank_cv.notify_all();
         woken.reserve(env.display.vblank_wait_infos.size());
         for (auto &info : env.display.vblank_wait_infos)
@@ -777,7 +795,7 @@ static void collect_scene_timings() {
     timing().submit_us.fetch_add(scene_ring.submit_us.exchange(0), std::memory_order_relaxed);
 }
 #endif
-void gxm_timing_report() {
+void gxm_timing_report(std::string &out) {
 #ifdef __EMSCRIPTEN_SHARED_MEMORY__
     collect_scene_timings();
 #endif
@@ -788,12 +806,12 @@ void gxm_timing_report() {
         for (size_t i = 0; i < counters->size(); ++i) {
             const auto &stats = (*counters)[i];
             const auto clean = count(stats.clean), total = count(stats.total);
-            std::printf("[gxm] clean_geom_ratio %s=%.6f clean=%llu total=%llu\n", names[i],
+            append_report(out, "[gxm] clean_geom_ratio %s=%.6f clean=%llu total=%llu\n", names[i],
                 total ? double(clean) / total : 0.0, clean, total);
         }
     }
     const auto ms = [&](const Timing::Counter &us) { return count(us) / 1000.0; };
-    std::printf("[gxm] scene_ms=%.0f (decode_ms=%.0f decodes=%llu hashes=%llu clean=%llu untracked=%llu js_submit_ms=%.0f)"
+    append_report(out, "[gxm] scene_ms=%.0f (decode_ms=%.0f decodes=%llu hashes=%llu clean=%llu untracked=%llu js_submit_ms=%.0f)"
         " gpu_wait_ms=%.0f surface_syncs=%llu surface_sync_ms=%.0f read_targets=%llu"
         " vb_bytes=%llu converted_vb_bytes=%llu ib_bytes=%llu tex_bytes=%llu uniform_bytes=%llu"
         " msaa_down_passes=%llu transient_depth_passes=%llu persistent_depth_passes=%llu\n",
@@ -2789,10 +2807,12 @@ static bool submit_scene(scene::Writer &out, MemState &mem) {
 #else
     int result = 0;
     if (out.words.size() > 1) {
+        bool prepared = false;
         for (;;) {
             const double started = emscripten_get_now();
             result = web_gxm_submit_direct(out.words.data(), uint32_t(out.words.size()), out.buf_data.data(), uint32_t(out.buf_data.size()),
-                out.tex_data.data(), uint32_t(out.tex_data.size()));
+                out.tex_data.data(), uint32_t(out.tex_data.size()), prepared);
+            prepared = true;
             add_elapsed(timing().submit_us, started);
             if (result != 1) break;
             // Do not reset the writer or publish notifications until the

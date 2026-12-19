@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <cstdint>
+#include <cstdio>
+#include <string>
+#include <stdexcept>
 struct EmuEnvState;
 struct MemState;
 namespace browser {
@@ -32,7 +35,17 @@ int gxm_initialize(EmuEnvState &env);
 // VITA3K_GXM_SURVEY: print the skipped-command histogram (no-op otherwise).
 void gxm_survey_report();
 // Cumulative host time of scene building, texture decoding and JS submission.
-void gxm_timing_report();
+void gxm_timing_report(std::string &out);
+
+template <typename... Args>
+void append_report(std::string &out, const char *format, Args... args) {
+    const auto offset = out.size();
+    const int size = std::snprintf(nullptr, 0, format, args...);
+    if (size < 0)
+        throw std::runtime_error("report formatting failed");
+    out.resize(offset + size);
+    std::snprintf(out.data() + offset, size + 1, format, args...);
+}
 // Presents the GPU render target at `base`; false when none exists there.
 bool gxm_present_gpu_target(EmuEnvState &env, uint32_t base);
 int gxm_terminate(EmuEnvState &env);

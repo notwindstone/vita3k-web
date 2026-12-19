@@ -166,7 +166,7 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
   const presentToCanvas = settings.present !== 'readback';
 
   let worker = null, running = false, target = null;
-  let frames = 0, gpuFrames = 0, pixelFrames = 0, firstFrameAt = 0, startedAt = 0, launchStartedAt = 0;
+  let frames = 0, gpuFrames = 0, pixelFrames = 0, firstFrameAt = 0, startedAt = null, stoppedAt = null, launchStartedAt = 0;
   let lastPresentAt = 0, presentedOnce = false, watchdogWarned = false;
   let fps = 0, fpsSince = 0, fpsFrames = 0;
   let stageCache = null;
@@ -276,7 +276,7 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
 
   // --- Stats and watchdog --------------------------------------------------
   function stats() {
-    return { frames, gpuFrames, pixelFrames, fps, running, elapsed: startedAt ? (performance.now() - startedAt) / 1000 : 0,
+    return { frames, gpuFrames, pixelFrames, fps, running, elapsed: startedAt === null ? 0 : ((stoppedAt ?? performance.now()) - startedAt) / 1000,
       firstFrame: firstFrameAt / 1000, audio: audioCtx ? { ...audio, state: audioCtx.state } : null };
   }
   function countFrame() {
@@ -301,6 +301,7 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
 
   // --- Lifecycle -----------------------------------------------------------
   function stop(reason = 'Stopped') {
+    stoppedAt ??= performance.now();
     pad.clear();
     worker?.terminate(); worker = null;
     if (stageCache) {
@@ -329,6 +330,7 @@ export function createSession({ settings = {}, canvas, pixels = null } = {}) {
     target = chosen;
     frames = 0; gpuFrames = 0; pixelFrames = 0; fps = 0; firstFrameAt = 0;
     lastPresentAt = 0; presentedOnce = false; watchdogWarned = false; throttleNoticed = false; missingNoticed = false;
+    stoppedAt = null;
     startedAt = launchStartedAt = performance.now();
     stageTotals = { files: 0, bytes: 0 };
     Object.assign(audio, { chunks: 0, bytes: 0, peak: 0, logged: false });

@@ -17,6 +17,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { openDiagnostics } from './player_diagnostics.mjs';
 
 const fixture = resolve(process.env.MSG_DIALOG_FIXTURE
   || 'build/web64/browser/tests/vita_msg_dialog_fixture/eboot.bin');
@@ -87,6 +88,7 @@ try {
   await page.keyboard.press('KeyX');
   await page.waitForFunction(() => document.querySelector('#status').textContent.startsWith('exit '), null, { timeout: 60000 });
   const status = await page.locator('#status').textContent();
+  await openDiagnostics(page);
   const log = await page.locator('#log').textContent();
   assert.equal(status, 'exit 121 (ok)', log.slice(-3000));
   assert.equal(await dialog.isHidden(), true);

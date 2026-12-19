@@ -27,6 +27,7 @@ import { createServer } from 'node:http';
 import { createReadStream, appendFileSync, writeFileSync, existsSync, readFileSync, copyFileSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { extname, join, resolve } from 'node:path';
+import { openDiagnostics } from './player_diagnostics.mjs';
 
 const site = resolve(process.env.PAGES_DIR || 'build/pages');
 const firmwareZip = process.env.PAGES_FIRMWARE_ZIP, gameZip = process.env.PAGES_GAME_ZIP;
@@ -60,7 +61,10 @@ const browser = process.env.PAGES_PROFILE
   ? await chromium.launchPersistentContext(process.env.PAGES_PROFILE, launchOptions)
   : await chromium.launch(launchOptions);
 const errors = [];
-const logTail = async (page) => page.locator('#log').textContent().then((text) => text.split('\n').slice(-25).join('\n'), () => '');
+const logTail = async (page) => {
+  await openDiagnostics(page).catch(() => {});
+  return page.locator('#log').textContent().then((text) => text.split('\n').slice(-25).join('\n'), () => '');
+};
 let page;
 try {
   page = await (process.env.PAGES_PROFILE ? browser : await browser.newContext()).newPage();
@@ -151,8 +155,20 @@ try {
   };
   const cachedVariants = new Set();
   let activeVariant;
+  const waitForBoot = predicate => page.waitForFunction(predicate, null, { timeout: Math.max(1000, deadline - Date.now()) });
   const boot = async (label, builds = false, expectFastMutex) => {
     await page.locator('#run').click();
+    if (label === 'first boot') {
+      await waitForBoot(() => /^\d+ FPS$/.test(document.querySelector('#fps').textContent)
+        || /failed|error/i.test(document.querySelector('#status').textContent));
+      if (!/failed|error/i.test(await page.locator('#status').textContent())) {
+        assert.equal(await page.locator('#diagnostics').getAttribute('open'), null);
+        assert.equal(await page.locator('#log').textContent(), '');
+        assert.match(await page.locator('#stats').textContent(), /frames=\d+/);
+      }
+    }
+    await openDiagnostics(page);
+    await waitForBoot(() => document.querySelector('#log').textContent.trim().length > 0);
     let frames = 0;
     while (Date.now() < deadline) {
       const stats = await page.locator('#stats').textContent();
@@ -164,8 +180,8 @@ try {
     console.log(`${label}:`, await page.locator('#status').textContent(), '| stats:', await page.locator('#stats').textContent());
     assert.ok(frames >= wantFrames, `${label}: only ${frames} frames presented\n${await logTail(page)}`);
     if (checkAot) {
-      if (builds) await page.waitForFunction(() => window.bootProbe.log.some(line => line.includes('AOT cached to browser storage')));
-      if (expectFastMutex !== undefined) await page.waitForFunction(() => window.bootProbe.mutex);
+      if (builds) await waitForBoot(() => window.bootProbe.log.some(line => line.includes('AOT cached to browser storage')));
+      if (expectFastMutex !== undefined) await waitForBoot(() => window.bootProbe.mutex);
       const probe = await page.evaluate(() => window.bootProbe);
       const log = probe.log.join('\n');
       console.log(label, JSON.stringify(probe));
@@ -206,6 +222,11 @@ try {
   await boot('first boot', true);
   // Everything comes from storage the second time: a reload must boot again.
   await page.locator('#stop').click();
+  const stoppedStats = await page.locator('#stats').textContent();
+  await page.locator('#diagnostics').evaluate(panel => { panel.open = false; });
+  await page.waitForTimeout(200); // elapsed is rounded to tenths of a second
+  await openDiagnostics(page);
+  assert.equal(await page.locator('#stats').textContent(), stoppedStats);
   if (process.env.PAGES_RELOAD_PLAYER) copyFileSync(process.env.PAGES_RELOAD_PLAYER, join(site, 'player.js'));
   await page.reload();
   await page.waitForFunction(() => self.crossOriginIsolated && !document.querySelector('#run').disabled);

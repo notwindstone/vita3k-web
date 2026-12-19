@@ -70,9 +70,9 @@ session.on('status', (text) => { status.textContent = text; });
 session.on('cache', (verdict) => { document.body.dataset.cacheVerdict = verdict; });
 session.on('pixel-frame', () => { screen.hidden = false; });
 session.on('first-frame', () => { welcome.hidden = true; });
-session.on('frame', () => { welcome.hidden = true; });
 session.on('running', () => {});
 session.on('stopped', () => {
+  if (diagnostics.open) { showStats(); flushLog(); }
   dialog = null; dialogBox.hidden = true;
   ime = null; imeBox.hidden = true;
   runButton.disabled = false; stopButton.disabled = true;
@@ -109,13 +109,20 @@ if (webgpuBlocked) warn(webgpuBlocked);
 else webgpuAdapterProblem().then((problem) => { if (problem) warn(problem); });
 
 // Diagnostics refresh twice a second.
+const diagnostics = $('#diagnostics');
 setInterval(() => {
   if (session.active) showStats();
-  if (logDirty) {
-    logBox.textContent = logLines.join('\n'); logDirty = false;
-    if ($('#diagnostics').open) logBox.scrollTop = logBox.scrollHeight;
-  }
+  if (diagnostics.open) flushLog();
 }, 500);
+diagnostics.addEventListener('toggle', () => {
+  if (diagnostics.open) { showStats(); flushLog(); }
+});
+function flushLog() {
+  if (!logDirty) return;
+  logBox.textContent = logLines.join('\n');
+  logDirty = false;
+  logBox.scrollTop = logBox.scrollHeight;
+}
 function showStats() {
   const s = session.stats();
   fpsLabel.textContent = s.frames ? s.fps.toFixed(0) + ' FPS' : '— FPS';

@@ -19,6 +19,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { openDiagnostics } from './player_diagnostics.mjs';
 
 const fixture = resolve(process.env.IME_FIXTURE || 'build/web64/browser/tests/vita_ime_fixture/eboot.bin');
 const title = 'IMEFIX001';
@@ -84,6 +85,7 @@ try {
     await field.fill(expected);
     await page.keyboard.press(key);
     await page.waitForFunction(() => document.querySelector('#status').textContent.startsWith('exit '), null, { timeout: 60000 });
+    await openDiagnostics(page);
     const log = await page.locator('#log').textContent();
     assert.equal(await page.locator('#status').textContent(), status, log.slice(-3000));
     assert.equal(await page.locator('#ime').isHidden(), true);
